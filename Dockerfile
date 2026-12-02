@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Python 3.13 is the newest CPython that paddlepaddle publishes wheels for.
-FROM python:3.13-slim-trixie
+FROM python:3.15-slim-trixie
 
 # System dependencies:
 # - curl          : for the container HEALTHCHECK

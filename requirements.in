@@ -13,7 +13,7 @@ Pillow>=10.4
 # PDF rendering: self-contained wheel, no poppler / system binaries needed.
 # Capped below 2.0: PyMuPDF 2.x bundles pymupdf-layout/pymupdf4llm and pulls
 # in onnxruntime, none of which is used for plain page rendering.
-pymupdf>=1.28.2,<2
+pymupdf>=2.2,<3
 
 # OCR engine (PP-OCRv6 requires PaddleOCR >= 3.7, which needs Paddle 3.x)
 paddlepaddle>=3.3,<4

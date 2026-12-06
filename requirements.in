@@ -17,4 +17,4 @@ pymupdf>=1.28.2,<2
 
 # OCR engine (PP-OCRv6 requires PaddleOCR >= 3.7, which needs Paddle 3.x)
 paddlepaddle>=3.3,<4
-paddleocr>=3.7,<4
+paddleocr>=3.8.0,<4

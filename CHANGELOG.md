@@ -7,6 +7,13 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- PaddleOCR 3.7.0 → 3.8.0 (PaddleX 3.7.2 → 3.8.0). No change to the classic
+  OCR pipeline used here: `PaddleOCR()`/`predict()` are unchanged, the
+  PP-OCRv6 det/rec model names are still registered, and the private
+  `_PPOCRV6_LANGS` set the worker imports is identical. 3.8 mostly adds
+  PaddleOCR-VL-1.8 and PP-DocLayoutV4.
+
 ### Security
 - **Breaking:** `PAPERLESS_TRIGGER_MODE=webhook` now refuses to start
   without `PAPERLESS_WEBHOOK_TOKEN`. Set a token (and the matching header on

@@ -1192,9 +1192,9 @@ packaging==26.4 \
     #   huggingface-hub
     #   modelscope
     #   paddlex
-paddleocr==3.7.0 \
-    --hash=sha256:9b81eb62cf37e590d4873e60262ff56f968ff9de6ce1f565749760ceb1c422e2 \
-    --hash=sha256:c0f0a81ad4112727f30c6fcf986ac0ef6a120d31ee0991a01fae0357ee32d338
+paddleocr==3.8.0 \
+    --hash=sha256:50d4411047876b10f082ab8e65c0401535fb9f85120b6b435587236421c58010 \
+    --hash=sha256:a707888b3f333f60284b7edf1a7410b7f18a31cc96eec7b79a8a1879086de535
     # via -r requirements.in
 paddlepaddle==3.3.1 \
     --hash=sha256:1203e2e1114b49e73a8440b68837ce5c93fdab51fe4838c5e5874ab40f58f747 \
@@ -1213,9 +1213,9 @@ paddlepaddle==3.3.1 \
     --hash=sha256:d7827d867503b502a881c718e3743d9b91648a62d01f93bcd5ba3d7846de5ab5 \
     --hash=sha256:e2661ca8087498e534eef02b64bff4d458d3182afd7ac850bab9904833d35774
     # via -r requirements.in
-paddlex==3.7.2 \
-    --hash=sha256:6a60b4595e2d51460f7f51326672adca86b89ff9ecfd02ac348fb69739e0093c \
-    --hash=sha256:f1678bf650bbaccfd8f0d4e49d0ae631b4685c829fdae6e802ccd90d4fcb9a7f
+paddlex==3.8.0 \
+    --hash=sha256:5320c0fa6a60eb70a2e50478ebc173162e9fa8158777858a6d6a2d79ed03e350 \
+    --hash=sha256:d1ead0d0e21f4a2ec98f8856f6dc2eafd4204018e2d1560de8310a03a9423506
     # via paddleocr
 pandas==3.1.1 \
     --hash=sha256:01bd1d4c5fc999324382d55499cef0f9cc7c1b09d91ae6dabe82f0237e43b3a0 \

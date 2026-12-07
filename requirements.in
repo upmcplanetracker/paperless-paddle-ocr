@@ -15,6 +15,8 @@ Pillow>=10.4
 # in onnxruntime, none of which is used for plain page rendering.
 pymupdf>=1.28.2,<2
 
-# OCR engine (PP-OCRv6 requires PaddleOCR >= 3.7, which needs Paddle 3.x)
+# OCR engine. PP-OCRv6 needs PaddleOCR >= 3.7 (Paddle 3.x). The floor is 3.8,
+# the release the lock and the private _PPOCRV6_LANGS import were last
+# checked against (see ocr_worker.py).
 paddlepaddle>=3.3,<4
-paddleocr>=3.7,<4
+paddleocr>=3.8,<4

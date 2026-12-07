@@ -27,7 +27,7 @@ services:
       PAPERLESS_RUN_MODE: "daemon"
       PAPERLESS_INTERVAL_SECONDS: "3600"
       # Optional: let a paperless Workflow webhook start runs instantly
-      # (POST http://<this-container>:8080/trigger). See README.
+      # (POST http://<this-container>:8080/trigger). See docs/CONFIGURATION.md#webhook-trigger.
       # PAPERLESS_TRIGGER_MODE: "webhook"
       # PAPERLESS_WEBHOOK_TOKEN: "change-me"    # required in webhook mode (openssl rand -hex 32)
       # PAPERLESS_WEBHOOK_COOLDOWN_SECONDS: "60"

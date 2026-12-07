@@ -423,6 +423,29 @@ Having trouble with a large document failing to update after OCR? See
 | `PAPERLESS_HEALTH_STALE_SECONDS` | `1800` | `/health` returns 503 if a run makes no progress for this long. Idle time between runs is always healthy. `0` disables |
 | `LOG_LEVEL` | `INFO` | `DEBUG` adds per-page word counts and confidence |
 
+## Notifications
+
+The worker doesn't send notifications itself. paperless-ngx has no API for
+outside apps to post into its notification pop-ups, which come only from
+paperless' own consumer. If you want to be told when documents are OCR'd or
+fail, use one of these:
+
+- **A paperless-ngx Workflow (no extra software).** When the worker writes
+  its result back, paperless fires its *Document Updated* trigger. Add a
+  Workflow with that trigger, filter it on your output tag (e.g. `ocr_done`)
+  or error tag (e.g. `ocr_failed`), and give it an **Email** or **Webhook**
+  action. You get one notification per document, not one per run. The
+  trigger also fires on any later edit to a document that still has that
+  tag, so expect the odd extra message.
+- **An external notification service.** Point the Workflow's Webhook action
+  at something like [ntfy](https://ntfy.sh), [Gotify](https://gotify.net),
+  [Apprise](https://github.com/caronc/apprise) or Home Assistant to get push
+  notifications on your phone.
+- **Your container monitoring.** Failures are logged as `ERROR` lines with
+  the document ID (`[DOC:123] OCR failed: ...`), and `/health` returns 503
+  when a run stalls. Any log watcher or uptime monitor that can see the
+  container can alert on those.
+
 ## Building the image locally
 
 ```bash

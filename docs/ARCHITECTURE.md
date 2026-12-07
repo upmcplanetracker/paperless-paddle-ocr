@@ -29,6 +29,33 @@ background thread so it stays responsive even mid-OCR-run, and handles each
 connection on its own thread with a socket timeout so one stuck client
 can't block it.
 
+## Run flow
+
+1. Release stale claims: any document still carrying both
+   `PAPERLESS_INPUT_TAG` and `PAPERLESS_PROCESSING_TAG` was left behind by an
+   interrupted worker (restart, OOM kill, image update), so the processing
+   tag is removed and the document re-queued. After
+   `PAPERLESS_MAX_RECOVERIES` interruptions it gets the error tag instead
+   (see [Stale claims](CONFIGURATION.md#documents-stuck-with-the-processing-tag))
+2. Poll paperless-ngx for documents matching `PAPERLESS_INPUT_TAG` that
+   don't have `PAPERLESS_PROCESSING_TAG` and, unless `PAPERLESS_REPROCESS=true`,
+   don't have `PAPERLESS_PROCESSED_TAG`
+3. Apply `PAPERLESS_PROCESSING_TAG` to claim the document before OCR
+4. Download each matching document
+5. If it's a PDF, render each page to an image with PyMuPDF; otherwise use
+   the image directly
+6. Run PaddleOCR over each page/image with the default model, or with the
+   model picked by the document's `OCR_TAG_MODELS` tag if it has one
+7. `PATCH` the document's `content` field with the extracted text, remove the
+   processing and input tags, and apply the processed/output tag. On OCR
+   failure, remove the processing and input tags and apply the error tag, so
+   the document leaves the queue (re-apply the input tag to retry). On
+   final-update failure, make a best-effort attempt to remove the processing
+   tag; the input tag stays and the cached OCR text is reused on the next run
+8. Sleep for `PAPERLESS_INTERVAL_SECONDS` and repeat (daemon mode), or exit
+   (oneshot mode). With `PAPERLESS_TRIGGER_MODE=webhook`, a `POST /trigger`
+   ends the sleep early (see [Webhook trigger](CONFIGURATION.md#webhook-trigger))
+
 ## Tag writes
 
 The candidate list is read once per run, but a run can last hours. Every

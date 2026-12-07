@@ -81,7 +81,7 @@ that still have the input tag would be OCR'd again.
 |---|---|---|
 | `PAPERLESS_RUN_MODE` | `daemon` | `daemon` (loop forever) or `oneshot` (run once, exit) |
 | `PAPERLESS_INTERVAL_SECONDS` | `3600` | Seconds between polling runs in daemon mode. With `PAPERLESS_TRIGGER_MODE=webhook` this is the fallback poll; `0` disables it (webhook only). `0` is rejected in `poll` mode |
-| `PAPERLESS_TRIGGER_MODE` | `poll` | What starts a run in daemon mode: `poll` (timer only) or `webhook` (`POST /trigger` on `PAPERLESS_HEALTH_PORT` starts one immediately, timer as fallback). See [the README](../README.md#3-optional-start-ocr-instantly-with-a-paperless-webhook) for the paperless Workflow setup |
+| `PAPERLESS_TRIGGER_MODE` | `poll` | What starts a run in daemon mode: `poll` (timer only) or `webhook` (`POST /trigger` on `PAPERLESS_HEALTH_PORT` starts one immediately, timer as fallback). See [Webhook trigger](#webhook-trigger) for the paperless Workflow setup |
 | `PAPERLESS_WEBHOOK_TOKEN` | *(none)* | Shared secret for `POST /trigger`: requests must send `Authorization: Bearer <token>` or `X-Webhook-Token: <token>`, otherwise 401. Required in webhook mode unless `PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED=true` |
 | `PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED` | `false` | Start in webhook mode without a token. Anyone who can reach the port can then start runs; only use it on a network you trust |
 | `PAPERLESS_WEBHOOK_COOLDOWN_SECONDS` | `60` | Minimum seconds between the end of a run and a webhook-triggered run. Prevents the worker's own tag edits (which also fire the paperless workflow) from causing a tight retry loop, e.g. on a document whose final update keeps failing. `0` disables |
@@ -89,6 +89,82 @@ that still have the input tag would be OCR'd again.
 | `PAPERLESS_STARTUP_TIMEOUT` | `60` | Seconds to wait for the paperless API to become reachable at boot |
 | `PAPERLESS_HEALTH_PORT` | `8080` | Port for the internal `/health` endpoint used by the Docker `HEALTHCHECK` (and `/trigger` in webhook mode). It doesn't need to be published on the host |
 | `PAPERLESS_HEALTH_STALE_SECONDS` | `1800` | While a run is in progress, `/health` returns 503 if no progress (a page OCR'd, an API step finished) has been made for this many seconds. Idle time between polls is always healthy. `0` disables the check — see [Health check](#health-check) |
+
+## Webhook trigger
+
+By default the worker polls every `PAPERLESS_INTERVAL_SECONDS` (1 hour), so
+a newly tagged document can wait up to an hour. To start right away, switch
+on the webhook trigger and have a paperless-ngx Workflow call it whenever a
+document gets your input tag. Polling stays on as a fallback, so nothing is
+missed if the worker was down when the webhook fired.
+
+**Worker side.** Add to the worker's environment:
+
+```bash
+PAPERLESS_TRIGGER_MODE=webhook
+PAPERLESS_WEBHOOK_TOKEN=<long random string>   # required; e.g. openssl rand -hex 32
+# PAPERLESS_INTERVAL_SECONDS=3600              # fallback poll; 0 = webhook only
+# PAPERLESS_WEBHOOK_COOLDOWN_SECONDS=60        # min gap after a run before a webhook-triggered run
+```
+
+The worker then accepts `POST /trigger` on `PAPERLESS_HEALTH_PORT` (8080
+inside the container). paperless-ngx must be able to reach that port. The
+simplest way is to put both containers on the same Docker/Podman network
+and use the worker's container name as the hostname. No host port mapping
+is needed, and none is recommended.
+
+The worker refuses to start in webhook mode without a token. If the port
+is only reachable from a network you fully trust, you can opt out with
+`PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED=true`.
+
+**Paperless side.** In paperless-ngx go to *Workflows → Create*:
+
+1. **Triggers**: add a **Document Updated** trigger with *Has these tag(s)*
+   set to your `PAPERLESS_INPUT_TAG` (e.g. `to_ocr`). If documents can get
+   the tag during consumption (a mail rule or another workflow), add a second
+   **Document Added** trigger with the same tag filter. Model tags from
+   `OCR_TAG_MODELS` don't need their own trigger.
+2. **Actions**: add a **Webhook** action:
+
+   | Field | Value |
+   |---|---|
+   | Webhook url | `http://<worker-container-name>:8080/trigger` (e.g. `http://paperless-paddle-ocr:8080/trigger`) |
+   | Use parameters for webhook body | Off |
+   | Send webhook payload as JSON | Off (either works; the body is ignored) |
+   | Webhook body / params | Leave empty |
+   | Webhook headers | `Authorization` = `Bearer <your PAPERLESS_WEBHOOK_TOKEN>` (`X-Webhook-Token` = `<token>` also works) |
+   | Include document | **Off**. The worker downloads the file itself, and bodies over 1 MiB are rejected with 413 |
+
+The worker doesn't read the payload: a webhook only means "poll now", and
+the worker finds the work with the same tag query as a timed poll. That makes
+it safe for the webhook to fire more often than needed (the worker's own tag
+edits fire the workflow too; the extra poll finds the document already
+claimed and skips it). Webhooks that arrive during a run are merged into one
+re-poll afterwards.
+
+A webhook-triggered run starts no sooner than
+`PAPERLESS_WEBHOOK_COOLDOWN_SECONDS` (default 60) after the previous run
+ended. Without it, a document whose final update keeps failing (for example
+the [upload-size limit](#troubleshooting)) would have its processing tag
+removed, which re-triggers the workflow and starts the next retry
+immediately, in an endless loop. Stale-claim recovery is unaffected: it
+still runs at the start of every run.
+
+To test from the paperless container (or any host on the same network):
+
+```bash
+curl -i -X POST -H "Authorization: Bearer <token>" http://<worker-container-name>:8080/trigger
+# HTTP/1.0 202 Accepted ... queued
+```
+
+The worker logs `Run requested via webhook from <ip>` and starts a run.
+Responses: `202` queued, `401` token missing or wrong, `404`
+`PAPERLESS_TRIGGER_MODE` is not `webhook`, `413` body too large (turn off
+*Include document*).
+
+If paperless logs that it refused to send the webhook to an internal address
+or port, check the webhook URL restrictions in the paperless-ngx
+configuration docs.
 
 ## OCR engine (PaddleOCR PP-OCRv6)
 
@@ -122,6 +198,16 @@ these rules apply with `PAPERLESS_DOWNLOAD_ORIGINAL=true` or when paperless
 kept no archive version.
 
 ### Languages and models
+
+PaddleOCR reads a page in two steps, each with its own model. **Detection**
+(`OCR_DET_MODEL`) finds where the text is and is mostly language-independent.
+**Recognition** (`OCR_REC_MODEL`) reads the characters, so it decides which
+languages can be read: an English model can't read Arabic. You rarely need to
+set the detection model, as the worker pairs a sensible one automatically.
+Page rotation (`OCR_DOC_ORIENTATION`) and straightening (`OCR_DOC_UNWARPING`)
+use separate models and don't depend on the language.
+
+Precedence when several settings apply: **model tag > `OCR_REC_MODEL` > `OCR_LANG`**.
 
 PP-OCRv6 is one model covering Chinese (`ch`, `chinese_cht`), English,
 Japanese (`japan`) and the Latin-script languages (`fr`, `de`, `es`, `it`,
@@ -170,7 +256,7 @@ OCR_TAG_MODELS: "ppocr_ar=ar, ppocr_ru=ru, ppocr_hi=devanagari_PP-OCRv5_mobile_r
 | `ppocr_ar` alone | Nothing — the input tag is still what queues a document |
 
 - **The input tag still queues the document.** Model tags only choose the
-  model, so the queue, the [webhook trigger](../README.md#3-optional-start-ocr-instantly-with-a-paperless-webhook)
+  model, so the queue, the [webhook trigger](#webhook-trigger)
   workflow and stale-claim recovery all stay keyed on the one input tag.
   (paperless workflow triggers match exact tag names, so this is also what
   keeps the workflow to a single trigger.)
@@ -194,6 +280,15 @@ OCR_TAG_MODELS: "ppocr_ar=ar, ppocr_ru=ru, ppocr_hi=devanagari_PP-OCRv5_mobile_r
   document logs `Using <models> (tag <name>)` when a model tag applies.
 - Tag names are matched case-insensitively and must not be any tag the
   worker manages itself (input, output, error, processing, processed).
+
+To check which model was used, look at the startup log and the per-document line:
+
+```
+OCR MODELS             : PP-OCRv6_small_det + PP-OCRv6_small_rec
+OCR TAG MODEL          : ppocr_ar -> PaddleOCR's PP-OCRv5 model for lang=ar (OCR_TIER not used)
+OCR TAG MODEL          : ppocr_hi -> PP-OCRv5_server_det + devanagari_PP-OCRv5_mobile_rec
+[DOC:42] Using PP-OCRv5_server_det + arabic_PP-OCRv5_mobile_rec (tag ppocr_ar)
+```
 
 ## Logging
 
@@ -229,6 +324,26 @@ Quadlet `HealthOnFailure=kill` plus `Restart=on-failure`) if you want a
 hung worker restarted automatically. Keep the threshold well above your
 slowest single page and above `PAPERLESS_HTTP_TIMEOUT`, or a restart can
 interrupt a long OCR run that was still progressing.
+
+## Notifications
+
+The worker doesn't send notifications itself. paperless-ngx has no API for
+outside apps to post into its notification pop-ups. Options:
+
+- **A paperless-ngx Workflow (no extra software).** When the worker writes
+  its result back, paperless fires its *Document Updated* trigger. Add a
+  Workflow with that trigger, filter it on your output tag (e.g. `ocr_done`)
+  or error tag (e.g. `ocr_failed`), and give it an **Email** or **Webhook**
+  action. You get one notification per document. The trigger also fires on
+  any later edit to a document that still has that tag, so expect the odd
+  extra message.
+- **An external notification service.** Point the Workflow's Webhook action
+  at [ntfy](https://ntfy.sh), [Gotify](https://gotify.net),
+  [Apprise](https://github.com/caronc/apprise) or Home Assistant for push
+  notifications.
+- **Your container monitoring.** Failures are logged as `ERROR` lines with
+  the document ID (`[DOC:123] OCR failed: ...`), and `/health` returns 503
+  when a run stalls.
 
 ## Hardening the container
 

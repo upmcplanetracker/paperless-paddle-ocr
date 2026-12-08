@@ -26,3 +26,4 @@ htmlcov/
 
 docker-compose*.yml
 Dockerfile
+podman/

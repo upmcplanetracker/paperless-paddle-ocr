@@ -25,7 +25,7 @@ document, or when you want PaddleOCR's accuracy on scans or non-Latin scripts.
 - **Tag-driven**: queue documents with an input tag, get output/error tags back
 - **Many languages**, set globally or [per document with a tag](docs/CONFIGURATION.md#choosing-a-model-per-document)
 - **Optional webhook** so a paperless Workflow starts OCR the moment a document is tagged
-- **Self-healing**: interrupted documents are re-queued, and OCR text is cached so a failed update never redoes the OCR
+- **Self-healing**: a stopped or crashed worker resumes a document at the page it reached, and OCR text is cached so a failed update never redoes the OCR
 - **No poppler or system OCR binaries**: PDFs are rendered with PyMuPDF
 - **Runs as non-root** with a `HEALTHCHECK` that fails if a run stalls
 
@@ -43,6 +43,13 @@ cp .env.example .env
 docker compose up -d
 docker compose logs -f
 ```
+
+### Podman Quadlet (rootless)
+
+[`podman/`](podman) has a Quadlet equivalent of `docker-compose.yml`. The
+install steps are at the top of
+[`paperless-paddle-ocr.container`](podman/paperless-paddle-ocr.container);
+details in [docs/CONFIGURATION.md](docs/CONFIGURATION.md#podman-quadlet-rootless).
 
 ### Plain `docker run`
 
@@ -62,7 +69,8 @@ The worker polls hourly, OCRs it, and writes the text into the document's conten
 
 ## Configuration
 
-Everything is set with environment variables. The ones you'll most likely touch:
+Everything is set with environment variables, checked at startup (a typo is
+reported, not silently ignored). The ones you'll most likely touch:
 
 | Variable | Default | What it does |
 |---|---|---|
@@ -75,13 +83,15 @@ Everything is set with environment variables. The ones you'll most likely touch:
 | `OCR_TIER` | `small` | `tiny`, `small` or `medium` (speed vs accuracy) |
 | `PAPERLESS_DRY_RUN` | `false` | Log what would change without writing |
 
+On/off settings take `true`/`false`, `yes`/`no`, `on`/`off` or `1`/`0`, in any case.
+
 The full reference is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 
 - [All environment variables](docs/CONFIGURATION.md#paperless-connection)
 - [Languages and per-document models](docs/CONFIGURATION.md#languages-and-models)
 - [Webhook trigger](docs/CONFIGURATION.md#webhook-trigger) (instant start from a paperless Workflow)
 - [Notifications](docs/CONFIGURATION.md#notifications)
-- [Health check](docs/CONFIGURATION.md#health-check), [container hardening](docs/CONFIGURATION.md#hardening-the-container) and [troubleshooting](docs/CONFIGURATION.md#troubleshooting)
+- [Stopping and restarts](docs/CONFIGURATION.md#stopping-and-restarts), [health check](docs/CONFIGURATION.md#health-check), [container hardening](docs/CONFIGURATION.md#hardening-the-container) and [troubleshooting](docs/CONFIGURATION.md#troubleshooting)
 
 ## How it works
 
@@ -93,7 +103,9 @@ Step-by-step detail is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#run-flow).
 ## Limitations
 
 - CPU-only; no GPU support is wired up
-- Run **one worker per paperless instance** (stale-claim recovery assumes it; set `PAPERLESS_RECOVER_STALE_CLAIMS=false` if you run more)
+- Run **one worker per paperless instance**. More than one isn't supported ([why](docs/CONFIGURATION.md#one-worker-per-paperless-instance))
+- A tag edit made in the instant between the worker re-reading a document's tags and writing them back can be lost ([details](docs/CONFIGURATION.md#tag-edits-made-at-the-moment-the-worker-writes))
+- Image files over about 179 megapixels can't be opened, so they fail with the error tag ([details](docs/CONFIGURATION.md#images-over-about-179-megapixels))
 - `linux/amd64` only: paddlepaddle stopped publishing Linux aarch64 wheels after 3.2.2. I have no arm64 hardware to test with; open an issue if you can help
 - Each document is OCR'd with one model, so documents mixing two non-Latin scripts read best in the script the chosen model covers
 - Not load-tested against paperless instances with thousands of matching documents per run

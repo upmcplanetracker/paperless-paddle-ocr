@@ -207,10 +207,10 @@ def test_negative_cooldown_is_rejected(monkeypatch):
 
 @pytest.fixture
 def fake_time(monkeypatch):
-    """Freeze time.monotonic and record time.sleep calls."""
+    """Freeze time.monotonic and record the (interruptible) sleeps."""
     state = {"now": 1000.0, "sleeps": []}
     monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: state["now"])
-    monkeypatch.setattr(ocr_worker.time, "sleep", lambda s: state["sleeps"].append(s))
+    monkeypatch.setattr(ocr_worker, "_interruptible_sleep", lambda s: state["sleeps"].append(s))
     return state
 
 
@@ -249,7 +249,7 @@ def test_requests_during_cooldown_fold_into_the_next_run(monkeypatch, wake, fake
         wake.request()
         wake.request()
 
-    monkeypatch.setattr(ocr_worker.time, "sleep", sleep_and_receive_more_webhooks)
+    monkeypatch.setattr(ocr_worker, "_interruptible_sleep", sleep_and_receive_more_webhooks)
     wake.request()
     ocr_worker.wait_for_next_run(run_ended_at=1000.0)
     # nothing left pending: the run about to start covers those requests

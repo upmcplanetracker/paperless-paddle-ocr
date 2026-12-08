@@ -12,8 +12,16 @@ needed). Text is extracted with the current PaddleOCR `predict()` API
 and was removed from this script).
 
 All behaviour is controlled via environment variables so the container can
-be configured entirely from docker-compose.yml — see README/.env.example
-or the table below.
+be configured entirely from docker-compose.yml or the Podman Quadlet in
+podman/ — see README/.env.example or the table below. Every value is checked
+at startup and all problems are reported at once: true/false settings accept
+1/true/yes/on or 0/false/no/off (blank = default), and anything else is an
+error rather than a silent "false".
+
+SIGTERM/SIGINT stop the worker gracefully: the current page finishes and is
+checkpointed, the document is handed back to the queue (not counted as a
+crash), and the process exits 0. Allow a stop timeout of a couple of
+minutes (StopTimeout / stop_grace_period). A second signal exits at once.
 
 Paperless connection
 ---------------------
@@ -59,7 +67,8 @@ PAPERLESS_MAX_RECOVERIES  Times a document's stale claim is released before
 Run behaviour
 --------------
 PAPERLESS_RUN_MODE          "daemon" (loop forever) or "oneshot" (run once
-                             and exit). Default: daemon
+                             and exit; exit code 1 if the run failed).
+                             Default: daemon
 PAPERLESS_INTERVAL_SECONDS  Seconds between polling runs in daemon mode
                              (default: 3600). In webhook trigger mode this
                              is the fallback poll interval; 0 disables the
@@ -149,11 +158,14 @@ OCR_CACHE_DIR       Where PaddleOCR/PaddleX model weights are downloaded to
                      as a volume so models survive container restarts.
                      Extracted OCR text is also cached here (under
                      results/) before a paperless update, so a failed
-                     update doesn't lose the OCR work — see
+                     update doesn't lose the OCR work, and per-page
+                     checkpoints (*.pages) so an interrupted OCR resumes
+                     at the next page instead of page 1 — see
                      docs/CONFIGURATION.md#troubleshooting.
 OCR_RESULTS_CACHE_MAX_AGE_DAYS
-                    Cached OCR text older than this many days is deleted
-                     at startup (default: 30). 0 keeps it forever.
+                    Cached OCR text and checkpoints not used for this many
+                     days are deleted at startup (default: 30). Reusing a
+                     cached result resets its age. 0 keeps them forever.
 
 Logging
 --------
@@ -162,19 +174,24 @@ LOG_LEVEL           Python logging level (default: INFO)
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import hmac
 import io
+import itertools
 import json
 import logging
+import math
 import os
+import signal
 import socket
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import numpy as np
 import requests
@@ -185,14 +202,40 @@ from PIL import Image, ImageOps
 # ---------------------------------------------------------------------------
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    return os.environ.get(name, str(default)).strip().lower() in ("1", "true", "yes", "on")
-
-
-# Bad numeric env values are collected here instead of raising at import
-# time (before logging is set up, as a bare traceback); main() reports them
-# all at once and exits.
+# Bad env values are collected here instead of raising at import time
+# (before logging is set up, as a bare traceback); main() reports them all
+# at once and exits.
 CONFIG_ERRORS: list[str] = []
+
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    """Read a true/false env var; unset or blank means ``default``.
+
+    Anything other than 1/true/yes/on or 0/false/no/off is a config error
+    instead of a silent "false", so a typo such as PAPERLESS_DRY_RUN=ture
+    can't turn a dry run into real writes.
+    """
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in _TRUE_VALUES:
+        return True
+    if raw in _FALSE_VALUES:
+        return False
+    CONFIG_ERRORS.append(f"{name} must be true or false (got {raw!r}).")
+    return default
+
+
+def _env_str(name: str, default: str = "") -> str:
+    """Read a string env var with surrounding whitespace removed.
+
+    Env files keep trailing spaces, and a tag name like "to_ocr " would
+    never match the real tag (the worker would create a second one).
+    """
+    return os.environ.get(name, default).strip()
 
 
 def _env_int(name: str, default: int) -> int:
@@ -213,10 +256,15 @@ def _env_float(name: str, default: float) -> float:
     if not raw:
         return default
     try:
-        return float(raw)
+        value = float(raw)
     except ValueError:
         CONFIG_ERRORS.append(f"{name} must be a number (got {raw!r}).")
         return default
+    if not math.isfinite(value):
+        # float() accepts "inf" and "nan"; neither is a usable timeout or delay.
+        CONFIG_ERRORS.append(f"{name} must be a finite number (got {raw!r}).")
+        return default
+    return value
 
 
 # ISO-style codes people reach for (and that older docs here suggested) that
@@ -231,24 +279,22 @@ def _normalize_ocr_lang(value: str) -> str:
 
 
 def _processed_tag_name() -> str:
-    return os.environ.get("PAPERLESS_PROCESSED_TAG") or os.environ.get(
-        "PAPERLESS_TRACKING_TAG", "paddle_processed"
-    )
+    return _env_str("PAPERLESS_PROCESSED_TAG") or _env_str("PAPERLESS_TRACKING_TAG", "paddle_processed")
 
 
 class Config:
     # Paperless connection
-    PAPERLESS_BASE_URL = os.environ.get("PAPERLESS_BASE_URL", "").rstrip("/")
-    PAPERLESS_API_TOKEN = os.environ.get("PAPERLESS_API_TOKEN", "")
+    PAPERLESS_BASE_URL = _env_str("PAPERLESS_BASE_URL").rstrip("/")
+    PAPERLESS_API_TOKEN = _env_str("PAPERLESS_API_TOKEN")
     PAPERLESS_VERIFY_SSL = _env_bool("PAPERLESS_VERIFY_SSL", True)
     PAPERLESS_HTTP_TIMEOUT = _env_float("PAPERLESS_HTTP_TIMEOUT", 300)
     PAPERLESS_DOWNLOAD_ORIGINAL = _env_bool("PAPERLESS_DOWNLOAD_ORIGINAL", False)
 
     # Tagging / workflow
-    PAPERLESS_INPUT_TAG = os.environ.get("PAPERLESS_INPUT_TAG", "") or None
-    PAPERLESS_OUTPUT_TAG = os.environ.get("PAPERLESS_OUTPUT_TAG", "") or None
-    PAPERLESS_ERROR_TAG = os.environ.get("PAPERLESS_ERROR_TAG", "") or None
-    PAPERLESS_PROCESSING_TAG = os.environ.get("PAPERLESS_PROCESSING_TAG", "paddle_processing")
+    PAPERLESS_INPUT_TAG = _env_str("PAPERLESS_INPUT_TAG") or None
+    PAPERLESS_OUTPUT_TAG = _env_str("PAPERLESS_OUTPUT_TAG") or None
+    PAPERLESS_ERROR_TAG = _env_str("PAPERLESS_ERROR_TAG") or None
+    PAPERLESS_PROCESSING_TAG = _env_str("PAPERLESS_PROCESSING_TAG", "paddle_processing")
     PAPERLESS_PROCESSED_TAG = _processed_tag_name()
     PAPERLESS_REPROCESS = _env_bool("PAPERLESS_REPROCESS", False)
     PAPERLESS_DRY_RUN = _env_bool("PAPERLESS_DRY_RUN", False)
@@ -256,25 +302,25 @@ class Config:
     PAPERLESS_MAX_RECOVERIES = _env_int("PAPERLESS_MAX_RECOVERIES", 3)
 
     # Run behaviour
-    PAPERLESS_RUN_MODE = os.environ.get("PAPERLESS_RUN_MODE", "daemon").lower()
+    PAPERLESS_RUN_MODE = _env_str("PAPERLESS_RUN_MODE", "daemon").lower()
     PAPERLESS_INTERVAL_SECONDS = _env_int("PAPERLESS_INTERVAL_SECONDS", 3600)
     PAPERLESS_DELAY_SECONDS = _env_float("PAPERLESS_DELAY_SECONDS", 1.0)
     PAPERLESS_STARTUP_TIMEOUT = _env_int("PAPERLESS_STARTUP_TIMEOUT", 60)
     PAPERLESS_HEALTH_PORT = _env_int("PAPERLESS_HEALTH_PORT", 8080)
     PAPERLESS_HEALTH_STALE_SECONDS = _env_int("PAPERLESS_HEALTH_STALE_SECONDS", 1800)
-    PAPERLESS_TRIGGER_MODE = os.environ.get("PAPERLESS_TRIGGER_MODE", "poll").strip().lower()
-    PAPERLESS_WEBHOOK_TOKEN = os.environ.get("PAPERLESS_WEBHOOK_TOKEN", "") or None
+    PAPERLESS_TRIGGER_MODE = _env_str("PAPERLESS_TRIGGER_MODE", "poll").lower()
+    PAPERLESS_WEBHOOK_TOKEN = _env_str("PAPERLESS_WEBHOOK_TOKEN") or None
     PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED = _env_bool("PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED", False)
     PAPERLESS_WEBHOOK_COOLDOWN_SECONDS = _env_int("PAPERLESS_WEBHOOK_COOLDOWN_SECONDS", 60)
 
     # OCR engine
     OCR_LANG = _normalize_ocr_lang(os.environ.get("OCR_LANG", "en"))
     OCR_DPI = _env_int("OCR_DPI", 200)
-    OCR_TIER = os.environ.get("OCR_TIER", "small").lower()
-    OCR_REC_MODEL = os.environ.get("OCR_REC_MODEL", "").strip() or None
-    OCR_DET_MODEL = os.environ.get("OCR_DET_MODEL", "").strip() or None
-    OCR_TAG_MODELS = os.environ.get("OCR_TAG_MODELS", "").strip()
-    OCR_ENGINE = os.environ.get("OCR_ENGINE", "paddle").lower()
+    OCR_TIER = _env_str("OCR_TIER", "small").lower()
+    OCR_REC_MODEL = _env_str("OCR_REC_MODEL") or None
+    OCR_DET_MODEL = _env_str("OCR_DET_MODEL") or None
+    OCR_TAG_MODELS = _env_str("OCR_TAG_MODELS")
+    OCR_ENGINE = _env_str("OCR_ENGINE", "paddle").lower()
     OCR_ENABLE_MKLDNN = _env_bool("OCR_ENABLE_MKLDNN", False)
     OCR_THREADS = _env_int("OCR_THREADS", 4)
     OCR_DOC_ORIENTATION = _env_bool("OCR_DOC_ORIENTATION", True)
@@ -282,14 +328,13 @@ class Config:
     OCR_PROGRESS_PERCENT = _env_int("OCR_PROGRESS_PERCENT", 25)
     OCR_MAX_PAGE_PIXELS = _env_int("OCR_MAX_PAGE_PIXELS", 50_000_000)
     OCR_RESULTS_CACHE_MAX_AGE_DAYS = _env_int("OCR_RESULTS_CACHE_MAX_AGE_DAYS", 30)
-    OCR_CACHE_DIR = Path(os.environ.get("OCR_CACHE_DIR", "/app/.paddle_cache"))
+    OCR_CACHE_DIR = Path(_env_str("OCR_CACHE_DIR", "/app/.paddle_cache"))
 
-    LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
+    LOG_LEVEL = _env_str("LOG_LEVEL", "INFO").upper()
 
 
 # Point PaddleOCR/PaddleX/HF model caches at a writable, persistent dir
 # BEFORE paddleocr is imported anywhere below.
-Config.OCR_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(Config.OCR_CACHE_DIR / "paddlex"))
 os.environ.setdefault("HF_HOME", str(Config.OCR_CACHE_DIR / "huggingface"))
 os.environ.setdefault("MODELSCOPE_CACHE", str(Config.OCR_CACHE_DIR / "modelscope"))
@@ -298,11 +343,38 @@ os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
 # Extracted text is cached here before the PATCH to paperless, so a failed
 # update (e.g. an oversized payload rejected by Django) doesn't throw away
-# hours of OCR work — see docs/CONFIGURATION.md#troubleshooting.
+# hours of OCR work — see docs/CONFIGURATION.md#troubleshooting. Per-page
+# checkpoints of a running OCR live here too, see PageCheckpoint.
 OCR_RESULTS_CACHE_DIR = Config.OCR_CACHE_DIR / "results"
-# The cached text is the full content of the user's documents, so keep the
-# directory (and each file, see _save_cached_text) private to this user.
-OCR_RESULTS_CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
+def _prepare_cache_dirs() -> str | None:
+    """Create OCR_CACHE_DIR and results/ and prove they're writable.
+
+    Returns an error message instead of raising: this runs at import time,
+    before logging is configured. The usual cause is a rootless Podman bind
+    mount owned by the host user, which the container's uid 1000 can't write.
+    """
+    try:
+        Config.OCR_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        # The cached text is the full content of the user's documents, so keep
+        # the directory (and each file, see _atomic_write_text) private.
+        OCR_RESULTS_CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        probe = OCR_RESULTS_CACHE_DIR / f".write-test-{os.getpid()}"
+        probe.write_bytes(b"")
+        probe.unlink()
+    except OSError as exc:
+        return (
+            f"OCR_CACHE_DIR {Config.OCR_CACHE_DIR} is not writable by uid {os.getuid()}: {exc}. "
+            "With a bind mount under rootless Podman, add UserNS=keep-id:uid=1000,gid=1000 to the "
+            "Quadlet (or mount it with :U), or use a named volume."
+        )
+    return None
+
+
+_cache_dir_error = _prepare_cache_dirs()
+if _cache_dir_error:
+    CONFIG_ERRORS.append(_cache_dir_error)
 
 # Per-document count of stale processing claims released after the worker
 # was interrupted mid-document; see recover_stale_claims().
@@ -378,6 +450,53 @@ SESSION.headers.update(
 _TAG_ID_CACHE: dict[str, int] = {}
 
 
+class UnexpectedResponseError(requests.RequestException):
+    """paperless answered 2xx with a body that isn't what the API returns.
+
+    Usually a reverse proxy, SSO login page or captive portal in front of
+    paperless. It subclasses RequestException so every caller treats it like
+    any other failed API call: log it and write nothing, rather than act on
+    data it misread (e.g. PATCH a tag list that dropped the user's tags).
+    """
+
+
+class OCREngineUnavailableError(RuntimeError):
+    """The OCR engine couldn't be built (model download failed, bad backend).
+
+    That says nothing about the document, so the run stops with every
+    document still queued instead of error-tagging the whole queue.
+    """
+
+
+class ImageTooLargeError(ValueError):
+    """An image file is over Pillow's decompression-bomb limit.
+
+    Pillow refuses to open images above 2 x Image.MAX_IMAGE_PIXELS (about
+    179 MP) at all, so OCR_MAX_PAGE_PIXELS never gets the chance to scale
+    them down. The document fails with the error tag.
+    """
+
+
+class ShutdownRequested(BaseException):
+    """SIGTERM/SIGINT arrived; unwind to main() and exit cleanly.
+
+    A BaseException so the per-document ``except Exception`` handlers can't
+    swallow it and record a shutdown as an OCR failure.
+    """
+
+
+# Set by the SIGTERM/SIGINT handler (see install_signal_handlers). Checked
+# between pages, documents and waits so `podman stop` ends the worker at a
+# safe point instead of being SIGKILLed mid-document.
+SHUTDOWN = threading.Event()
+
+
+def _interruptible_sleep(seconds: float) -> None:
+    """Sleep up to ``seconds``; raise ShutdownRequested if asked to stop."""
+    if SHUTDOWN.wait(max(0.0, seconds)):
+        raise ShutdownRequested
+
+
 # ---------------------------------------------------------------------------
 # Liveness heartbeat (read by the /health endpoint)
 # ---------------------------------------------------------------------------
@@ -448,15 +567,31 @@ class ProgressTracker:
     milestones at once (short documents) only one line is logged. Tracking
     is disabled when ``percent`` <= 0 or the document has fewer than two
     pages, since there is nothing to report part-way through.
+
+    ``resumed_pages`` is how many pages a checkpoint already supplied; they
+    don't count toward the ETA (they took no time in this run), and
+    milestones they already passed aren't logged again.
     """
 
-    def __init__(self, doc_id: int | None, total_pages: int, percent: int, clock=time.monotonic) -> None:
+    def __init__(
+        self,
+        doc_id: int | None,
+        total_pages: int,
+        percent: int,
+        clock=time.monotonic,
+        resumed_pages: int = 0,
+    ) -> None:
         self.doc_id = doc_id
         self.total_pages = total_pages
         self.percent = min(percent, 100)
+        self.resumed_pages = resumed_pages
         self._clock = clock
         self._start = clock()
         self._next_milestone = float(self.percent)
+        if self.enabled and resumed_pages > 0:
+            resumed_pct = resumed_pages * 100 / total_pages
+            while self._next_milestone <= resumed_pct:
+                self._next_milestone += self.percent
 
     @property
     def enabled(self) -> bool:
@@ -473,7 +608,8 @@ class ProgressTracker:
             self._next_milestone += self.percent
 
         elapsed = self._clock() - self._start
-        remaining = elapsed / pages_done * (self.total_pages - pages_done)
+        done_this_run = pages_done - self.resumed_pages
+        remaining = elapsed / done_this_run * (self.total_pages - pages_done) if done_this_run > 0 else 0.0
         logger.info(
             "[DOC:%s] OCR progress: %d/%d pages (%d%%), elapsed %s, ETA %s",
             self.doc_id,
@@ -765,17 +901,19 @@ def capped_scale(width: float, height: float, max_pixels: int) -> float:
     return (max_pixels / area) ** 0.5
 
 
-def iter_pdf_page_images(pdf_bytes: bytes, dpi: int, doc_id: int | None = None):
+def iter_pdf_page_images(pdf_bytes: bytes, dpi: int, doc_id: int | None = None, start_page: int = 1):
     """Yield (page_number, PIL.Image) one page at a time to keep memory low.
 
     Pages that would exceed OCR_MAX_PAGE_PIXELS at ``dpi`` (a PDF page can be
     200 inches on a side) are rendered at a lower resolution instead. The
     pixmap's raw RGB samples are wrapped directly, with no PNG round-trip.
+    Pages before ``start_page`` (already OCR'd, from a checkpoint) aren't
+    rendered at all.
     """
     base_zoom = dpi / 72
     doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     try:
-        for i in range(doc.page_count):
+        for i in range(max(0, start_page - 1), doc.page_count):
             page = doc[i]
             zoom = base_zoom * capped_scale(
                 page.rect.width * base_zoom, page.rect.height * base_zoom, Config.OCR_MAX_PAGE_PIXELS
@@ -801,10 +939,22 @@ def iter_pdf_page_images(pdf_bytes: bytes, dpi: int, doc_id: int | None = None):
         doc.close()
 
 
-def pdf_page_count(pdf_bytes: bytes) -> int:
-    """Return the number of pages in a PDF without rendering anything."""
+def pdf_page_count(pdf_bytes: bytes, doc_id: int | None = None) -> int:
+    """Return the number of pages in a PDF without rendering anything.
+
+    PyMuPDF silently repairs a damaged PDF (e.g. a truncated archive file)
+    when it opens it, which can drop pages; say so, so a short result
+    written back to paperless isn't a silent loss.
+    """
     doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     try:
+        if getattr(doc, "is_repaired", False):
+            logger.warning(
+                "[DOC:%s] PDF is damaged and was repaired when opened (%d page(s) readable); "
+                "check the OCR'd text is complete",
+                doc_id,
+                doc.page_count,
+            )
         return doc.page_count
     finally:
         doc.close()
@@ -846,32 +996,76 @@ def image_frame_count(image: Image.Image, mime_type: str) -> int:
     return 1
 
 
-def iter_image_frames(image: Image.Image, mime_type: str, doc_id: int | None = None):
-    """Yield (page_number, PIL.Image) for each page of an image file."""
-    for index in range(image_frame_count(image, mime_type)):
+def iter_image_frames(image: Image.Image, mime_type: str, doc_id: int | None = None, start_page: int = 1):
+    """Yield (page_number, PIL.Image) for each page of an image file,
+    starting at ``start_page``."""
+    for index in range(max(0, start_page - 1), image_frame_count(image, mime_type)):
         image.seek(index)
         yield index + 1, fit_image(image, doc_id)
 
 
-def _ocr_pages(ocr: PaddleOCR, pages, total_pages: int, doc_id: int | None) -> list[str]:
+def _ocr_pages(
+    ocr: PaddleOCR,
+    pages,
+    total_pages: int,
+    doc_id: int | None,
+    done: list[str] | None = None,
+    on_page=None,
+) -> list[str]:
     """OCR an iterable of (page_number, PIL.Image), closing each image after use.
+
+    ``done`` holds the text of pages a checkpoint already supplied (pages
+    1..len(done)); ``pages`` must start right after them. ``on_page(page,
+    text)`` is called after each page, before the next one starts, so a
+    checkpoint is on disk before a shutdown is honoured. A requested
+    shutdown is checked before every page and raises ShutdownRequested.
 
     Beats the health heartbeat after every page and logs progress
     milestones for multi-page documents.
     """
-    progress = ProgressTracker(doc_id, total_pages, Config.OCR_PROGRESS_PERCENT)
-    parts: list[str] = []
+    parts: list[str] = list(done or [])
+    progress = ProgressTracker(doc_id, total_pages, Config.OCR_PROGRESS_PERCENT, resumed_pages=len(parts))
     for page_num, image in pages:
         try:
+            if SHUTDOWN.is_set():
+                raise ShutdownRequested
             text, avg_conf = ocr_image(ocr, image)
-            conf_str = f", avg conf {avg_conf:.2f}" if avg_conf is not None else ""
-            logger.debug("[DOC:%s] Page %d: %d word(s)%s", doc_id, page_num, len(text.split()), conf_str)
-            parts.append(text)
         finally:
             image.close()
+        conf_str = f", avg conf {avg_conf:.2f}" if avg_conf is not None else ""
+        logger.debug("[DOC:%s] Page %d: %d word(s)%s", doc_id, page_num, len(text.split()), conf_str)
+        parts.append(text)
+        if on_page is not None:
+            on_page(page_num, text)
         HEARTBEAT.beat()
         progress.page_done(page_num)
     return parts
+
+
+def _resume_from_checkpoint(checkpoint: PageCheckpoint | None, total_pages: int, doc_id: int | None):
+    """Return (done page texts, on_page callback) for a multi-page document.
+
+    Single-page documents aren't checkpointed (nothing to resume). A
+    checkpoint with more pages than the document has can't belong to it and
+    is discarded.
+    """
+    if checkpoint is None or total_pages < 2:
+        return [], None
+    done = checkpoint.load()
+    if len(done) > total_pages:
+        logger.warning(
+            "[DOC:%s] Ignoring OCR checkpoint with %d pages for a %d-page document",
+            doc_id,
+            len(done),
+            total_pages,
+        )
+        checkpoint.discard()
+        done = []
+    if done:
+        logger.info(
+            "[DOC:%s] Resuming OCR at page %d/%d from a checkpoint", doc_id, len(done) + 1, total_pages
+        )
+    return done, checkpoint.append
 
 
 def extract_text(
@@ -879,6 +1073,7 @@ def extract_text(
     mime_type: str,
     doc_id: int | None = None,
     model_kwargs: ModelKwargs | None = None,
+    checkpoint: PageCheckpoint | None = None,
 ) -> str:
     """Extract text from a PDF or image using PaddleOCR.
 
@@ -886,22 +1081,35 @@ def extract_text(
     means the default model. ``doc_id`` is only used to prefix log lines.
     PDFs and multi-page TIFFs are OCR'd page by page (see ``ProgressTracker``
     / ``OCR_PROGRESS_PERCENT``); every finished page also beats the health
-    heartbeat.
+    heartbeat. With a ``checkpoint``, each finished page is saved to it and
+    pages it already holds are skipped, so an interrupted run resumes where
+    it stopped instead of starting over.
     """
     ocr = get_ocr_engine(model_kwargs)
 
     if mime_type == "application/pdf":
-        total_pages = pdf_page_count(file_content)
+        total_pages = pdf_page_count(file_content, doc_id)
+        done, on_page = _resume_from_checkpoint(checkpoint, total_pages, doc_id)
         logger.info("[DOC:%s] OCR'ing %d page(s) at %d DPI", doc_id, total_pages, Config.OCR_DPI)
-        parts = _ocr_pages(
-            ocr, iter_pdf_page_images(file_content, Config.OCR_DPI, doc_id), total_pages, doc_id
-        )
+        pages = iter_pdf_page_images(file_content, Config.OCR_DPI, doc_id, start_page=len(done) + 1)
+        parts = _ocr_pages(ocr, pages, total_pages, doc_id, done, on_page)
     else:
-        with Image.open(io.BytesIO(file_content)) as image:
+        try:
+            opened = Image.open(io.BytesIO(file_content))
+        except Image.DecompressionBombError as exc:
+            raise ImageTooLargeError(
+                f"image is too large to open ({str(exc).split(',')[0]}); Pillow refuses images over "
+                f"{2 * (Image.MAX_IMAGE_PIXELS or 0):,} pixels, so OCR_MAX_PAGE_PIXELS can't scale it "
+                "down. Upload a smaller image, or let paperless OCR its archived PDF "
+                "(PAPERLESS_DOWNLOAD_ORIGINAL=false) if it kept one"
+            ) from exc
+        with opened as image:
             total_pages = image_frame_count(image, mime_type)
+            done, on_page = _resume_from_checkpoint(checkpoint, total_pages, doc_id)
             if total_pages > 1:
                 logger.info("[DOC:%s] OCR'ing %d image page(s)", doc_id, total_pages)
-            parts = _ocr_pages(ocr, iter_image_frames(image, mime_type, doc_id), total_pages, doc_id)
+            frames = iter_image_frames(image, mime_type, doc_id, start_page=len(done) + 1)
+            parts = _ocr_pages(ocr, frames, total_pages, doc_id, done, on_page)
 
     return "\n\n".join(p for p in parts if p)
 
@@ -921,6 +1129,47 @@ def get_tag_ids_from_doc(doc: dict) -> list[int]:
     return ids
 
 
+def _is_id(value: object) -> bool:
+    """True for a paperless object ID (an int, but not a bool)."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _json_dict(resp: requests.Response, what: str) -> dict:
+    """Decode a JSON object body, or raise UnexpectedResponseError.
+
+    A non-JSON body already raises requests' JSONDecodeError (also a
+    RequestException); this adds the "it's JSON, but not an object" case.
+    """
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise UnexpectedResponseError(f"{what}: expected a JSON object, got {type(data).__name__}")
+    return data
+
+
+def parse_tag_ids_strict(doc: dict, what: str) -> list[int]:
+    """Tag IDs from a document body that will be written back to paperless.
+
+    Unlike ``get_tag_ids_from_doc`` this refuses to guess: a missing ``tags``
+    key or an entry it can't read raises UnexpectedResponseError. Dropping
+    one silently would make the next PATCH (which sends the whole tag list)
+    delete the user's tags.
+    """
+    tags = doc.get("tags")
+    if not isinstance(tags, list):
+        raise UnexpectedResponseError(f"{what}: 'tags' is missing or not a list")
+    ids: list[int] = []
+    for tag in tags:
+        if _is_id(tag):
+            ids.append(tag)
+        elif isinstance(tag, str) and tag.isdigit():
+            ids.append(int(tag))
+        elif isinstance(tag, dict) and _is_id(tag.get("id")):
+            ids.append(tag["id"])
+        else:
+            raise UnexpectedResponseError(f"{what}: unreadable tag entry {tag!r}")
+    return ids
+
+
 def get_or_create_tag_id(tag_name: str | None) -> int | None:
     if not tag_name:
         return None
@@ -929,14 +1178,22 @@ def get_or_create_tag_id(tag_name: str | None) -> int | None:
 
     resp = SESSION.get(f"{Config.PAPERLESS_BASE_URL}/api/tags/", params={"name__iexact": tag_name})
     resp.raise_for_status()
-    data = resp.json()
-    if data["count"] > 0:
-        tag_id = data["results"][0]["id"]
+    results = _json_dict(resp, f"tag lookup for {tag_name!r}").get("results")
+    if not isinstance(results, list):
+        raise UnexpectedResponseError(f"tag lookup for {tag_name!r}: 'results' is not a list")
+    tag_id: object
+    if results:
+        # name__iexact can match more than one spelling; prefer the exact one.
+        match = next((t for t in results if isinstance(t, dict) and t.get("name") == tag_name), results[0])
+        tag_id = match.get("id") if isinstance(match, dict) else None
     else:
         create_resp = SESSION.post(f"{Config.PAPERLESS_BASE_URL}/api/tags/", json={"name": tag_name})
         create_resp.raise_for_status()
-        tag_id = create_resp.json()["id"]
-        logger.info("Created new tag: %s (ID: %s)", tag_name, tag_id)
+        tag_id = _json_dict(create_resp, f"creating tag {tag_name!r}").get("id")
+        if _is_id(tag_id):
+            logger.info("Created new tag: %s (ID: %s)", tag_name, tag_id)
+    if not isinstance(tag_id, int) or isinstance(tag_id, bool):
+        raise UnexpectedResponseError(f"tag {tag_name!r}: response has no usable 'id'")
 
     _TAG_ID_CACHE[tag_name] = tag_id
     return tag_id
@@ -946,6 +1203,15 @@ class DocumentGoneError(Exception):
     """The document was deleted in paperless while the worker was handling it."""
 
 
+def _fetch_document_fields(doc_id: int, fields: str) -> dict:
+    """GET one document limited to ``fields``; DocumentGoneError on 404."""
+    resp = SESSION.get(f"{Config.PAPERLESS_BASE_URL}/api/documents/{doc_id}/", params={"fields": fields})
+    if resp.status_code == 404:
+        raise DocumentGoneError(doc_id)
+    resp.raise_for_status()
+    return _json_dict(resp, f"document {doc_id}")
+
+
 def fetch_document_tags(doc_id: int) -> list[int]:
     """Return a document's current tag IDs, read fresh from paperless.
 
@@ -953,13 +1219,48 @@ def fetch_document_tags(doc_id: int) -> list[int]:
     last hours (one large PDF ahead in the queue), so the tags in that list
     can be long out of date by the time a document is claimed or finished.
     Every tag write re-reads them first; see ``update_document``.
-    Raises DocumentGoneError if the document no longer exists.
+    Raises DocumentGoneError if the document no longer exists, and
+    UnexpectedResponseError if the tags can't be read reliably.
     """
-    resp = SESSION.get(f"{Config.PAPERLESS_BASE_URL}/api/documents/{doc_id}/", params={"fields": "id,tags"})
-    if resp.status_code == 404:
-        raise DocumentGoneError(doc_id)
-    resp.raise_for_status()
-    return get_tag_ids_from_doc(resp.json())
+    return parse_tag_ids_strict(_fetch_document_fields(doc_id, "id,tags"), f"document {doc_id}")
+
+
+def fetch_document_file_info(doc_id: int) -> tuple[str, bool]:
+    """Return (original MIME type, has an archived PDF) as paperless records them.
+
+    Used to tell a document the worker genuinely can't OCR from a download
+    that came back as something other than the document (a proxy error or
+    login page). Raises DocumentGoneError / RequestException.
+    """
+    data = _fetch_document_fields(doc_id, "id,mime_type,archived_file_name")
+    mime_type = data.get("mime_type")
+    if not isinstance(mime_type, str) or not mime_type:
+        raise UnexpectedResponseError(f"document {doc_id}: 'mime_type' is missing")
+    return mime_type, bool(data.get("archived_file_name"))
+
+
+def sniff_mime_type(content: bytes) -> str | None:
+    """Identify the OCR-able formats from their leading bytes, else None.
+
+    The download's Content-Type is only a label: a reverse proxy can serve a
+    PDF as application/octet-stream, or answer with an HTML error/login page
+    and a 200. Deciding from the bytes stops either from being mistaken for
+    an unsupported document and dropped from the queue.
+    """
+    head = content[:1024]
+    if b"%PDF-" in head:  # the spec allows junk before the header
+        return "application/pdf"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith((b"II*\x00", b"MM\x00*")):
+        return "image/tiff"
+    if head.startswith(b"BM"):
+        return "image/bmp"
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 def _resolve_tag_names(names: list[str | None]) -> set[int]:
@@ -1013,6 +1314,12 @@ def update_document(
 
 
 def wait_for_paperless() -> None:
+    """Block until GET /api/ answers 200, or fail.
+
+    401/403 means paperless is up but rejected the token, which waiting
+    won't fix, so that fails at once with the real cause instead of being
+    reported as "did not become ready" after the full timeout.
+    """
     logger.info("Waiting for Paperless API at %s ...", Config.PAPERLESS_BASE_URL)
     deadline = time.monotonic() + Config.PAPERLESS_STARTUP_TIMEOUT
     while time.monotonic() < deadline:
@@ -1021,27 +1328,41 @@ def wait_for_paperless() -> None:
             if resp.status_code == 200:
                 logger.info("Paperless API is ready.")
                 return
+            if resp.status_code in (401, 403):
+                raise RuntimeError(
+                    f"Paperless rejected PAPERLESS_API_TOKEN (HTTP {resp.status_code}). "
+                    "Check the token (paperless: Settings -> My Profile -> API Token)."
+                )
         except requests.RequestException:
             pass
-        time.sleep(2)
+        _interruptible_sleep(2)
     raise RuntimeError(f"Paperless API did not become ready within {Config.PAPERLESS_STARTUP_TIMEOUT}s")
 
 
 def _paginate_documents(params: dict) -> list[dict]:
-    """GET /api/documents/ with ``params`` and follow pagination to the end."""
-    params = dict(params)
+    """GET /api/documents/ with ``params`` and follow pagination to the end.
+
+    Ordered by ID: paperless' default ordering isn't unique, so page
+    boundaries could shift between requests and a document fall between two
+    pages. Duplicates are dropped for the same reason.
+    """
+    params = {"ordering": "id", **params}
     docs: list[dict] = []
+    seen: set[object] = set()
     page = 1
     while True:
         params["page"] = page
         resp = SESSION.get(f"{Config.PAPERLESS_BASE_URL}/api/documents/", params=params)
         resp.raise_for_status()
-        data = resp.json()
+        data = _json_dict(resp, "document list")
         results = data.get("results")
         if not isinstance(results, list):
-            logger.warning("Unexpected API response – 'results' is not a list")
-            break
-        docs.extend(results)
+            raise UnexpectedResponseError("document list: 'results' is not a list")
+        for doc in results:
+            if not isinstance(doc, dict) or doc.get("id") in seen:
+                continue
+            seen.add(doc.get("id"))
+            docs.append(doc)
         if not data.get("next"):
             break
         page += 1
@@ -1095,36 +1416,175 @@ def _result_cache_path(doc_id: int, cache_key: str) -> Path:
     return OCR_RESULTS_CACHE_DIR / f"{doc_id}-{cache_key}.txt"
 
 
-def _load_cached_text(doc_id: int, cache_key: str) -> str | None:
-    cache_path = _result_cache_path(doc_id, cache_key)
-    if not cache_path.is_file():
-        return None
-    try:
-        return cache_path.read_text(encoding="utf-8")
-    except OSError as exc:
-        logger.warning("[DOC:%s] Failed to read cached OCR result %s: %s", doc_id, cache_path, exc)
-        return None
+def _checkpoint_path(doc_id: int, cache_key: str) -> Path:
+    return OCR_RESULTS_CACHE_DIR / f"{doc_id}-{cache_key}.pages"
 
 
-def _save_cached_text(doc_id: int, cache_key: str, text: str) -> None:
-    """Write the OCR text atomically (temp file, fsync, rename), readable only by us.
+def _fsync_dir(directory: Path) -> None:
+    """Flush a directory entry change (create/rename) to disk; best effort.
 
-    A plain in-place write that's interrupted (OOM kill, container restart)
-    would leave a truncated file that the next run reuses as if it were the
-    full result, silently saving partial text to paperless.
+    Without it a rename can be lost on power failure even though the file's
+    data was fsync'd, and the next run redoes work it had finished.
     """
-    cache_path = _result_cache_path(doc_id, cache_key)
-    tmp_path = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Replace ``path`` with ``text`` atomically and durably, mode 0600.
+
+    Temp file, fsync, rename, fsync the directory. An interrupted in-place
+    write (OOM kill, container restart, power loss) would otherwise leave a
+    truncated file that the next run trusts. Raises OSError; the temp file
+    is removed on failure.
+    """
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, cache_path)
+        os.replace(tmp_path, path)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    _fsync_dir(path.parent)
+
+
+def _load_cached_text(doc_id: int, cache_key: str) -> str | None:
+    """Return the cached OCR text for this document + model, or None.
+
+    A hit refreshes the file's mtime, so a document whose update keeps
+    failing isn't pruned (and re-OCR'd) OCR_RESULTS_CACHE_MAX_AGE_DAYS after
+    the OCR first finished while it is still being retried. A file that
+    can't be decoded is deleted and treated as a miss: raising here would
+    hit the same file on every retry until the document was error-tagged.
+    """
+    cache_path = _result_cache_path(doc_id, cache_key)
+    if not cache_path.is_file():
+        return None
+    try:
+        text = cache_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        logger.warning("[DOC:%s] Discarding unreadable cached OCR result %s: %s", doc_id, cache_path, exc)
+        _delete_cached_text(doc_id, cache_key)
+        return None
+    except OSError as exc:
+        logger.warning("[DOC:%s] Failed to read cached OCR result %s: %s", doc_id, cache_path, exc)
+        return None
+    with contextlib.suppress(OSError):
+        os.utime(cache_path)
+    return text
+
+
+def _save_cached_text(doc_id: int, cache_key: str, text: str) -> bool:
+    """Cache the OCR text atomically, readable only by us. Returns True if saved."""
+    cache_path = _result_cache_path(doc_id, cache_key)
+    try:
+        _atomic_write_text(cache_path, text)
     except OSError as exc:
         logger.warning("[DOC:%s] Failed to write cached OCR result %s: %s", doc_id, cache_path, exc)
-        tmp_path.unlink(missing_ok=True)
+        return False
+    return True
+
+
+class PageCheckpoint:
+    """Per-page OCR progress for one document, so an interrupted OCR resumes.
+
+    One JSON line per finished page in ``results/<doc>-<key>.pages`` (same
+    key as the full-result cache: file checksum + model), fsync'd as it is
+    written. ``load()`` keeps the longest run of valid, consecutive pages
+    from page 1 and cuts the file back to it, so a line half-written when
+    the worker was killed can't block later appends. Deleted once the full
+    result is cached. Write failures are logged once and stop checkpointing
+    for this document; OCR carries on.
+    """
+
+    def __init__(self, path: Path, doc_id: int | None = None) -> None:
+        self.path = path
+        self.doc_id = doc_id
+        self._broken = False
+
+    def load(self) -> list[str]:
+        """Return the text of pages 1..N already OCR'd ([] if none)."""
+        try:
+            raw = self.path.read_bytes()
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            logger.warning("[DOC:%s] Can't read OCR checkpoint %s: %s", self.doc_id, self.path, exc)
+            return []
+        texts: list[str] = []
+        good_len = 0
+        for line in raw.splitlines(keepends=True):
+            if not line.endswith(b"\n"):
+                break
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                break
+            if (
+                not isinstance(entry, dict)
+                or entry.get("page") != len(texts) + 1
+                or not isinstance(entry.get("text"), str)
+            ):
+                break
+            texts.append(entry["text"])
+            good_len += len(line)
+        if good_len != len(raw):
+            logger.warning(
+                "[DOC:%s] OCR checkpoint had an incomplete tail; resuming from page %d",
+                self.doc_id,
+                len(texts) + 1,
+            )
+            try:
+                os.truncate(self.path, good_len)
+            except OSError as exc:
+                logger.warning("[DOC:%s] Can't repair OCR checkpoint, starting over: %s", self.doc_id, exc)
+                self.discard()
+                return []
+        return texts
+
+    def append(self, page: int, text: str) -> None:
+        """Durably record that ``page`` produced ``text``."""
+        if self._broken:
+            return
+        data = (json.dumps({"page": page, "text": text}, ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            created = not self.path.exists()
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(fd, view) :]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            if created:
+                _fsync_dir(self.path.parent)
+        except OSError as exc:
+            self._broken = True
+            logger.warning(
+                "[DOC:%s] Can't write OCR checkpoint %s, continuing without it: %s",
+                self.doc_id,
+                self.path,
+                exc,
+            )
+
+    def discard(self) -> None:
+        try:
+            self.path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("[DOC:%s] Failed to remove OCR checkpoint %s: %s", self.doc_id, self.path, exc)
 
 
 def _delete_cached_text(doc_id: int, cache_key: str) -> None:
@@ -1179,6 +1639,76 @@ def remove_processing_tag(doc_id: int) -> None:
         logger.error("[DOC:%s] Failed to remove processing tag after failed update: %s", doc_id, exc)
 
 
+def release_claim_for_shutdown(doc_id: int, claimed: bool) -> None:
+    """Hand a document back to the queue because the worker is stopping.
+
+    Only the processing tag is removed: the input tag stays, no error tag is
+    added and the recovery count isn't touched, because a requested stop
+    (`podman stop`, an image update, a reboot) says nothing about the
+    document. The page checkpoint is already on disk, so the next run
+    resumes where this one stopped.
+    """
+    if not claimed:
+        return
+    try:
+        update_document(doc_id, remove=[Config.PAPERLESS_PROCESSING_TAG])
+        logger.info("[DOC:%s] Stopping: released the document; OCR resumes from its checkpoint", doc_id)
+    except (requests.RequestException, DocumentGoneError) as exc:
+        logger.warning(
+            "[DOC:%s] Stopping: couldn't release the processing tag (%s); it will be recovered as a "
+            "stale claim on the next start",
+            doc_id,
+            exc,
+        )
+
+
+def skip_non_ocr_download(doc_id: int, served_as: str, size: int, input_tag_id: int | None) -> None:
+    """Handle a download that isn't a PDF or image the worker can read.
+
+    The input tag is removed only when paperless itself says the document is
+    a type the worker can't OCR (and there is no archived PDF to OCR
+    instead). If paperless says it should be a PDF or image, the download
+    was something else, usually a proxy error or login page served with a
+    200, and the document stays queued for the next run rather than silently
+    leaving the queue un-OCR'd.
+    """
+    try:
+        original_mime, has_archive = fetch_document_file_info(doc_id)
+    except DocumentGoneError:
+        logger.info("[DOC:%s] Deleted from paperless while it was being downloaded; skipping", doc_id)
+        return
+    except requests.RequestException as exc:
+        logger.error(
+            "[DOC:%s] Download is not a PDF or image (served as %r, %d bytes) and paperless' record "
+            "of the file couldn't be read (%s); keeping it queued",
+            doc_id,
+            served_as,
+            size,
+            exc,
+        )
+        return
+
+    expect_pdf = has_archive and not Config.PAPERLESS_DOWNLOAD_ORIGINAL
+    if expect_pdf or original_mime in OCR_MIME_TYPES:
+        logger.error(
+            "[DOC:%s] paperless has this document as %s but the download (served as %r, %d bytes) "
+            "isn't one; a reverse proxy or login page in front of paperless? Keeping it queued",
+            doc_id,
+            "an archived PDF" if expect_pdf else original_mime,
+            served_as,
+            size,
+        )
+        return
+
+    logger.info("[DOC:%s] Skipping unsupported file type: %s", doc_id, original_mime)
+    if input_tag_id and not Config.PAPERLESS_DRY_RUN:
+        try:
+            update_document(doc_id, remove=[Config.PAPERLESS_INPUT_TAG])
+            logger.info("[DOC:%s] Removed input tag after unsupported file type", doc_id)
+        except (requests.RequestException, DocumentGoneError) as exc:
+            logger.error("[DOC:%s] Failed to remove input tag: %s", doc_id, exc)
+
+
 # ---------------------------------------------------------------------------
 # Stale processing-claim recovery
 # ---------------------------------------------------------------------------
@@ -1197,11 +1727,10 @@ def _load_recovery_ledger() -> dict[str, int]:
 
 
 def _save_recovery_ledger(ledger: dict[str, int]) -> None:
-    """Write the ledger atomically (temp file + rename) so a crash can't corrupt it."""
-    tmp_path = RECOVERY_LEDGER_PATH.with_suffix(".json.tmp")
+    """Write the ledger atomically and durably so a crash or power loss can't
+    empty it (which would reset the crash-loop guard's counts)."""
     try:
-        tmp_path.write_text(json.dumps(ledger, sort_keys=True), encoding="utf-8")
-        tmp_path.replace(RECOVERY_LEDGER_PATH)
+        _atomic_write_text(RECOVERY_LEDGER_PATH, json.dumps(ledger, sort_keys=True))
     except OSError as exc:
         logger.warning("Could not write recovery ledger %s: %s", RECOVERY_LEDGER_PATH, exc)
 
@@ -1217,7 +1746,8 @@ def recover_stale_claims() -> None:
     """Release processing claims orphaned by an interrupted worker.
 
     A document keeps PAPERLESS_PROCESSING_TAG if the worker dies mid-document
-    (container restart, OOM kill, image update), and every later poll then
+    (OOM kill, crash, or a stop that outlasted the stop timeout; a normal
+    stop releases its claim itself), and every later poll then
     skips it. This runs at the start of each poll, when this single-threaded,
     single-instance worker is by definition processing nothing, so any
     document still carrying the processing tag (and the input tag, if one is
@@ -1262,18 +1792,17 @@ def recover_stale_claims() -> None:
             logger.debug("[DOC:%s] Stale claim already abandoned, leaving it parked", doc_id)
             continue
 
-        new_tags = set(current_tags)
+        add: list[str | None] = []
+        remove: list[str | None] = []
         if count < max_recoveries:
-            new_tags.discard(processing_tag_id)
+            remove = [Config.PAPERLESS_PROCESSING_TAG]
             action = f"released stale processing claim (recovery {count + 1}/{max_recoveries}); re-queued"
             level = logging.WARNING
             new_count: int | None = count + 1
         else:
-            if error_tag_id:
-                new_tags.add(error_tag_id)
+            add = [Config.PAPERLESS_ERROR_TAG]
             if input_tag_id:
-                new_tags.discard(processing_tag_id)
-                new_tags.discard(input_tag_id)
+                remove = [Config.PAPERLESS_PROCESSING_TAG, Config.PAPERLESS_INPUT_TAG]
                 new_count = None  # left the queue; re-tagging starts fresh
                 parked = "removed from the queue; re-apply the input tag to retry"
             else:
@@ -1286,15 +1815,19 @@ def recover_stale_claims() -> None:
             level = logging.ERROR
 
         if Config.PAPERLESS_DRY_RUN:
-            logger.info("[DOC:%s] DRY RUN: would have %s -> tags %s", doc_id, action, sorted(new_tags))
+            add_ids, remove_ids = _resolve_tag_names(add), _resolve_tag_names(remove)
+            would_be = sorted((set(current_tags) - remove_ids) | add_ids)
+            logger.info("[DOC:%s] DRY RUN: would have %s -> tags %s", doc_id, action, would_be)
             continue
 
+        # update_document re-reads the tags right before the PATCH, so a tag
+        # someone changed since the listing above isn't overwritten.
         try:
-            resp = SESSION.patch(
-                f"{Config.PAPERLESS_BASE_URL}/api/documents/{doc_id}/",
-                json={"tags": sorted(new_tags)},
-            )
-            resp.raise_for_status()
+            update_document(doc_id, add=add, remove=remove)
+        except DocumentGoneError:
+            ledger.pop(key, None)
+            _save_recovery_ledger(ledger)
+            continue
         except requests.RequestException as exc:
             logger.error("[DOC:%s] Failed to release stale processing claim: %s", doc_id, exc)
             continue
@@ -1391,23 +1924,38 @@ def process_document(doc: dict) -> None:
 
     file_content = resp.content
     HEARTBEAT.beat()
-    mime_type = resp.headers.get("Content-Type", "").split(";")[0].strip()
-
-    if mime_type not in OCR_MIME_TYPES:
-        logger.info("[DOC:%s] Skipping unsupported MIME type: %s", doc_id, mime_type)
-        if input_tag_id and not Config.PAPERLESS_DRY_RUN:
-            try:
-                update_document(doc_id, remove=[Config.PAPERLESS_INPUT_TAG])
-                logger.info("[DOC:%s] Removed input tag after unsupported MIME type", doc_id)
-            except (requests.RequestException, DocumentGoneError) as exc:
-                logger.error("[DOC:%s] Failed to remove input tag: %s", doc_id, exc)
+    served_as = resp.headers.get("Content-Type", "").split(";")[0].strip()
+    mime_type = sniff_mime_type(file_content)
+    if mime_type is None:
+        skip_non_ocr_download(doc_id, served_as, len(file_content), input_tag_id)
         return
+    if mime_type != served_as:
+        logger.info(
+            "[DOC:%s] Download served as %r is a %s; OCR'ing it as that", doc_id, served_as, mime_type
+        )
 
     # Key for the OCR result cache. The document list is fetched with
     # fields=id,title,tags, so paperless never supplies a checksum here;
     # hash the downloaded bytes instead.
     checksum = hashlib.sha256(file_content).hexdigest()
     cache_key = _result_cache_key(checksum, model_kwargs or resolve_ocr_model_kwargs())
+    cached_text = _load_cached_text(doc_id, cache_key)
+
+    # Build the OCR engine before claiming. If it can't be built (model
+    # download failed, bad OCR_ENGINE), that isn't this document's fault and
+    # every later document would fail the same way, so stop the run and
+    # leave them all queued rather than error-tag the whole queue.
+    if cached_text is None:
+        try:
+            get_ocr_engine(model_kwargs)
+        except Exception as exc:  # noqa: BLE001 - any init failure means "engine unavailable"
+            raise OCREngineUnavailableError(
+                f"couldn't initialise PaddleOCR "
+                f"({describe_model_kwargs(model_kwargs or resolve_ocr_model_kwargs())}): {exc}"
+            ) from exc
+
+    if SHUTDOWN.is_set():
+        raise ShutdownRequested
 
     # Claim the document with a temporary processing tag *before* running
     # OCR, not after. OCR on a large multi-hundred-page PDF can take a long
@@ -1432,7 +1980,6 @@ def process_document(doc: dict) -> None:
             )
             return
 
-    cached_text = _load_cached_text(doc_id, cache_key)
     if cached_text is not None:
         logger.info(
             "[DOC:%s] Reusing cached OCR result from a previous failed update (%d chars)",
@@ -1441,11 +1988,19 @@ def process_document(doc: dict) -> None:
         )
         extracted_text = cached_text
     else:
+        checkpoint = PageCheckpoint(_checkpoint_path(doc_id, cache_key), doc_id)
         try:
-            extracted_text = extract_text(file_content, mime_type, doc_id=doc_id, model_kwargs=model_kwargs)
-            _save_cached_text(doc_id, cache_key, extracted_text)
+            extracted_text = extract_text(
+                file_content, mime_type, doc_id=doc_id, model_kwargs=model_kwargs, checkpoint=checkpoint
+            )
+        except ShutdownRequested:
+            release_claim_for_shutdown(doc_id, claimed)
+            raise
         except Exception as exc:  # noqa: BLE001 - one bad doc shouldn't kill the run
-            logger.error("[DOC:%s] OCR failed: %s", doc_id, exc, exc_info=True)
+            # A known, explained failure doesn't need a traceback.
+            logger.error(
+                "[DOC:%s] OCR failed: %s", doc_id, exc, exc_info=not isinstance(exc, ImageTooLargeError)
+            )
             if not Config.PAPERLESS_DRY_RUN:
                 # Release the claim and take the document out of the queue,
                 # like the stale-claim and model-conflict paths do. Keeping
@@ -1462,6 +2017,14 @@ def process_document(doc: dict) -> None:
                 except Exception as tag_exc:  # noqa: BLE001
                     logger.error("[DOC:%s] Failed to update tags after failure: %s", doc_id, tag_exc)
             return
+        # Keep the page checkpoint if the full result couldn't be cached: it
+        # still holds every page, so a retry needs no OCR either way.
+        if _save_cached_text(doc_id, cache_key, extracted_text):
+            checkpoint.discard()
+
+    # PostgreSQL can't store NUL in a text column, so paperless would reject
+    # the update on every retry, forever.
+    extracted_text = extracted_text.replace("\x00", "")
 
     # An empty result (blank page, unreadable photo) must not overwrite the
     # text paperless already has for the document; only the tags change.
@@ -1745,6 +2308,99 @@ def validate_trigger_config() -> str | None:
     return None
 
 
+RUN_MODES = ("daemon", "oneshot")
+OCR_ENGINES = ("paddle", "onnxruntime", "openvino")
+# Tag-role pairs allowed to share one tag (see "One done tag" in the docs).
+_SHAREABLE_TAG_ROLES = {frozenset({"PAPERLESS_OUTPUT_TAG", "PAPERLESS_PROCESSED_TAG"})}
+
+
+def validate_runtime_config() -> list[str]:
+    """Return every problem with settings that would otherwise fail later,
+    silently, or on every document.
+
+    E.g. OCR_DPI=0 fails every document (error-tagging the whole queue), a
+    negative PAPERLESS_DELAY_SECONDS aborts every run after one document, and
+    PAPERLESS_PROCESSING_TAG equal to PAPERLESS_INPUT_TAG makes stale-claim
+    recovery strip the input tag from every queued document.
+    """
+    errors: list[str] = []
+    if Config.PAPERLESS_RUN_MODE not in RUN_MODES:
+        errors.append(
+            f"PAPERLESS_RUN_MODE must be one of {', '.join(RUN_MODES)} (got {Config.PAPERLESS_RUN_MODE!r})."
+        )
+    if Config.OCR_ENGINE not in OCR_ENGINES:
+        errors.append(f"OCR_ENGINE must be one of {', '.join(OCR_ENGINES)} (got {Config.OCR_ENGINE!r}).")
+    if Config.PAPERLESS_BASE_URL:
+        parts = urlsplit(Config.PAPERLESS_BASE_URL)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            errors.append(
+                f"PAPERLESS_BASE_URL must start with http:// or https:// (got {Config.PAPERLESS_BASE_URL!r})."
+            )
+
+    for name, value, minimum in (
+        ("PAPERLESS_HTTP_TIMEOUT", Config.PAPERLESS_HTTP_TIMEOUT, None),
+        ("OCR_DPI", Config.OCR_DPI, None),
+        ("OCR_THREADS", Config.OCR_THREADS, None),
+        ("PAPERLESS_DELAY_SECONDS", Config.PAPERLESS_DELAY_SECONDS, 0),
+        ("PAPERLESS_STARTUP_TIMEOUT", Config.PAPERLESS_STARTUP_TIMEOUT, 0),
+    ):
+        if minimum is None and value <= 0:
+            errors.append(f"{name} must be greater than 0 (got {value}).")
+        elif minimum is not None and value < minimum:
+            errors.append(f"{name} must not be negative (got {value}).")
+    if not 1 <= Config.PAPERLESS_HEALTH_PORT <= 65535:
+        errors.append(f"PAPERLESS_HEALTH_PORT must be 1-65535 (got {Config.PAPERLESS_HEALTH_PORT}).")
+
+    roles = {
+        "PAPERLESS_INPUT_TAG": Config.PAPERLESS_INPUT_TAG,
+        "PAPERLESS_OUTPUT_TAG": Config.PAPERLESS_OUTPUT_TAG,
+        "PAPERLESS_ERROR_TAG": Config.PAPERLESS_ERROR_TAG,
+        "PAPERLESS_PROCESSING_TAG": Config.PAPERLESS_PROCESSING_TAG,
+        "PAPERLESS_PROCESSED_TAG": Config.PAPERLESS_PROCESSED_TAG,
+    }
+    for a, b in itertools.combinations(roles, 2):
+        name_a, name_b = roles[a], roles[b]
+        if name_a and name_b and name_a.lower() == name_b.lower() and {a, b} not in _SHAREABLE_TAG_ROLES:
+            errors.append(f"{a} and {b} are both {name_a!r}; they must be different tags.")
+
+    if Config.PAPERLESS_RUN_MODE == "daemon" and not Config.PAPERLESS_INPUT_TAG:
+        if Config.PAPERLESS_REPROCESS:
+            errors.append(
+                "PAPERLESS_REPROCESS=true without PAPERLESS_INPUT_TAG would re-OCR every document on "
+                "every poll; set an input tag, or use PAPERLESS_RUN_MODE=oneshot for a one-off pass."
+            )
+        elif not Config.PAPERLESS_PROCESSED_TAG:
+            errors.append(
+                "Without PAPERLESS_INPUT_TAG, PAPERLESS_PROCESSED_TAG must be set, or every document "
+                "would be re-OCR'd on every poll."
+            )
+    return errors
+
+
+def install_signal_handlers() -> None:
+    """Turn SIGTERM/SIGINT into a graceful stop.
+
+    As PID 1 in a container, Python with no SIGTERM handler ignores it, so
+    `podman stop` would wait out its timeout and SIGKILL the worker
+    mid-document. The first signal sets SHUTDOWN: the current page finishes
+    and is checkpointed, the document is released, and the worker exits 0.
+    A second signal exits immediately.
+    """
+
+    def handler(signum, _frame):
+        name = signal.Signals(signum).name
+        if SHUTDOWN.is_set():
+            logger.warning("Second %s received; exiting immediately", name)
+            os._exit(128 + signum)
+        SHUTDOWN.set()
+        WAKE.request()
+        logger.info("%s received; stopping after the current page (send again to force)", name)
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, handler)
+        signal.signal(signal.SIGINT, handler)
+
+
 def wait_for_next_run(run_ended_at: float) -> bool:
     """Block the daemon loop until the next run should start.
 
@@ -1758,17 +2414,22 @@ def wait_for_next_run(run_ended_at: float) -> bool:
     would otherwise re-trigger an immediate retry, forever. Webhooks that
     arrive during the cooldown are folded into the run that follows it.
 
-    Returns True if the run was triggered by a webhook.
+    Returns True if the run was triggered by a webhook. Raises
+    ShutdownRequested if the worker was asked to stop while waiting (the
+    signal handler wakes the wait).
     """
     timeout = next_wait_timeout()
     logger.debug("Waiting %s ...", f"up to {timeout:g}s" if timeout else "for a webhook")
-    # In poll mode nothing calls WAKE.request(), so this is a plain sleep.
+    # In poll mode only the signal handler calls WAKE.request(), so this is
+    # a plain, interruptible sleep.
     triggered = WAKE.wait(timeout)
+    if SHUTDOWN.is_set():
+        raise ShutdownRequested
     if triggered and Config.PAPERLESS_WEBHOOK_COOLDOWN_SECONDS > 0:
         remaining = Config.PAPERLESS_WEBHOOK_COOLDOWN_SECONDS - (time.monotonic() - run_ended_at)
         if remaining > 0:
             logger.info("Webhook received; starting run after %.0fs cooldown", remaining)
-            time.sleep(remaining)
+            _interruptible_sleep(remaining)
             # Requests that arrived during the cooldown are served by this run.
             WAKE.wait(0)
     return triggered
@@ -1825,6 +2486,9 @@ def run_once() -> None:
     unexpected error on one document is logged and the run moves on to the
     next; that document keeps its processing tag, so stale-claim recovery
     retries it next run and eventually gives up on it if it keeps failing.
+
+    OCREngineUnavailableError ends the run with the remaining documents
+    untouched, and ShutdownRequested propagates to main().
     """
     _TAG_ID_CACHE.clear()
     recover_stale_claims()
@@ -1832,8 +2496,12 @@ def run_once() -> None:
     logger.info("Found %d document(s) to process", len(docs))
 
     for doc in docs:
+        if SHUTDOWN.is_set():
+            raise ShutdownRequested
         try:
             process_document(doc)
+        except OCREngineUnavailableError:
+            raise
         except Exception as exc:  # noqa: BLE001 - one bad doc shouldn't end the run
             logger.error(
                 "[DOC:%s] Unexpected error, moving on to the next document: %s",
@@ -1841,27 +2509,23 @@ def run_once() -> None:
                 exc,
                 exc_info=True,
             )
-        time.sleep(Config.PAPERLESS_DELAY_SECONDS)
+        _interruptible_sleep(Config.PAPERLESS_DELAY_SECONDS)
 
 
 def main() -> None:
-    if CONFIG_ERRORS:
-        for error in CONFIG_ERRORS:
-            logger.error(error)
-        sys.exit(1)
+    errors = list(CONFIG_ERRORS)
     if not Config.PAPERLESS_BASE_URL:
-        logger.error("PAPERLESS_BASE_URL is required.")
-        sys.exit(1)
+        errors.append("PAPERLESS_BASE_URL is required.")
     if not Config.PAPERLESS_API_TOKEN:
-        logger.error("PAPERLESS_API_TOKEN is required.")
-        sys.exit(1)
-    trigger_error = validate_trigger_config()
-    if trigger_error:
-        logger.error(trigger_error)
-        sys.exit(1)
-    ocr_model_error = validate_ocr_model_config()
-    if ocr_model_error:
-        logger.error(ocr_model_error)
+        errors.append("PAPERLESS_API_TOKEN is required.")
+    errors.extend(validate_runtime_config())
+    for check in (validate_trigger_config, validate_ocr_model_config):
+        error = check()
+        if error:
+            errors.append(error)
+    if errors:
+        for error in errors:
+            logger.error(error)
         sys.exit(1)
 
     logger.info("=== Configuration ===")
@@ -1914,30 +2578,44 @@ def main() -> None:
     logger.info("======================")
 
     acquire_singleton_lock()
-    # Serve /health before the slow startup steps (model downloads, waiting
-    # for paperless), so the container healthcheck has something to hit.
-    start_health_server()
-    prune_results_cache()
-    preload_custom_ocr_engine()
-    wait_for_paperless()
-    ensure_model_tags_exist()
+    install_signal_handlers()
+    try:
+        # Serve /health before the slow startup steps (model downloads, waiting
+        # for paperless), so the container healthcheck has something to hit.
+        start_health_server()
+        prune_results_cache()
+        preload_custom_ocr_engine()
+        wait_for_paperless()
+        ensure_model_tags_exist()
 
-    while True:
-        HEARTBEAT.set_busy(True)
-        try:
-            logger.info("=== Starting OCR run ===")
-            run_once()
-            logger.info("=== Run completed ===")
-        except Exception as exc:  # noqa: BLE001 - keep the daemon alive
-            logger.error("Run failed: %s", exc, exc_info=True)
-        finally:
-            HEARTBEAT.set_busy(False)
+        while True:
+            # A stop requested during the slow startup steps (model
+            # downloads) must not start a run, which begins with tag writes.
+            if SHUTDOWN.is_set():
+                raise ShutdownRequested
+            HEARTBEAT.set_busy(True)
+            run_failed = False
+            try:
+                logger.info("=== Starting OCR run ===")
+                run_once()
+                logger.info("=== Run completed ===")
+            except Exception as exc:  # noqa: BLE001 - keep the daemon alive
+                logger.error("Run failed: %s", exc, exc_info=True)
+                run_failed = True
+            finally:
+                HEARTBEAT.set_busy(False)
 
-        if Config.PAPERLESS_RUN_MODE == "oneshot":
-            logger.info("Oneshot mode - exiting.")
-            break
+            if Config.PAPERLESS_RUN_MODE == "oneshot":
+                if run_failed:
+                    # A systemd timer or cron job must see the failure.
+                    logger.error("Oneshot mode - exiting with an error because the run failed.")
+                    sys.exit(1)
+                logger.info("Oneshot mode - exiting.")
+                break
 
-        wait_for_next_run(run_ended_at=time.monotonic())
+            wait_for_next_run(run_ended_at=time.monotonic())
+    except ShutdownRequested:
+        logger.info("Worker stopped.")
 
 
 if __name__ == "__main__":

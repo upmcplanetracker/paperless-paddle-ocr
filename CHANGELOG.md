@@ -7,7 +7,75 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+Audit of every external boundary (environment, paperless API, files,
+container stop/restart) for silent data loss, crashes and repeated work.
+
+- **Stopping the container no longer kills a document mid-OCR.** As PID 1,
+  Python ignored SIGTERM, so every `podman stop`, image update or reboot
+  waited out the stop timeout and SIGKILLed the worker. The claim was left
+  behind and counted as a crash: three routine restarts during one long PDF
+  put a healthy document in the error state. The worker now finishes the
+  current page, releases the document (input tag kept, not counted) and
+  exits 0.
+- **Interrupted OCR resumes where it stopped.** Each finished page is
+  checkpointed under `OCR_CACHE_DIR/results/`, so a stopped or killed
+  worker continues at the next page instead of page 1.
+- **A failed model download no longer error-tags the whole queue.** The
+  OCR engine is now built before a document is claimed; if it can't be, the
+  run stops with every document still queued.
+- **A proxy/login page no longer drops a document from the queue.**
+  Downloads are identified from their bytes; a PDF served as
+  `application/octet-stream` is OCR'd, and a download that isn't the
+  document paperless says it is leaves the document queued (logged as an
+  error). Only a document paperless records as an unsupported type loses
+  its input tag.
+- **A malformed API response can no longer wipe a document's tags.** Tag
+  lists that will be written back are parsed strictly; anything unreadable
+  is treated as a failed API call and nothing is written. Tag lookups and
+  document lists are validated the same way.
+- Stale-claim recovery re-reads a document's tags right before changing
+  them, like every other tag write, so a concurrent edit isn't overwritten.
+- Document lists are fetched in ID order and de-duplicated, so paperless'
+  non-unique default ordering can't shift page boundaries mid-listing.
+- An undecodable cached OCR result is discarded instead of failing every
+  retry until the document was error-tagged. Reusing a cached result resets
+  its age, so it isn't pruned while a failing update is still retried.
+- Cached text and `recoveries.json` are written durably (fsync of the file
+  and its directory), so a power loss can't lose a finished result or reset
+  the crash-loop counts.
+- NUL characters are stripped from OCR text; PostgreSQL rejects them, which
+  failed the update on every retry.
+- A token paperless rejects (401/403) fails startup at once with that
+  message, instead of "did not become ready" after the startup timeout.
+- `oneshot` mode exits with code 1 when the run failed.
+- PyMuPDF silently repairs damaged PDFs; that is now logged as a warning so
+  a short result isn't a silent loss.
+- An image over Pillow's ~179 MP safety limit now fails with a clear `ERROR`
+  line saying why and what to do, instead of Pillow's "could be
+  decompression bomb DOS attack" and a traceback. It still gets the error tag.
+- Documented the known limitations in `docs/CONFIGURATION.md`: one worker per
+  paperless instance, tag edits that land between the worker's re-read and
+  write, and images over ~179 MP.
+- `docker-compose.yml`: the healthcheck follows `PAPERLESS_HEALTH_PORT`, and
+  `stop_grace_period: 2m` gives the worker time to stop cleanly.
+
 ### Changed
+- **Breaking:** settings are validated at startup and every problem is
+  reported before the worker exits. A true/false value other than
+  `1/true/yes/on` or `0/false/no/off` is now an error (before, a typo such
+  as `PAPERLESS_DRY_RUN=ture` silently meant `false`), and a blank value
+  now means the default (before, blank meant `false`). Also rejected:
+  unknown `PAPERLESS_RUN_MODE` / `OCR_ENGINE`, a `PAPERLESS_BASE_URL`
+  without `http(s)://`, non-positive `OCR_DPI` / `OCR_THREADS` /
+  `PAPERLESS_HTTP_TIMEOUT`, negative delays/timeouts, `inf`/`nan`, a health
+  port outside 1-65535, two tag settings naming the same tag (except output
+  + processed), and `PAPERLESS_REPROCESS=true` without an input tag in
+  daemon mode. Tag names and other string settings have surrounding spaces
+  removed.
+- An unwritable `OCR_CACHE_DIR` is reported with the rootless Podman fix
+  instead of a traceback at import.
+
 - PaddleOCR 3.7.0 → 3.8.0 (PaddleX 3.7.2 → 3.8.0). No change to the classic
   OCR pipeline used here: `PaddleOCR()`/`predict()` are unchanged, the
   PP-OCRv6 det/rec model names are still registered, and the private
@@ -31,6 +99,8 @@ and this project uses [Semantic Versioning](https://semver.org/).
   (default 30) are deleted at startup.
 
 ### Added
+- `podman/`: a rootless Podman Quadlet (`.container`, `.volume` and an
+  env-file example) equivalent to `docker-compose.yml`.
 - `OCR_MAX_PAGE_PIXELS` (default 50 MP): oversized PDF pages are rendered at
   a lower DPI and oversized images are scaled down, so a single huge page
   can't run the container out of memory.

@@ -1,0 +1,122 @@
+# Rootless Podman Quadlet for paperless-paddle-ocr, equivalent to
+# docker-compose.yml. Install as the user that runs your containers:
+#
+#   mkdir -p ~/.config/containers/systemd
+#   cp podman/paperless-paddle-ocr.container podman/paperless-paddle-ocr-cache.volume \
+#      ~/.config/containers/systemd/
+#   cp podman/paperless-paddle-ocr.env.example ~/.config/containers/systemd/paperless-paddle-ocr.env
+#   chmod 600 ~/.config/containers/systemd/paperless-paddle-ocr.env   # holds the API token
+#   $EDITOR ~/.config/containers/systemd/paperless-paddle-ocr.env
+#   systemctl --user daemon-reload
+#   systemctl --user start paperless-paddle-ocr
+#   loginctl enable-linger "$USER"    # keep it running after you log out
+#
+# Logs: journalctl --user -u paperless-paddle-ocr -f
+
+[Unit]
+Description=paperless-ngx PaddleOCR worker
+
+[Container]
+Image=ghcr.io/upmcplanetracker/paperless-paddle-ocr:latest
+ContainerName=paperless-paddle-ocr
+
+# PAPERLESS_BASE_URL and PAPERLESS_API_TOKEN live here (a relative path is
+# resolved next to this file).
+EnvironmentFile=paperless-paddle-ocr.env
+
+# --- Tagging / workflow ----------------------------------------------------
+Environment=PAPERLESS_VERIFY_SSL=false
+Environment=PAPERLESS_HTTP_TIMEOUT=300
+Environment=PAPERLESS_INPUT_TAG=to_ocr
+Environment=PAPERLESS_OUTPUT_TAG=ocr_done
+Environment=PAPERLESS_ERROR_TAG=ocr_failed
+Environment=PAPERLESS_PROCESSING_TAG=paddle_processing
+Environment=PAPERLESS_PROCESSED_TAG=paddle_processed
+Environment=PAPERLESS_REPROCESS=false
+Environment=PAPERLESS_DRY_RUN=false
+# Re-queue docs an interrupted worker left claimed; then apply the error tag.
+Environment=PAPERLESS_RECOVER_STALE_CLAIMS=true
+Environment=PAPERLESS_MAX_RECOVERIES=3
+
+# --- Run behaviour -----------------------------------------------------------
+Environment=PAPERLESS_RUN_MODE=daemon
+Environment=PAPERLESS_INTERVAL_SECONDS=3600
+# Optional: let a paperless Workflow webhook start runs instantly
+# (POST http://paperless-paddle-ocr:8080/trigger). Put the token in the env
+# file, not here. See docs/CONFIGURATION.md#webhook-trigger.
+# Environment=PAPERLESS_TRIGGER_MODE=webhook
+# Environment=PAPERLESS_WEBHOOK_COOLDOWN_SECONDS=60
+Environment=PAPERLESS_DELAY_SECONDS=1
+Environment=PAPERLESS_STARTUP_TIMEOUT=60
+# Must match the port in HealthCmd below.
+Environment=PAPERLESS_HEALTH_PORT=8080
+# /health returns 503 if a run stalls this long; 0 disables.
+Environment=PAPERLESS_HEALTH_STALE_SECONDS=1800
+
+# --- OCR engine (PP-OCRv6) ---------------------------------------------------
+# Non-Latin scripts (ar, ru, hi...) use PP-OCRv5 models.
+Environment=OCR_LANG=en
+Environment=OCR_DPI=200
+# tiny | small | medium (PP-OCRv6 only)
+Environment=OCR_TIER=small
+# Environment=OCR_REC_MODEL=arabic_PP-OCRv5_mobile_rec
+# Per-document model: a doc tagged to_ocr + ppocr_ar uses the Arabic model.
+# Environment="OCR_TAG_MODELS=ppocr_ar=ar, ppocr_ru=ru"
+# paddle | onnxruntime | openvino
+Environment=OCR_ENGINE=paddle
+Environment=OCR_ENABLE_MKLDNN=false
+Environment=OCR_THREADS=4
+Environment=OCR_DOC_ORIENTATION=true
+# Straighten warped pages (slow); false for flat scans.
+Environment=OCR_DOC_UNWARPING=true
+Environment=OCR_PROGRESS_PERCENT=25
+Environment=OCR_MAX_PAGE_PIXELS=50000000
+Environment=OCR_RESULTS_CACHE_MAX_AGE_DAYS=30
+Environment=OCR_CACHE_DIR=/app/.paddle_cache
+
+Environment=TZ=UTC
+Environment=LOG_LEVEL=INFO
+
+# Model weights, cached OCR text and per-page checkpoints. A named volume is
+# owned by the image's appuser (uid 1000) automatically. To use a host
+# directory instead, it must be writable by uid 1000 in the container:
+#   Volume=%h/paperless-paddle-ocr:/app/.paddle_cache:Z
+#   UserNS=keep-id:uid=1000,gid=1000
+Volume=paperless-paddle-ocr-cache.volume:/app/.paddle_cache
+
+# Put the worker on paperless' network so PAPERLESS_BASE_URL can use the
+# paperless container name and paperless can reach /trigger:
+# Network=paperless.network
+
+# /health and /trigger don't need a host port. Uncomment only to curl
+# /health from the host.
+# PublishPort=127.0.0.1:8081:8080
+
+# The worker needs no Linux capabilities. See docs/CONFIGURATION.md
+# "Hardening the container" for ReadOnly=true + Tmpfs as well.
+DropCapability=ALL
+NoNewPrivileges=true
+
+HealthCmd=curl -fsS http://localhost:8080/health
+HealthInterval=30s
+HealthTimeout=5s
+HealthStartPeriod=30s
+HealthRetries=3
+# To restart a hung worker automatically (see docs/CONFIGURATION.md#health-check):
+# HealthOnFailure=kill
+
+# On stop the worker finishes its current page, saves a checkpoint and
+# releases the document. Podman's 10s default can cut that short.
+PodmanArgs=--stop-timeout=120
+
+# Optional: `podman auto-update` pulls new images; a restart mid-document
+# resumes from the checkpoint.
+# AutoUpdate=registry
+
+[Service]
+Restart=always
+# Longer than --stop-timeout so systemd doesn't kill the stop early.
+TimeoutStopSec=150
+
+[Install]
+WantedBy=default.target

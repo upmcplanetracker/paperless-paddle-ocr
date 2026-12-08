@@ -38,9 +38,23 @@ def env(monkeypatch, tmp_path):
 
 
 def _serve_docs(monkeypatch, docs):
-    get_mock = MagicMock(return_value=_response({"results": docs, "next": None}))
+    """Serve ``docs`` as the document list, and each one by ID with its tags
+    (update_document re-reads a document right before PATCHing it)."""
+
+    def get(url, params=None, **_kwargs):
+        if url.endswith("/api/documents/"):
+            return _response({"results": docs, "next": None})
+        doc_id = int(url.rstrip("/").rsplit("/", 1)[1])
+        doc = next(d for d in docs if d["id"] == doc_id)
+        return _response({"id": doc_id, "tags": list(doc["tags"])})
+
+    get_mock = MagicMock(side_effect=get)
     monkeypatch.setattr(ocr_worker.SESSION, "get", get_mock)
     return get_mock
+
+
+def _list_params(get_mock):
+    return next(c.kwargs["params"] for c in get_mock.call_args_list if c.args[0].endswith("/api/documents/"))
 
 
 def _patched_tags(patch_mock, call=0):
@@ -54,7 +68,7 @@ def test_releases_stale_claim_and_counts_it(monkeypatch, env, caplog):
 
     ocr_worker.recover_stale_claims()
 
-    assert get_mock.call_args.kwargs["params"]["tags__id__all"] == f"{PROCESSING},{INPUT}"
+    assert _list_params(get_mock)["tags__id__all"] == f"{PROCESSING},{INPUT}"
     assert _patched_tags(patch_mock) == [INPUT, OTHER]
     assert json.loads(ledger.read_text()) == {"868": 1}
     assert "recovery 1/3" in caplog.text
@@ -83,7 +97,7 @@ def test_give_up_without_input_tag_parks_document(monkeypatch, env):
 
     ocr_worker.recover_stale_claims()
 
-    assert get_mock.call_args.kwargs["params"]["tags__id__all"] == str(PROCESSING)
+    assert _list_params(get_mock)["tags__id__all"] == str(PROCESSING)
     # processing tag kept, otherwise "process all" mode would re-queue it at once
     assert _patched_tags(patch_mock) == [PROCESSING, ERROR]
     assert json.loads(ledger.read_text()) == {"5": 4}

@@ -1,0 +1,6 @@
+# Named volume for the worker's model weights, cached OCR text and per-page
+# checkpoints (OCR_CACHE_DIR). Equivalent to `paddle-ocr-cache` in
+# docker-compose.yml. Install next to paperless-paddle-ocr.container.
+
+[Volume]
+VolumeName=paperless-paddle-ocr-cache

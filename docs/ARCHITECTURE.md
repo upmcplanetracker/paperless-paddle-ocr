@@ -33,27 +33,35 @@ can't block it.
 
 1. Release stale claims: any document still carrying both
    `PAPERLESS_INPUT_TAG` and `PAPERLESS_PROCESSING_TAG` was left behind by an
-   interrupted worker (restart, OOM kill, image update), so the processing
+   interrupted worker (OOM kill, crash, a stop that outlasted the stop timeout), so the processing
    tag is removed and the document re-queued. After
    `PAPERLESS_MAX_RECOVERIES` interruptions it gets the error tag instead
    (see [Stale claims](CONFIGURATION.md#documents-stuck-with-the-processing-tag))
 2. Poll paperless-ngx for documents matching `PAPERLESS_INPUT_TAG` that
    don't have `PAPERLESS_PROCESSING_TAG` and, unless `PAPERLESS_REPROCESS=true`,
    don't have `PAPERLESS_PROCESSED_TAG`
-3. Apply `PAPERLESS_PROCESSING_TAG` to claim the document before OCR
-4. Download each matching document
-5. If it's a PDF, render each page to an image with PyMuPDF; otherwise use
-   the image directly
-6. Run PaddleOCR over each page/image with the default model, or with the
-   model picked by the document's `OCR_TAG_MODELS` tag if it has one
-7. `PATCH` the document's `content` field with the extracted text, remove the
+3. Download each matching document and identify it from its bytes
+   (`sniff_mime_type()`), not just the Content-Type header. If it isn't a
+   PDF or image, `skip_non_ocr_download()` asks paperless what the document
+   is: only a genuinely unsupported type loses its input tag; a proxy or
+   login page leaves it queued
+4. Make sure the OCR engine can be built (unless the OCR text is already
+   cached). If it can't, the run stops with every document still queued
+   (`OCREngineUnavailableError`)
+5. Apply `PAPERLESS_PROCESSING_TAG` to claim the document before OCR
+6. If it's a PDF, render each page to an image with PyMuPDF; otherwise use
+   the image directly. Run PaddleOCR over each page/image with the default
+   model, or with the model picked by the document's `OCR_TAG_MODELS` tag.
+   Each finished page is appended to a checkpoint (`PageCheckpoint`), and
+   pages a checkpoint already holds are skipped
+7. Cache the full text, drop the checkpoint, then `PATCH` the document's `content` field with the extracted text, remove the
    processing and input tags, and apply the processed/output tag. On OCR
    failure, remove the processing and input tags and apply the error tag, so
    the document leaves the queue (re-apply the input tag to retry). On
    final-update failure, make a best-effort attempt to remove the processing
    tag; the input tag stays and the cached OCR text is reused on the next run
 8. Sleep for `PAPERLESS_INTERVAL_SECONDS` and repeat (daemon mode), or exit
-   (oneshot mode). With `PAPERLESS_TRIGGER_MODE=webhook`, a `POST /trigger`
+   (oneshot mode; exit code 1 if the run failed). With `PAPERLESS_TRIGGER_MODE=webhook`, a `POST /trigger`
    ends the sleep early (see [Webhook trigger](CONFIGURATION.md#webhook-trigger))
 
 ## Tag writes
@@ -63,8 +71,41 @@ tag change therefore goes through `update_document()`, which re-reads the
 document's current tags (`fetch_document_tags()`), applies only the
 worker's own additions/removals, and PATCHes the result. Tags are passed by
 name so a 400 caused by a tag recreated in paperless mid-run can be retried
-with freshly resolved IDs. `recover_stale_claims()` is the exception: it
-PATCHes immediately after its own listing, so there is no long window.
+with freshly resolved IDs. `recover_stale_claims()` goes through it too.
+
+`PATCH` replaces the whole tag list, so the re-read must be exact:
+`fetch_document_tags()` uses `parse_tag_ids_strict()`, which raises
+`UnexpectedResponseError` (a `requests.RequestException`) for a missing
+`tags` key or an entry it can't read instead of skipping it. Every caller
+already treats a `RequestException` as "write nothing, retry later".
+
+The re-read and the PATCH are two requests, so a user edit that lands
+between them is still overwritten. paperless' `bulk_edit` (`modify_tags`)
+would add/remove individual tags atomically; it isn't used yet. See
+[Known limitations](CONFIGURATION.md#tag-edits-made-at-the-moment-the-worker-writes).
+
+## Failure handling at the boundaries
+
+- **paperless responses.** Bodies are checked before use (`_json_dict()`,
+  `parse_tag_ids_strict()`, `get_or_create_tag_id()`); a 2xx that isn't what
+  the API returns is an `UnexpectedResponseError`. Document lists are
+  fetched `ordering=id` and de-duplicated so page boundaries can't shift.
+- **Files.** Cached text and the recovery ledger are written with
+  `_atomic_write_text()` (temp file, fsync, rename, fsync the directory).
+  Checkpoints are append-only JSON lines, fsync'd per page; `load()` keeps
+  the valid prefix and truncates a torn last line. An undecodable cache
+  file is deleted and treated as a miss.
+- **Stopping.** `install_signal_handlers()` turns SIGTERM/SIGINT into the
+  `SHUTDOWN` event (as PID 1, Python would otherwise ignore SIGTERM until
+  SIGKILL). `_ocr_pages()` checks it before each page and raises
+  `ShutdownRequested`, a `BaseException` so the per-document
+  `except Exception` handlers can't record it as an OCR failure.
+  `process_document()` releases the claim and re-raises; `main()` exits 0.
+  Waits use `_interruptible_sleep()` / the `WAKE` event so a stop between
+  runs is immediate.
+- **Configuration.** `validate_runtime_config()`, `validate_trigger_config()`
+  and `validate_ocr_model_config()` run before anything else, and every
+  problem is reported at once.
 
 ## Images
 
@@ -116,6 +157,7 @@ instance, not the default `pytest` run.
   through the same resolver; `select_model_for_doc()` picks one per
   document and `get_ocr_engine()` caches one engine per distinct model
 - **New backends**: `OCR_ENGINE` is passed straight through to
-  `PaddleOCR(engine=...)`; anything PaddleOCR itself supports should work
+  `PaddleOCR(engine=...)`; add the name to `OCR_ENGINES` (the startup
+  check) when PaddleOCR gains a new one
 - **Multiple paperless instances / configs**: run multiple containers with
   different env vars and (recommended) different `OCR_CACHE_DIR` volumes

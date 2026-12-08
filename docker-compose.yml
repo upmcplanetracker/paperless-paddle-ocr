@@ -4,6 +4,9 @@ services:
     image: ghcr.io/upmcplanetracker/paperless-paddle-ocr:latest
     container_name: paperless-paddle-ocr
     restart: unless-stopped
+    # On stop the worker finishes the page it's on, saves a checkpoint and
+    # releases the document; the default 10s can cut that short on a big page.
+    stop_grace_period: 2m
 
     environment:
       # --- Paperless-ngx connection -----------------------------------
@@ -75,7 +78,8 @@ services:
       - "no-new-privileges:true"
 
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      # $$ defers expansion to the container, so this follows PAPERLESS_HEALTH_PORT.
+      test: ["CMD-SHELL", "curl -fsS http://localhost:$${PAPERLESS_HEALTH_PORT:-8080}/health || exit 1"]
       interval: 30s
       timeout: 5s
       start_period: 30s

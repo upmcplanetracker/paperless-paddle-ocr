@@ -25,7 +25,7 @@ document, or when you want PaddleOCR's accuracy on scans or non-Latin scripts.
 - **Tag-driven**: queue documents with an input tag, get output/error tags back
 - **Many languages**, set globally or [per document with a tag](docs/CONFIGURATION.md#choosing-a-model-per-document)
 - **Optional webhook** so a paperless Workflow starts OCR the moment a document is tagged
-- **Self-healing**: interrupted documents are re-queued, and OCR text is cached so a failed update never redoes the OCR
+- **Self-healing**: a stopped or crashed worker resumes a document at the page it reached, and OCR text is cached so a failed update never redoes the OCR
 - **No poppler or system OCR binaries**: PDFs are rendered with PyMuPDF
 - **Runs as non-root** with a `HEALTHCHECK` that fails if a run stalls
 
@@ -43,6 +43,13 @@ cp .env.example .env
 docker compose up -d
 docker compose logs -f
 ```
+
+### Podman Quadlet (rootless)
+
+[`podman/`](podman) has a Quadlet equivalent of `docker-compose.yml`. The
+install steps are at the top of
+[`paperless-paddle-ocr.container`](podman/paperless-paddle-ocr.container);
+details in [docs/CONFIGURATION.md](docs/CONFIGURATION.md#podman-quadlet-rootless).
 
 ### Plain `docker run`
 
@@ -62,7 +69,8 @@ The worker polls hourly, OCRs it, and writes the text into the document's conten
 
 ## Configuration
 
-Everything is set with environment variables. The ones you'll most likely touch:
+Everything is set with environment variables, checked at startup (a typo is
+reported, not silently ignored). The ones you'll most likely touch:
 
 | Variable | Default | What it does |
 |---|---|---|
@@ -81,7 +89,7 @@ The full reference is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 - [Languages and per-document models](docs/CONFIGURATION.md#languages-and-models)
 - [Webhook trigger](docs/CONFIGURATION.md#webhook-trigger) (instant start from a paperless Workflow)
 - [Notifications](docs/CONFIGURATION.md#notifications)
-- [Health check](docs/CONFIGURATION.md#health-check), [container hardening](docs/CONFIGURATION.md#hardening-the-container) and [troubleshooting](docs/CONFIGURATION.md#troubleshooting)
+- [Stopping and restarts](docs/CONFIGURATION.md#stopping-and-restarts), [health check](docs/CONFIGURATION.md#health-check), [container hardening](docs/CONFIGURATION.md#hardening-the-container) and [troubleshooting](docs/CONFIGURATION.md#troubleshooting)
 
 ## How it works
 

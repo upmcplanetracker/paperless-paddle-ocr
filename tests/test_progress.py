@@ -84,11 +84,11 @@ def test_percent_above_100_is_clamped(caplog):
 def _stub_pdf_pipeline(monkeypatch, pages: int) -> None:
     """Replace rendering and OCR so extract_text runs without paddle/pymupdf."""
     monkeypatch.setattr(ocr_worker, "get_ocr_engine", lambda *_args: None)
-    monkeypatch.setattr(ocr_worker, "pdf_page_count", lambda _b: pages)
+    monkeypatch.setattr(ocr_worker, "pdf_page_count", lambda _b, *_args: pages)
     monkeypatch.setattr(
         ocr_worker,
         "iter_pdf_page_images",
-        lambda _b, _dpi, *_args: ((n, MagicMock()) for n in range(1, pages + 1)),
+        lambda _b, _dpi, *_args, **_kwargs: ((n, MagicMock()) for n in range(1, pages + 1)),
     )
     monkeypatch.setattr(ocr_worker, "ocr_image", lambda _ocr, _img: ("text", 0.9))
 

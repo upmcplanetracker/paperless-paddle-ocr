@@ -73,6 +73,22 @@ def _clear_ocr_results_cache():
     shutil.rmtree(ocr_worker.OCR_RESULTS_CACHE_DIR, ignore_errors=True)
 
 
+@pytest.fixture(autouse=True)
+def _reset_shutdown_state():
+    """main() installs SIGTERM/SIGINT handlers and tests may request a
+    shutdown; restore the handlers and clear the flags after every test."""
+    import signal
+
+    import ocr_worker
+
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    yield
+    for sig, handler in saved.items():
+        signal.signal(sig, handler)
+    ocr_worker.SHUTDOWN.clear()
+    ocr_worker.WAKE.wait(0)
+
+
 @pytest.fixture
 def listed_tags_are_current(monkeypatch):
     """Serve each document's *listed* tags as its current tags in paperless.

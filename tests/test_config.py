@@ -12,9 +12,23 @@ def test_env_bool_true_values(monkeypatch):
 
 
 def test_env_bool_false_values(monkeypatch):
-    for value in ("0", "false", "False", "no", "off", ""):
+    for value in ("0", "false", "False", "no", "off", " off "):
         monkeypatch.setenv("SOME_FLAG", value)
         assert ocr_worker._env_bool("SOME_FLAG", True) is False
+
+
+def test_env_bool_blank_uses_default(monkeypatch):
+    monkeypatch.setenv("SOME_FLAG", "  ")
+    assert ocr_worker._env_bool("SOME_FLAG", True) is True
+    assert ocr_worker._env_bool("SOME_FLAG", False) is False
+
+
+def test_env_bool_typo_is_a_config_error_not_false(monkeypatch):
+    """PAPERLESS_DRY_RUN=ture must not quietly mean "write for real"."""
+    monkeypatch.setattr(ocr_worker, "CONFIG_ERRORS", [])
+    monkeypatch.setenv("SOME_FLAG", "ture")
+    assert ocr_worker._env_bool("SOME_FLAG", True) is True
+    assert ocr_worker.CONFIG_ERRORS == ["SOME_FLAG must be true or false (got 'ture')."]
 
 
 def test_env_bool_uses_default_when_unset(monkeypatch):

@@ -17,6 +17,8 @@ env/
 # Env / secrets
 .env
 *.env.local
+# Podman Quadlet env file (holds the API token); only the .example is tracked
+podman/*.env
 
 # OCR model cache (if ever mounted locally instead of via a named volume)
 .paddle_cache/

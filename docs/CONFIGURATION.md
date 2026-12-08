@@ -1,15 +1,29 @@
 # Configuration reference
 
 All configuration is via environment variables — there are no config files.
-Set these in `docker-compose.yml`, a `docker run -e ...`, or your `.env` file
-(compose only).
+Set these in `docker-compose.yml`, the [Podman Quadlet](#podman-quadlet-rootless),
+a `docker run -e ...`, or your `.env` file (compose only).
+
+Every value is checked at startup and all problems are logged together
+before the worker exits, so a typo can't quietly change behaviour:
+
+- **true/false** settings accept `1`/`true`/`yes`/`on` and
+  `0`/`false`/`no`/`off` (any case). Anything else (`ture`, `enabled`) is
+  an error. A blank value means the default, like an unset one.
+- **Numbers** must be in range (`OCR_DPI`, `OCR_THREADS` and
+  `PAPERLESS_HTTP_TIMEOUT` above 0; delays and timeouts not negative;
+  `inf`/`nan` rejected). `PAPERLESS_RUN_MODE` and `OCR_ENGINE` must be one
+  of their listed values.
+- **Tag names** have surrounding spaces removed, and each tag setting must
+  name a different tag. The one exception is `PAPERLESS_OUTPUT_TAG` and
+  `PAPERLESS_PROCESSED_TAG` (see [One done tag](#one-done-tag-instead-of-two)).
 
 ## Paperless connection
 
 | Variable | Default | Description |
 |---|---|---|
-| `PAPERLESS_BASE_URL` | *(required)* | Base URL of your paperless-ngx instance, no trailing slash |
-| `PAPERLESS_API_TOKEN` | *(required)* | API token (Settings → My Profile → API Token in paperless-ngx) |
+| `PAPERLESS_BASE_URL` | *(required)* | Base URL of your paperless-ngx instance, starting with `http://` or `https://` |
+| `PAPERLESS_API_TOKEN` | *(required)* | API token (Settings → My Profile → API Token in paperless-ngx). If paperless rejects it (401/403) the worker exits at startup with that error instead of waiting out `PAPERLESS_STARTUP_TIMEOUT` |
 | `PAPERLESS_VERIFY_SSL` | `true` | Set `false` to skip TLS cert verification (e.g. self-signed certs) |
 | `PAPERLESS_HTTP_TIMEOUT` | `300` | Read timeout in seconds for every paperless API call (connect timeout is fixed at 10s). Raise it if paperless is slow to accept very large content updates |
 | `PAPERLESS_DOWNLOAD_ORIGINAL` | `false` | OCR the originally uploaded file (`/download/?original=true`) instead of the archived PDF paperless made from it. The archived PDF is the default because paperless also creates one for types the worker can't read itself (Office documents, e-mails); with `true` those are skipped as unsupported |
@@ -24,7 +38,7 @@ Set these in `docker-compose.yml`, a `docker run -e ...`, or your `.env` file
 | `PAPERLESS_PROCESSING_TAG` | `paddle_processing` | Temporary internal tag applied while a document is being OCR'd |
 | `PAPERLESS_PROCESSED_TAG` | `paddle_processed` | Tag used to mark a document as successfully processed; documents with it are skipped. May be the same tag as `PAPERLESS_OUTPUT_TAG` (see [One done tag](#one-done-tag-instead-of-two)) |
 | `PAPERLESS_TRACKING_TAG` | `paddle_processed` | Legacy alias for `PAPERLESS_PROCESSED_TAG`; used only when the preferred variable is unset |
-| `PAPERLESS_REPROCESS` | `false` | If `true`, ignore the processed tag and OCR matching docs again; documents with the processing tag are still skipped |
+| `PAPERLESS_REPROCESS` | `false` | If `true`, ignore the processed tag and OCR matching docs again; documents with the processing tag are still skipped. In daemon mode it needs `PAPERLESS_INPUT_TAG` (otherwise every document would be re-OCR'd on every poll); use `PAPERLESS_RUN_MODE=oneshot` for a one-off pass over everything |
 | `PAPERLESS_DRY_RUN` | `false` | Log what would change without writing anything to paperless |
 | `PAPERLESS_RECOVER_STALE_CLAIMS` | `true` | At the start of every poll, remove `PAPERLESS_PROCESSING_TAG` from documents an interrupted worker left behind so they are retried. **Assumes one worker per paperless instance**; set `false` if you run several. See [Documents stuck with the processing tag](#documents-stuck-with-the-processing-tag) |
 | `PAPERLESS_MAX_RECOVERIES` | `3` | How many times a document's stale claim is released before giving up: the error tag is applied and the document leaves the queue. `0` gives up on the first interruption |
@@ -41,9 +55,12 @@ workflows that remove the input tag afterwards.
 |---|---|---|---|
 | Success | removed | removed | processed + output tags added, error tag removed |
 | OCR error | removed | removed | error tag added |
-| Interrupted (restart, OOM kill) | kept, retried | released on the next poll | after `PAPERLESS_MAX_RECOVERIES`: error tag added, input tag removed |
+| Stopped (`podman stop`, image update, reboot) | kept, retried | removed before exit | none; OCR resumes at the next page ([Stopping and restarts](#stopping-and-restarts)) |
+| Killed (OOM kill, crash, stop timeout exceeded) | kept, retried | released on the next poll | after `PAPERLESS_MAX_RECOVERIES`: error tag added, input tag removed. OCR resumes at the next page |
 | Conflicting model tags | removed | never applied | error tag added |
-| Unsupported file type | removed | never applied | none |
+| Unsupported file type (paperless records it as something other than a PDF/image, with no archived PDF) | removed | never applied | none |
+| Download isn't the document (e.g. a proxy or login page) | kept, retried | never applied | none; logged as an error |
+| OCR engine can't load (model download failed) | kept, retried | never applied | none; the run stops and the next run retries |
 | Final update rejected (e.g. 400 on a huge PDF) | kept, retried | removed | none; the OCR text is cached so the retry doesn't OCR again |
 | Download failed | kept, retried | never applied | none |
 | No text found (blank page, unreadable photo) | removed | removed | like success, but the document's existing content is left unchanged |
@@ -79,7 +96,7 @@ that still have the input tag would be OCR'd again.
 
 | Variable | Default | Description |
 |---|---|---|
-| `PAPERLESS_RUN_MODE` | `daemon` | `daemon` (loop forever) or `oneshot` (run once, exit) |
+| `PAPERLESS_RUN_MODE` | `daemon` | `daemon` (loop forever) or `oneshot` (run once, exit). In `oneshot` mode the exit code is 1 if the run failed (e.g. paperless unreachable), so a systemd timer or cron job sees the failure |
 | `PAPERLESS_INTERVAL_SECONDS` | `3600` | Seconds between polling runs in daemon mode. With `PAPERLESS_TRIGGER_MODE=webhook` this is the fallback poll; `0` disables it (webhook only). `0` is rejected in `poll` mode |
 | `PAPERLESS_TRIGGER_MODE` | `poll` | What starts a run in daemon mode: `poll` (timer only) or `webhook` (`POST /trigger` on `PAPERLESS_HEALTH_PORT` starts one immediately, timer as fallback). See [Webhook trigger](#webhook-trigger) for the paperless Workflow setup |
 | `PAPERLESS_WEBHOOK_TOKEN` | *(none)* | Shared secret for `POST /trigger`: requests must send `Authorization: Bearer <token>` or `X-Webhook-Token: <token>`, otherwise 401. Required in webhook mode unless `PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED=true` |
@@ -183,8 +200,8 @@ configuration docs.
 | `OCR_DOC_ORIENTATION` | `true` | Classify and correct whole-page rotation (0/90/180/270°) before OCR using the `PP-LCNet_x1_0_doc_ori` model. Turn off if your pages are always upright to save a little time per page |
 | `OCR_DOC_UNWARPING` | `true` | Straighten curved/warped pages (phone photos of books, folded receipts) before OCR using the `UVDoc` model. Adds noticeable time per page and can slightly degrade flat scans and digital PDFs, so consider `false` for scanner/born-digital input |
 | `OCR_PROGRESS_PERCENT` | `25` | Log an INFO progress line each time a multi-page PDF crosses this percentage of its pages (25 → 25/50/75/100%), with pages done, elapsed time and a running-average ETA. `0` disables it. Single-page documents never log progress |
-| `OCR_CACHE_DIR` | `/app/.paddle_cache` | Where model weights are downloaded/cached, and where extracted OCR text is cached (under `results/`) before a paperless update. Mount this as a volume so models survive restarts/rebuilds and OCR results survive a failed update — see [Troubleshooting](#troubleshooting) |
-| `OCR_RESULTS_CACHE_MAX_AGE_DAYS` | `30` | Cached OCR text under `results/` older than this many days is deleted at startup, along with any half-written file from an interrupted write. Cached files are readable only by the worker's user (0600). `0` keeps them forever |
+| `OCR_CACHE_DIR` | `/app/.paddle_cache` | Where model weights are downloaded/cached, where extracted OCR text is cached (under `results/`) before a paperless update, and where per-page checkpoints of a running OCR are kept (`results/*.pages`). Mount this as a volume so models survive restarts/rebuilds, OCR results survive a failed update and an interrupted OCR can resume — see [Troubleshooting](#troubleshooting). Must be writable by uid 1000 in the container; the worker checks at startup |
+| `OCR_RESULTS_CACHE_MAX_AGE_DAYS` | `30` | Cached OCR text and checkpoints under `results/` not used for this many days are deleted at startup, along with any half-written file from an interrupted write. Reusing a cached result (a retried update) resets its age. Cached files are readable only by the worker's user (0600). `0` keeps them forever |
 
 ### Image files
 
@@ -307,6 +324,56 @@ meaningful image size for users who don't need it). To enable
 3. Rebuild the image: `docker compose build`
 4. Set `OCR_ENGINE=openvino` in your environment
 
+## Stopping and restarts
+
+`docker stop`, `podman stop`, an image update or a host reboot sends the
+worker SIGTERM. It then:
+
+1. finishes the page it is OCR'ing (pages already done are in a checkpoint
+   under `OCR_CACHE_DIR/results/`),
+2. removes the processing tag from that document, keeping the input tag (a
+   requested stop isn't counted toward `PAPERLESS_MAX_RECOVERIES`),
+3. exits with code 0 and the log line `Worker stopped.`
+
+The next run picks the document up again and resumes at the next page
+(`Resuming OCR at page 731/1600 from a checkpoint`), so a long PDF isn't
+started over. A second SIGTERM/Ctrl-C exits immediately.
+
+Give the container enough time to finish one page: `stop_grace_period: 2m`
+in `docker-compose.yml` and `--stop-timeout=120` in the Quadlet (both set
+already). If the stop timeout runs out, the worker is SIGKILLed: the
+document keeps its processing tag, is [released on the next
+poll](#documents-stuck-with-the-processing-tag) and counted as an
+interruption, and still resumes from its checkpoint.
+
+## Podman Quadlet (rootless)
+
+[`podman/`](../podman) holds a rootless Quadlet equivalent of
+`docker-compose.yml`:
+
+| File | Install as | Purpose |
+|---|---|---|
+| `paperless-paddle-ocr.container` | `~/.config/containers/systemd/paperless-paddle-ocr.container` | The container: same environment, hardening, health check and stop timeout as compose |
+| `paperless-paddle-ocr-cache.volume` | `~/.config/containers/systemd/paperless-paddle-ocr-cache.volume` | Named volume for `OCR_CACHE_DIR` |
+| `paperless-paddle-ocr.env.example` | `~/.config/containers/systemd/paperless-paddle-ocr.env` (`chmod 600`) | `PAPERLESS_BASE_URL`, `PAPERLESS_API_TOKEN` and other secrets |
+
+```bash
+systemctl --user daemon-reload
+systemctl --user start paperless-paddle-ocr
+journalctl --user -u paperless-paddle-ocr -f
+```
+
+- **Network.** Uncomment `Network=paperless.network` (use your paperless
+  network's name) so `PAPERLESS_BASE_URL` can use the paperless container
+  name and paperless can reach `/trigger`.
+- **Bind mount instead of the volume.** The image runs as uid 1000, and
+  under rootless Podman a host directory you own appears as root-owned in
+  the container. Add `UserNS=keep-id:uid=1000,gid=1000` (or mount with
+  `:U`). Otherwise the worker exits at startup with
+  `OCR_CACHE_DIR ... is not writable`.
+- **Health port.** `HealthCmd` uses port 8080; change it together with
+  `PAPERLESS_HEALTH_PORT`.
+
 ## Health check
 
 `GET /health` on `PAPERLESS_HEALTH_PORT` returns:
@@ -320,8 +387,9 @@ meaningful image size for users who don't need it). To enable
 1,000-page PDF stays healthy as long as pages keep completing. A single
 page or API call that blocks past the threshold marks the container
 unhealthy. Pair it with a restart-on-unhealthy policy (for example Podman
-Quadlet `HealthOnFailure=kill` plus `Restart=on-failure`) if you want a
-hung worker restarted automatically. Keep the threshold well above your
+Quadlet `HealthOnFailure=kill` plus `Restart=always`, commented out in
+[`podman/`](../podman)) if you want a hung worker restarted automatically;
+the document it was on resumes from its checkpoint. Keep the threshold well above your
 slowest single page and above `PAPERLESS_HTTP_TIMEOUT`, or a restart can
 interrupt a long OCR run that was still progressing.
 
@@ -348,7 +416,9 @@ outside apps to post into its notification pop-ups. Options:
 ## Hardening the container
 
 The worker needs no Linux capabilities and only writes to `OCR_CACHE_DIR`
-and `/tmp`. For Podman Quadlet, add to the `[Container]` section:
+and `/tmp`. For Podman Quadlet (the first two are already in
+[`podman/paperless-paddle-ocr.container`](../podman/paperless-paddle-ocr.container)),
+the `[Container]` settings are:
 
 ```ini
 DropCapability=ALL
@@ -407,8 +477,9 @@ The good news: this worker caches the extracted text under
 `OCR_CACHE_DIR/results/` before attempting the update, and reuses it on the
 next run instead of re-running OCR. Once the limit is raised, the next poll
 picks the cached text back up and retries the update immediately rather
-than repeating a potentially multi-hour OCR pass. The cached file is
-deleted automatically after a successful update.
+than repeating a potentially multi-hour OCR pass. Each retry resets the
+cached file's age, so it isn't pruned while the document is still being
+retried. The cached file is deleted automatically after a successful update.
 
 ### Documents stuck with the processing tag
 
@@ -416,9 +487,10 @@ Symptom: a document carries both the input tag (`to_ocr`) and
 `paddle_processing`, but the worker isn't working on it, and it is never
 picked up again.
 
-This happens when the worker is killed mid-document — a container restart,
-an OOM kill, an image update or a host reboot — so it never gets to remove
-its temporary processing tag, and every poll skips claimed documents.
+This happens when the worker is killed mid-document — an OOM kill, a crash,
+or a stop that outlasted the stop timeout — so it never gets to remove its
+temporary processing tag, and every poll skips claimed documents. A normal
+stop doesn't leave one behind (see [Stopping and restarts](#stopping-and-restarts)).
 
 With `PAPERLESS_RECOVER_STALE_CLAIMS=true` (the default) the worker fixes
 this itself at the start of every poll. It processes one document at a time
@@ -430,8 +502,9 @@ logs a warning such as:
 [DOC:868] PA DHS CHIP Application: released stale processing claim (recovery 1/3); re-queued
 ```
 
-The document is then OCR'd again in the same run. If OCR had already
-finished and only the final update was interrupted, the cached result under
+The document is then picked up again in the same run and resumes at the
+page after the last one checkpointed. If OCR had already finished and only
+the final update was interrupted, the cached result under
 `OCR_CACHE_DIR/results/` is reused instead of repeating OCR.
 
 Each release is counted per document in `OCR_CACHE_DIR/recoveries.json`.
@@ -447,3 +520,32 @@ removing it would re-queue them immediately; remove it yourself to retry.
 Only run one worker per paperless instance with this enabled: a second
 worker's in-progress claims would look orphaned and be released, and both
 workers would OCR the same document.
+
+### "isn't one; a reverse proxy or login page in front of paperless?"
+
+paperless records the document as a PDF or image, but the download came back
+as something else (usually HTML), so the worker didn't OCR it and left it
+queued. Check that `PAPERLESS_BASE_URL` reaches paperless directly, not
+through an SSO/forward-auth proxy, and that the token works for downloads:
+
+```bash
+curl -sI -H "Authorization: Token <token>" <PAPERLESS_BASE_URL>/api/documents/<id>/download/
+```
+
+A PDF served with a generic type such as `application/octet-stream` is fine:
+the worker identifies PDFs and images from their content.
+
+### "Run failed: couldn't initialise PaddleOCR"
+
+The OCR models couldn't be loaded, usually because the first-use model
+download failed (no internet, DNS, a full disk). The run stops before
+claiming anything, so every document stays queued, and the next run tries
+again. Model downloads go to `OCR_CACHE_DIR`; check it is a writable volume
+with free space.
+
+### "OCR_CACHE_DIR ... is not writable"
+
+The worker runs as uid 1000. A host directory mounted there must be writable
+by that uid in the container; under rootless Podman see
+[Podman Quadlet](#podman-quadlet-rootless). A named volume needs nothing extra.
+

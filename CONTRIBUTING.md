@@ -36,7 +36,9 @@ There is no automated CI; run all four locally before merging.
   dependencies are stubbed (see `tests/conftest.py`) — you shouldn't need
   to install `paddlepaddle` to run the test suite.
 - If you're changing Docker build behavior, verify `docker build .` and
-  `docker compose up` still work end-to-end.
+  `docker compose up` still work end-to-end. Keep `docker-compose.yml` and
+  the Quadlet in `podman/` in step (check the unit with
+  `QUADLET_UNIT_DIRS=$PWD/podman /usr/libexec/podman/quadlet -dryrun -user`).
 - Runtime dependencies live in `requirements.in`; never hand-edit the
   hashed `requirements.txt` lockfile. Regenerate it with `make lock` under
   Python 3.13 on linux x86_64 (the image's platform).

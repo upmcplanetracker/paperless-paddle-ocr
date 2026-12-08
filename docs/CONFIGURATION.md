@@ -8,7 +8,7 @@ Every value is checked at startup and all problems are logged together
 before the worker exits, so a typo can't quietly change behaviour:
 
 - **true/false** settings accept `1`/`true`/`yes`/`on` and
-  `0`/`false`/`no`/`off` (any case). Anything else (`ture`, `enabled`) is
+  `0`/`false`/`no`/`off` (any case, so `TRUE`, `Yes` and `OFF` work too). Anything else (`ture`, `enabled`) is
   an error. A blank value means the default, like an unset one.
 - **Numbers** must be in range (`OCR_DPI`, `OCR_THREADS` and
   `PAPERLESS_HTTP_TIMEOUT` above 0; delays and timeouts not negative;
@@ -40,7 +40,7 @@ before the worker exits, so a typo can't quietly change behaviour:
 | `PAPERLESS_TRACKING_TAG` | `paddle_processed` | Legacy alias for `PAPERLESS_PROCESSED_TAG`; used only when the preferred variable is unset |
 | `PAPERLESS_REPROCESS` | `false` | If `true`, ignore the processed tag and OCR matching docs again; documents with the processing tag are still skipped. In daemon mode it needs `PAPERLESS_INPUT_TAG` (otherwise every document would be re-OCR'd on every poll); use `PAPERLESS_RUN_MODE=oneshot` for a one-off pass over everything |
 | `PAPERLESS_DRY_RUN` | `false` | Log what would change without writing anything to paperless |
-| `PAPERLESS_RECOVER_STALE_CLAIMS` | `true` | At the start of every poll, remove `PAPERLESS_PROCESSING_TAG` from documents an interrupted worker left behind so they are retried. **Assumes one worker per paperless instance**; set `false` if you run several. See [Documents stuck with the processing tag](#documents-stuck-with-the-processing-tag) |
+| `PAPERLESS_RECOVER_STALE_CLAIMS` | `true` | At the start of every poll, remove `PAPERLESS_PROCESSING_TAG` from documents an interrupted worker left behind so they are retried. **Assumes one worker per paperless instance** (see [One worker per paperless instance](#one-worker-per-paperless-instance)). See [Documents stuck with the processing tag](#documents-stuck-with-the-processing-tag) |
 | `PAPERLESS_MAX_RECOVERIES` | `3` | How many times a document's stale claim is released before giving up: the error tag is applied and the document leaves the queue. `0` gives up on the first interruption |
 
 ### What happens to the tags
@@ -68,7 +68,9 @@ workflows that remove the input tag afterwards.
 
 The worker reads a document's tags again right before every tag change and
 only adds or removes its own tags. Tags you change in paperless while a long
-run is in progress (including on the document being OCR'd) are kept.
+run is in progress (including on the document being OCR'd) are kept, except
+for an edit that lands in the instant between that re-read and the write
+(see [Known limitations](#tag-edits-made-at-the-moment-the-worker-writes)).
 
 To retry a document that got the error tag, add the input tag again.
 
@@ -212,7 +214,8 @@ orientation of phone photos is applied before OCR. Every page of a
 multi-page TIFF is OCR'd; for animated WebP/PNG/GIF only the first frame is.
 By default paperless hands the worker its archived PDF of an image, so
 these rules apply with `PAPERLESS_DOWNLOAD_ORIGINAL=true` or when paperless
-kept no archive version.
+kept no archive version. Images over about 179 megapixels can't be opened
+at all; see [Known limitations](#images-over-about-179-megapixels).
 
 ### Languages and models
 
@@ -437,6 +440,66 @@ Don't publish `PAPERLESS_HEALTH_PORT` on the host. The healthcheck runs
 inside the container, and paperless reaches `/trigger` over the shared
 container network.
 
+## Known limitations
+
+### One worker per paperless instance
+
+Run exactly one worker against a paperless instance. Running more is **not
+supported**:
+
+- Each worker processes one document at a time, so at the start of every
+  poll it treats any document still carrying `PAPERLESS_PROCESSING_TAG` as
+  left behind by a crash and releases it. With two workers, that includes
+  documents the *other* worker is OCR'ing right now: both then OCR the same
+  document, both write its content, and its count toward
+  `PAPERLESS_MAX_RECOVERIES` goes up, so a healthy document can end up with
+  the error tag.
+- The guard against running twice (a lock file in `/tmp`) only covers one
+  container. It doesn't see a second container, a second host, or the same
+  image started from both Compose and a Quadlet.
+
+Setting `PAPERLESS_RECOVER_STALE_CLAIMS=false` on every worker stops the
+first problem, but then nothing releases a document left claimed by a crash;
+you have to remove its processing tag yourself. If you need more throughput,
+raise `OCR_THREADS` or `OCR_TIER=tiny` on the one worker instead.
+
+### Tag edits made at the moment the worker writes
+
+paperless' API sets a document's tags by replacing the whole list. The
+worker reads the current tags, changes only its own, and writes the list
+back. An edit made in paperless *between that read and the write* is lost:
+the write puts back the list as it was when read. That window is normally a
+few milliseconds, but can be as long as `PAPERLESS_HTTP_TIMEOUT` if paperless
+is slow to answer. It happens only when the worker writes tags: when it
+claims a document, finishes it, records a failure, or releases a stale claim.
+
+Edits made at any other time, including during hours of OCR, are kept. To be
+safe, avoid changing tags on a document while it carries
+`PAPERLESS_PROCESSING_TAG`, and check its tags after it finishes if you did.
+
+Separately and by design, the worker *replaces* a document's content with
+the OCR text. A content edit made in paperless while the document is being
+OCR'd is overwritten when the result is written.
+
+### Images over about 179 megapixels
+
+Image files (as opposed to PDFs) are opened with Pillow, which refuses any
+image over 178,956,970 pixels (for example 15,000 × 12,000) as a possible
+"decompression bomb". That check happens when the file is opened, before
+`OCR_MAX_PAGE_PIXELS` can scale it down, so the worker can't OCR it. The
+document fails like any OCR error: the error tag is added and the input tag
+removed, and an `ERROR` line explains why:
+
+```
+[DOC:42] OCR failed: image is too large to open (Image size (180000000 pixels) exceeds limit of 178956970 pixels); Pillow refuses images over 178,956,970 pixels, so OCR_MAX_PAGE_PIXELS can't scale it down. ...
+```
+
+To OCR it, upload a smaller image, or, if paperless kept an archived PDF of
+it, leave `PAPERLESS_DOWNLOAD_ORIGINAL=false` so the worker OCRs that PDF
+instead. PDF pages aren't affected: they are rendered at a lower DPI to stay
+under `OCR_MAX_PAGE_PIXELS`. Images between about 89 and 179 MP open with a
+Pillow warning on stderr and are scaled down normally.
+
 ## Troubleshooting
 
 ### Update fails with an oversized document ("Bad Request" / 400)
@@ -517,9 +580,10 @@ whenever a document finishes. If no input tag is configured ("process all"
 mode), the processing tag is kept on abandoned documents instead, because
 removing it would re-queue them immediately; remove it yourself to retry.
 
-Only run one worker per paperless instance with this enabled: a second
-worker's in-progress claims would look orphaned and be released, and both
-workers would OCR the same document.
+Only run one worker per paperless instance (see
+[One worker per paperless instance](#one-worker-per-paperless-instance)): a
+second worker's in-progress claims would look orphaned and be released, and
+both workers would OCR the same document.
 
 ### "isn't one; a reverse proxy or login page in front of paperless?"
 

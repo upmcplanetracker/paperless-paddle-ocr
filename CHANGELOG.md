@@ -51,6 +51,12 @@ container stop/restart) for silent data loss, crashes and repeated work.
 - `oneshot` mode exits with code 1 when the run failed.
 - PyMuPDF silently repairs damaged PDFs; that is now logged as a warning so
   a short result isn't a silent loss.
+- An image over Pillow's ~179 MP safety limit now fails with a clear `ERROR`
+  line saying why and what to do, instead of Pillow's "could be
+  decompression bomb DOS attack" and a traceback. It still gets the error tag.
+- Documented the known limitations in `docs/CONFIGURATION.md`: one worker per
+  paperless instance, tag edits that land between the worker's re-read and
+  write, and images over ~179 MP.
 - `docker-compose.yml`: the healthcheck follows `PAPERLESS_HEALTH_PORT`, and
   `stop_grace_period: 2m` gives the worker time to stop cleanly.
 

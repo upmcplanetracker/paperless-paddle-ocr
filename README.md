@@ -83,6 +83,8 @@ reported, not silently ignored). The ones you'll most likely touch:
 | `OCR_TIER` | `small` | `tiny`, `small` or `medium` (speed vs accuracy) |
 | `PAPERLESS_DRY_RUN` | `false` | Log what would change without writing |
 
+On/off settings take `true`/`false`, `yes`/`no`, `on`/`off` or `1`/`0`, in any case.
+
 The full reference is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 
 - [All environment variables](docs/CONFIGURATION.md#paperless-connection)
@@ -101,7 +103,9 @@ Step-by-step detail is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#run-flow).
 ## Limitations
 
 - CPU-only; no GPU support is wired up
-- Run **one worker per paperless instance** (stale-claim recovery assumes it; set `PAPERLESS_RECOVER_STALE_CLAIMS=false` if you run more)
+- Run **one worker per paperless instance**. More than one isn't supported ([why](docs/CONFIGURATION.md#one-worker-per-paperless-instance))
+- A tag edit made in the instant between the worker re-reading a document's tags and writing them back can be lost ([details](docs/CONFIGURATION.md#tag-edits-made-at-the-moment-the-worker-writes))
+- Image files over about 179 megapixels can't be opened, so they fail with the error tag ([details](docs/CONFIGURATION.md#images-over-about-179-megapixels))
 - `linux/amd64` only: paddlepaddle stopped publishing Linux aarch64 wheels after 3.2.2. I have no arm64 hardware to test with; open an issue if you can help
 - Each document is OCR'd with one model, so documents mixing two non-Latin scripts read best in the script the chosen model covers
 - Not load-tested against paperless instances with thousands of matching documents per run

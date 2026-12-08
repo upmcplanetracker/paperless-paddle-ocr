@@ -79,6 +79,11 @@ with freshly resolved IDs. `recover_stale_claims()` goes through it too.
 `tags` key or an entry it can't read instead of skipping it. Every caller
 already treats a `RequestException` as "write nothing, retry later".
 
+The re-read and the PATCH are two requests, so a user edit that lands
+between them is still overwritten. paperless' `bulk_edit` (`modify_tags`)
+would add/remove individual tags atomically; it isn't used yet. See
+[Known limitations](CONFIGURATION.md#tag-edits-made-at-the-moment-the-worker-writes).
+
 ## Failure handling at the boundaries
 
 - **paperless responses.** Bodies are checked before use (`_json_dict()`,

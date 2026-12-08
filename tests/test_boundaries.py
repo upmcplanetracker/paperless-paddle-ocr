@@ -514,3 +514,38 @@ def test_sigterm_requests_a_graceful_stop():
     assert ocr_worker.SHUTDOWN.is_set()
     with pytest.raises(ocr_worker.ShutdownRequested):
         ocr_worker.wait_for_next_run(run_ended_at=0.0)
+
+
+# --- oversized images -------------------------------------------------------------
+
+
+def _png(size=(10, 10)):
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("L", size).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def test_image_over_pillows_limit_raises_a_clear_error(monkeypatch):
+    monkeypatch.setattr(ocr_worker.Image, "MAX_IMAGE_PIXELS", 10)  # 10x10 is over 2 x 10
+    monkeypatch.setattr(ocr_worker, "get_ocr_engine", lambda *_a, **_k: None)
+    with pytest.raises(ocr_worker.ImageTooLargeError, match=r"too large to open \(Image size \(100 pixels\)"):
+        ocr_worker.extract_text(_png(), "image/png", doc_id=1)
+
+
+def test_oversized_image_is_logged_as_an_error_and_error_tagged(monkeypatch, doc_env, caplog):
+    current, _ = doc_env
+    monkeypatch.setattr(ocr_worker.Image, "MAX_IMAGE_PIXELS", 10)
+    _serve_download(monkeypatch, _png(), "image/png")
+
+    ocr_worker.process_document({"id": 1, "title": "huge scan", "tags": [INPUT, OTHER]})
+
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "[DOC:1] OCR failed: image is too large to open" in errors[0].getMessage()
+    assert "OCR_MAX_PAGE_PIXELS" in errors[0].getMessage()
+    assert not errors[0].exc_info  # explained failure, no traceback
+    assert sorted(current[1]) == [ERROR, OTHER]  # error tag added, input tag removed

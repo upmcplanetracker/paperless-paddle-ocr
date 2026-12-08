@@ -468,6 +468,15 @@ class OCREngineUnavailableError(RuntimeError):
     """
 
 
+class ImageTooLargeError(ValueError):
+    """An image file is over Pillow's decompression-bomb limit.
+
+    Pillow refuses to open images above 2 x Image.MAX_IMAGE_PIXELS (about
+    179 MP) at all, so OCR_MAX_PAGE_PIXELS never gets the chance to scale
+    them down. The document fails with the error tag.
+    """
+
+
 class ShutdownRequested(BaseException):
     """SIGTERM/SIGINT arrived; unwind to main() and exit cleanly.
 
@@ -1085,7 +1094,16 @@ def extract_text(
         pages = iter_pdf_page_images(file_content, Config.OCR_DPI, doc_id, start_page=len(done) + 1)
         parts = _ocr_pages(ocr, pages, total_pages, doc_id, done, on_page)
     else:
-        with Image.open(io.BytesIO(file_content)) as image:
+        try:
+            opened = Image.open(io.BytesIO(file_content))
+        except Image.DecompressionBombError as exc:
+            raise ImageTooLargeError(
+                f"image is too large to open ({str(exc).split(',')[0]}); Pillow refuses images over "
+                f"{2 * (Image.MAX_IMAGE_PIXELS or 0):,} pixels, so OCR_MAX_PAGE_PIXELS can't scale it "
+                "down. Upload a smaller image, or let paperless OCR its archived PDF "
+                "(PAPERLESS_DOWNLOAD_ORIGINAL=false) if it kept one"
+            ) from exc
+        with opened as image:
             total_pages = image_frame_count(image, mime_type)
             done, on_page = _resume_from_checkpoint(checkpoint, total_pages, doc_id)
             if total_pages > 1:
@@ -1979,7 +1997,10 @@ def process_document(doc: dict) -> None:
             release_claim_for_shutdown(doc_id, claimed)
             raise
         except Exception as exc:  # noqa: BLE001 - one bad doc shouldn't kill the run
-            logger.error("[DOC:%s] OCR failed: %s", doc_id, exc, exc_info=True)
+            # A known, explained failure doesn't need a traceback.
+            logger.error(
+                "[DOC:%s] OCR failed: %s", doc_id, exc, exc_info=not isinstance(exc, ImageTooLargeError)
+            )
             if not Config.PAPERLESS_DRY_RUN:
                 # Release the claim and take the document out of the queue,
                 # like the stale-claim and model-conflict paths do. Keeping

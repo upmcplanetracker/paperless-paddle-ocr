@@ -23,10 +23,54 @@ before the worker exits, so a typo can't quietly change behaviour:
 | Variable | Default | Description |
 |---|---|---|
 | `PAPERLESS_BASE_URL` | *(required)* | Base URL of your paperless-ngx instance, starting with `http://` or `https://` |
-| `PAPERLESS_API_TOKEN` | *(required)* | API token (Settings → My Profile → API Token in paperless-ngx). If paperless rejects it (401/403) the worker exits at startup with that error instead of waiting out `PAPERLESS_STARTUP_TIMEOUT` |
+| `PAPERLESS_API_TOKEN` | *(required, unless `PAPERLESS_USERS` is set)* | API token (Settings → My Profile → API Token in paperless-ngx). If paperless rejects it (401/403) the worker exits at startup with that error instead of waiting out `PAPERLESS_STARTUP_TIMEOUT` |
 | `PAPERLESS_VERIFY_SSL` | `true` | Set `false` to skip TLS cert verification (e.g. self-signed certs) |
 | `PAPERLESS_HTTP_TIMEOUT` | `300` | Read timeout in seconds for every paperless API call (connect timeout is fixed at 10s). Raise it if paperless is slow to accept very large content updates |
 | `PAPERLESS_DOWNLOAD_ORIGINAL` | `false` | OCR the originally uploaded file (`/download/?original=true`) instead of the archived PDF paperless made from it. The archived PDF is the default because paperless also creates one for types the worker can't read itself (Office documents, e-mails); with `true` those are skipped as unsupported |
+
+### Multiple users
+
+By default the worker acts as one paperless user (`PAPERLESS_API_TOKEN`) and
+only sees the documents that user may view and change. To OCR for several
+users with one worker, list them and give each their own token:
+
+```yaml
+PAPERLESS_USERS: "alice,bob"
+PAPERLESS_API_TOKEN_ALICE: "..."
+PAPERLESS_API_TOKEN_BOB: "..."
+AI_OCR_API_KEY_BOB: "..."   # optional: bob's own LLM key (alice uses AI_OCR_API_KEY)
+```
+
+| Variable | Description |
+|---|---|
+| `PAPERLESS_USERS` | Comma-separated user names (letters, digits, `_`; case-insensitive, no duplicates). Don't set `PAPERLESS_API_TOKEN` as well; that is an error |
+| `PAPERLESS_API_TOKEN_<NAME>` | That user's paperless token (name upper-cased). Required for every listed user |
+| `AI_OCR_API_KEY_<NAME>` | Optional LLM key for that user, so their AI-tagged documents bill to their own provider account. Falls back to `AI_OCR_API_KEY` |
+
+Each run goes through the users one after another. For each, the worker
+swaps in that user's token, tag IDs and LLM key, so a user's documents are
+only read and written with their own permissions. One user's AI outage
+doesn't hold the others, and a bad token for one user is logged and the rest
+still run (the run counts as failed, so `oneshot` exits 1). The LLM server,
+model, prompt and every other `AI_OCR_*` setting are shared. Tokens and keys
+are never logged, and the LLM client never sees a paperless token. In multi-user mode every log line from a user's pass is prefixed with their name, e.g. `[bob] [DOC:12] Starting processing: ...`; single-user logs are unchanged.
+
+Unlisted variables are errors, not ignored: a `PAPERLESS_API_TOKEN_<NAME>` or
+`AI_OCR_API_KEY_<NAME>` whose name isn't in `PAPERLESS_USERS` stops startup,
+which catches typos. Startup checks every token.
+
+**Tags are shared.** All users use the same tag names (`to_ocr`, `to_ocr_ai`,
+`ocr_done`, the processing, processed and error tags, and any model tags).
+Create them **once as an admin** and give every user View/Change access (or
+make them public), because a tag a user can't see would otherwise be
+re-created under that user's account and split the queue. The first user's
+token creates any that are missing at startup; later users only get a warning
+(`User bob can't see tag(s) ...`). An admin or superuser token sees every
+document, so don't list one alongside regular users unless you want it to OCR
+other people's queued documents too.
+
+This is still one worker: see [One worker per paperless instance](#one-worker-per-paperless-instance).
+Don't start one worker per user.
 
 ## Tagging / workflow
 
@@ -75,6 +119,16 @@ for an edit that lands in the instant between that re-read and the write
 (see [Known limitations](#tag-edits-made-at-the-moment-the-worker-writes)).
 
 To retry a document that got the error tag, add the input tag again.
+
+Tags at a glance:
+
+| Tag | Set by | Meaning |
+|---|---|---|
+| `to_ocr` (`PAPERLESS_INPUT_TAG`) | you or a workflow | OCR with PaddleOCR |
+| `to_ocr_ai` (`PAPERLESS_AI_INPUT_TAG`) | you or a workflow | OCR with the [vision LLM](#ai-ocr-vision-llm); wins over `to_ocr` and model tags, and redoes documents already done |
+| `PAPERLESS_PROCESSING_TAG` | worker | claimed, being OCR'd right now |
+| `ocr_done` / processed tag | worker | finished, whichever engine did it |
+| error tag | worker | failed; re-apply a queue tag to retry |
 
 ### One done tag instead of two
 
@@ -541,7 +595,9 @@ interrupt a long OCR run that was still progressing.
 ## Notifications
 
 The worker doesn't send notifications itself. paperless-ngx has no API for
-outside apps to post into its notification pop-ups. Options:
+outside apps to post into its notification pop-ups. The one exception is the
+[AI outage note](#failures): a single note on a held document, because a
+document note is the only user-visible message the API can create. Options:
 
 - **A paperless-ngx Workflow (no extra software).** When the worker writes
   its result back, paperless fires its *Document Updated* trigger. Add a
@@ -586,7 +642,8 @@ container network.
 
 ### One worker per paperless instance
 
-Run exactly one worker against a paperless instance. Running more is **not
+Run exactly one worker against a paperless instance (it can serve several
+users: see [Multiple users](#multiple-users)). Running more is **not
 supported**:
 
 - Each worker processes one document at a time, so at the start of every

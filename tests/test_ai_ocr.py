@@ -594,12 +594,13 @@ def test_probe_thread_only_starts_when_enabled(monkeypatch, ai_on):
     started = []
     monkeypatch.setattr(ocr_worker, "probe_ai_backend", lambda *a: started.append(1))
     monkeypatch.setattr(ocr_worker.Config, "AI_OCR_STARTUP_CHECK", False)
-    assert ocr_worker.start_ai_probe() is None
+    assert ocr_worker.start_ai_probe() == []
     monkeypatch.setattr(ocr_worker.Config, "AI_OCR_STARTUP_CHECK", True)
-    ocr_worker.start_ai_probe().join(2)
+    for thread in ocr_worker.start_ai_probe():
+        thread.join(2)
     assert started == [1]
     monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
-    assert ocr_worker.start_ai_probe() is None
+    assert ocr_worker.start_ai_probe() == []
 
 
 def test_client_probe_sends_a_real_request(ai_on):

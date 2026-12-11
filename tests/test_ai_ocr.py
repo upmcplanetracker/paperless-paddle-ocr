@@ -431,3 +431,62 @@ def test_startup_creates_the_ai_tag(monkeypatch, ai_on):
     monkeypatch.setattr(ocr_worker, "get_or_create_tag_id", lambda name: created.append(name))
     ocr_worker.ensure_model_tags_exist()
     assert "to_ocr_ai" in created
+
+
+# -- startup probe -----------------------------------------------------------
+def _probe_client(outcomes):
+    """Client whose probe() raises/returns the given outcomes in order."""
+    client = MagicMock()
+    client.probe.side_effect = outcomes
+    return client
+
+
+def test_probe_logs_connected_once_the_backend_answers(ai_on, caplog):
+    caplog.set_level("INFO", logger=ocr_worker.logger.name)
+    assert ocr_worker.probe_ai_backend(_probe_client([0.4])) is True
+    assert "AI OCR: connected" in caplog.text
+
+
+def test_probe_retries_until_the_backend_comes_up(monkeypatch, ai_on, caplog):
+    waits = []
+    monkeypatch.setattr(ocr_worker.SHUTDOWN, "wait", lambda t=None: waits.append(t) or False)
+    outcomes = [vision_llm.LLMUnavailableError("down"), vision_llm.LLMRequestError("busy"), 0.2]
+    assert ocr_worker.probe_ai_backend(_probe_client(outcomes)) is True
+    assert waits == [5.0, 10.0]
+    assert caplog.text.count("NOT connected") == 2
+    assert "unreachable" in caplog.text and "rejected the test page" in caplog.text
+
+
+def test_probe_backoff_is_capped(monkeypatch, ai_on):
+    waits = []
+    monkeypatch.setattr(ocr_worker.SHUTDOWN, "wait", lambda t=None: waits.append(t) or False)
+    outcomes = [vision_llm.LLMUnavailableError("down")] * 6 + [0.1]
+    ocr_worker.probe_ai_backend(_probe_client(outcomes))
+    assert waits == [5.0, 10.0, 20.0, 40.0, 60.0, 60.0]
+
+
+def test_probe_stops_on_shutdown(monkeypatch, ai_on):
+    monkeypatch.setattr(ocr_worker.SHUTDOWN, "wait", lambda t=None: True)
+    client = _probe_client([vision_llm.LLMUnavailableError("down")])
+    assert ocr_worker.probe_ai_backend(client) is False
+    assert client.probe.call_count == 1
+
+
+def test_probe_thread_only_starts_when_enabled(monkeypatch, ai_on):
+    started = []
+    monkeypatch.setattr(ocr_worker, "probe_ai_backend", lambda *a: started.append(1))
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_STARTUP_CHECK", False)
+    assert ocr_worker.start_ai_probe() is None
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_STARTUP_CHECK", True)
+    ocr_worker.start_ai_probe().join(2)
+    assert started == [1]
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
+    assert ocr_worker.start_ai_probe() is None
+
+
+def test_client_probe_sends_a_real_request(ai_on):
+    session = MagicMock()
+    session.post.return_value = _response({"message": {"content": "[[NO_TEXT]]"}, "done_reason": "stop"})
+    client = vision_llm.VisionLLMClient(ocr_worker.ai_settings(), session=session)
+    assert client.probe() >= 0
+    assert session.post.call_count == 1

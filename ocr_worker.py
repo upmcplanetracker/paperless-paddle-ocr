@@ -199,6 +199,8 @@ AI_OCR_MAX_DIMENSION
 AI_OCR_MAX_PAGES    Documents with more pages fail before any page is sent;
                      0 = no limit (default: 100)
 AI_OCR_VERIFY_SSL   Verify the LLM server's TLS cert (default: true)
+AI_OCR_STARTUP_CHECK Probe the LLM in the background at startup and log
+                    "connected" / "NOT connected" until it answers (default: true)
 AI_OCR_NUM_CTX      Ollama only: context window per request, images need a
                      lot (default: 8192; 0 = the server's default)
 AI_OCR_AZURE_API_VERSION
@@ -389,6 +391,7 @@ class Config:
     AI_OCR_MAX_DIMENSION = _env_int("AI_OCR_MAX_DIMENSION", 2000)
     AI_OCR_MAX_PAGES = _env_int("AI_OCR_MAX_PAGES", 100)
     AI_OCR_VERIFY_SSL = _env_bool("AI_OCR_VERIFY_SSL", True)
+    AI_OCR_STARTUP_CHECK = _env_bool("AI_OCR_STARTUP_CHECK", True)
     AI_OCR_NUM_CTX = _env_int("AI_OCR_NUM_CTX", vision_llm.DEFAULT_OLLAMA_NUM_CTX)
     AI_OCR_AZURE_API_VERSION = _env_str("AI_OCR_AZURE_API_VERSION", vision_llm.DEFAULT_AZURE_API_VERSION)
 
@@ -974,6 +977,56 @@ def get_ai_client() -> vision_llm.VisionLLMClient:
 def describe_ai_backend() -> str:
     settings = ai_settings()
     return f"{settings.provider} / {settings.model} @ {settings.host}"
+
+
+AI_PROBE_MAX_DELAY = 60.0
+
+
+def probe_ai_backend(client: vision_llm.VisionLLMClient | None = None) -> bool:
+    """Probe the vision LLM until it answers or the worker stops; True once connected.
+
+    Retries forever with a 5s -> 60s backoff, logging every outcome. It never
+    blocks or fails the worker: documents tagged for AI OCR simply stay queued
+    while the backend is down (see process_document).
+    """
+    client = client or vision_llm.VisionLLMClient(ai_settings(), sleep=_interruptible_sleep)
+    backend = describe_ai_backend()
+    delay = 5.0
+    attempt = 0
+    while not SHUTDOWN.is_set():
+        attempt += 1
+        try:
+            took = client.probe()
+        except ShutdownRequested:
+            return False
+        except vision_llm.LLMError as exc:
+            kind = (
+                "unreachable" if isinstance(exc, vision_llm.LLMUnavailableError) else "rejected the test page"
+            )
+            logger.warning(
+                "AI OCR: NOT connected to %s (%s, attempt %d): %s. Retrying in %gs; AI-tagged documents wait.",
+                backend,
+                kind,
+                attempt,
+                exc,
+                delay,
+            )
+            if SHUTDOWN.wait(delay):
+                return False
+            delay = min(delay * 2, AI_PROBE_MAX_DELAY)
+            continue
+        logger.info("AI OCR: connected to %s (test page answered in %.1fs)", backend, took)
+        return True
+    return False
+
+
+def start_ai_probe() -> threading.Thread | None:
+    """Run probe_ai_backend in a daemon thread when AI OCR and its startup check are on."""
+    if not (ai_enabled() and Config.AI_OCR_STARTUP_CHECK):
+        return None
+    thread = threading.Thread(target=probe_ai_backend, name="ai-probe", daemon=True)
+    thread.start()
+    return thread
 
 
 def ai_recognizer():
@@ -2862,10 +2915,31 @@ def main() -> None:
             ", ".join(sorted(PPOCRV6_LANGS)),
         )
     if ai_enabled():
+        ai = ai_settings()
+        logger.info("AI OCR                 : on, tag %s (pages are sent to that server)", ai_tag_name())
+        logger.info("AI_OCR PROVIDER/MODEL  : %s (%s) / %s", ai.provider, ai.protocol, ai.model)
+        logger.info("AI_OCR BASE_URL        : %s", ai.base_url)
+        logger.info("AI_OCR API_KEY         : %s", "set" if ai.api_key else "(none)")
         logger.info(
-            "AI OCR                 : tag %s -> %s (pages are sent to that server)",
-            ai_tag_name(),
-            describe_ai_backend(),
+            "AI_OCR DPI / MAX_DIM   : %s / %s px, max pages %s",
+            Config.AI_OCR_DPI,
+            ai.max_dimension,
+            Config.AI_OCR_MAX_PAGES or "(no limit)",
+        )
+        logger.info(
+            "AI_OCR TIMEOUT/RETRIES : %ss / %s, max tokens %s, temperature %s",
+            ai.timeout,
+            ai.retries,
+            ai.max_tokens,
+            "(provider default)" if ai.temperature is None else ai.temperature,
+        )
+        if ai.protocol == "ollama":
+            logger.info("AI_OCR NUM_CTX         : %s", ai.num_ctx or "(server default)")
+        if ai.protocol == "azure":
+            logger.info("AI_OCR AZURE_API_VER   : %s", ai.api_version)
+        logger.info(
+            "AI_OCR STARTUP_CHECK   : %s",
+            "on (test page sent in background)" if Config.AI_OCR_STARTUP_CHECK else "off",
         )
     else:
         logger.info("AI OCR                 : off (set AI_OCR_PROVIDER to enable)")
@@ -2889,6 +2963,7 @@ def main() -> None:
         start_health_server()
         prune_results_cache()
         preload_custom_ocr_engine()
+        start_ai_probe()
         wait_for_paperless()
         ensure_model_tags_exist()
 

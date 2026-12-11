@@ -278,6 +278,16 @@ class VisionLLMClient:
         data = self._post(url, headers, body)
         return clean_transcription(self._extract_text(data))
 
+    def probe(self) -> float:
+        """Send a blank 224x224 page through the normal request path; returns seconds taken.
+
+        Raises the same LLMUnavailableError / LLMRequestError a real page would, so
+        a pass proves URL, credentials, model name and vision support together.
+        """
+        started = time.monotonic()
+        self.transcribe(Image.new("RGB", (224, 224), "white"))
+        return time.monotonic() - started
+
     # -- request building -------------------------------------------------
     def _build_request(self, b64_jpeg: str) -> tuple[str, dict[str, str], dict[str, Any]]:
         s = self.settings

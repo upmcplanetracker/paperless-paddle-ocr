@@ -352,6 +352,7 @@ nothing and the worker behaves as before.
 | `AI_OCR_NUM_CTX` | `8192` | `ollama` only: context window requested per page (an image takes thousands of tokens of it). `0` leaves it to the server |
 | `AI_OCR_AZURE_API_VERSION` | `2024-10-21` | `azure` only: the `api-version` query parameter |
 | `AI_OCR_VERIFY_SSL` | `true` | `false` for a self-signed certificate on your own server |
+| `AI_OCR_STARTUP_CHECK` | `true` | At startup, a background thread sends a blank test page to the LLM and logs `AI OCR: connected to …` or `NOT connected … Retrying in Ns` (5s doubling to 60s) until it answers. Never blocks the worker; AI-tagged documents wait while it is down. `false` skips the call (e.g. to avoid a paid request on every restart) |
 
 ### Providers
 

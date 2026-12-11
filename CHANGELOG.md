@@ -8,6 +8,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- AI OCR startup: logs every AI setting, then probes the LLM in the background with a test page and logs connected / NOT connected, retrying until it answers (`AI_OCR_STARTUP_CHECK`).
 - **AI OCR through a vision LLM.** Tag a document `to_ocr_ai`
   (`PAPERLESS_AI_INPUT_TAG`) and its pages are transcribed by a vision model
   instead of PaddleOCR, for handwriting and documents PaddleOCR reads badly.

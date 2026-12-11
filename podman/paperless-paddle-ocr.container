@@ -83,6 +83,7 @@ Environment=OCR_CACHE_DIR=/app/.paddle_cache
 # Environment=AI_OCR_MODEL=qwen2.5vl:7b
 # Environment=AI_OCR_TIMEOUT=300
 # Environment=AI_OCR_MAX_PAGES=100
+# Environment=AI_OCR_STARTUP_CHECK=true
 # Environment=PAPERLESS_AI_INPUT_TAG=to_ocr_ai
 
 Environment=TZ=UTC

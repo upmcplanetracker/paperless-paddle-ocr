@@ -88,17 +88,17 @@ def test_openai_provider_uses_max_completion_tokens():
 
 
 def test_self_hosted_default_temperature_is_zero_and_key_is_optional():
-    settings = _settings("ollama", base_url="http://ollama:11434/v1/", api_key=None, model="qwen2.5vl")
+    settings = _settings("litellm", base_url="http://litellm:4000/v1/", api_key=None, model="qwen2.5vl")
     client, session, _ = _client(settings, _resp(_openai_ok()))
     client.transcribe(_page())
     call = session.post.call_args
-    assert call.args[0] == "http://ollama:11434/v1/chat/completions"
+    assert call.args[0] == "http://litellm:4000/v1/chat/completions"
     assert "authorization" not in call.kwargs["headers"]
     assert call.kwargs["json"]["temperature"] == 0.0
 
 
 def test_explicit_temperature_beats_the_preset():
-    settings = _settings("ollama", base_url="http://x/v1", temperature=0.3)
+    settings = _settings("litellm", base_url="http://x/v1", temperature=0.3)
     client, session, _ = _client(settings, _resp(_openai_ok()))
     client.transcribe(_page())
     assert session.post.call_args.kwargs["json"]["temperature"] == 0.3
@@ -128,6 +128,87 @@ def test_anthropic_request_shape(base_url, expected):
     assert block["type"] == "image"
     assert block["source"]["media_type"] == "image/jpeg"
     assert "temperature" not in body
+
+
+def _ollama_ok(content="hello", done_reason="stop"):
+    return {"message": {"role": "assistant", "content": content}, "done": True, "done_reason": done_reason}
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    ["http://ollama:11434", "http://ollama:11434/", "http://ollama:11434/v1", "http://ollama:11434/api"],
+)
+def test_ollama_native_request_shape(base_url):
+    settings = _settings("ollama", base_url=base_url, api_key=None, model="qwen2.5vl:7b")
+    client, session, _ = _client(settings, _resp(_ollama_ok("page text")))
+
+    assert client.transcribe(_page()) == "page text"
+
+    call = session.post.call_args
+    assert call.args[0] == "http://ollama:11434/api/chat"
+    assert "authorization" not in call.kwargs["headers"]
+    body = call.kwargs["json"]
+    assert body["model"] == "qwen2.5vl:7b"
+    assert body["stream"] is False
+    assert body["options"] == {"num_predict": 4096, "temperature": 0.0}  # num_ctx unset: server default
+    system, user = body["messages"]
+    assert system == {"role": "system", "content": vision_llm.DEFAULT_PROMPT}
+    (image_b64,) = user["images"]
+    assert Image.open(io.BytesIO(base64.b64decode(image_b64))).format == "JPEG"
+
+
+def test_ollama_sets_the_context_window_per_request():
+    settings = _settings("ollama", base_url="http://o:11434", api_key=None, num_ctx=8192)
+    client, session, _ = _client(settings, _resp(_ollama_ok()))
+    client.transcribe(_page())
+    assert session.post.call_args.kwargs["json"]["options"]["num_ctx"] == 8192
+
+
+def test_ollama_length_error_and_missing_message_fail_the_page():
+    settings = _settings("ollama", base_url="http://o:11434", api_key=None)
+    client, _, _ = _client(settings, _resp(_ollama_ok("partial", "length")))
+    with pytest.raises(LLMRequestError, match="AI_OCR_MAX_TOKENS"):
+        client.transcribe(_page())
+    client, _, _ = _client(settings, _resp({"done": True}))
+    with pytest.raises(LLMRequestError, match="no message"):
+        client.transcribe(_page())
+
+
+def test_ollama_unknown_model_means_the_backend_is_unusable():
+    settings = _settings("ollama", base_url="http://o:11434", api_key=None)
+    client, _, _ = _client(settings, _resp({"error": "model 'x' not found"}, status=404))
+    with pytest.raises(LLMUnavailableError, match="not found"):
+        client.transcribe(_page())
+
+
+def test_azure_request_shape():
+    settings = _settings(
+        "azure", base_url="https://res.openai.azure.com/", model="my deploy", api_version="2025-01-01-preview"
+    )
+    client, session, _ = _client(settings, _resp(_openai_ok("azure text")))
+
+    assert client.transcribe(_page()) == "azure text"
+
+    call = session.post.call_args
+    assert call.args[0] == (
+        "https://res.openai.azure.com/openai/deployments/my%20deploy/chat/completions"
+        "?api-version=2025-01-01-preview"
+    )
+    assert call.kwargs["headers"]["api-key"] == KEY
+    assert "authorization" not in call.kwargs["headers"]
+    body = call.kwargs["json"]
+    assert "model" not in body  # the deployment in the URL picks the model
+    assert body["max_completion_tokens"] == 4096
+    assert "temperature" not in body
+
+
+def test_azure_default_api_version_and_deployment_not_found():
+    settings = _settings("azure", base_url="https://res.openai.azure.com")
+    assert settings.api_version == vision_llm.DEFAULT_AZURE_API_VERSION
+    client, session, _ = _client(settings, _resp({"error": {"message": "DeploymentNotFound"}}, status=404))
+    with pytest.raises(LLMUnavailableError, match="DeploymentNotFound"):
+        client.transcribe(_page())
+    assert f"api-version={vision_llm.DEFAULT_AZURE_API_VERSION}" in session.post.call_args.args[0]
 
 
 def test_session_verify_follows_the_setting():
@@ -334,7 +415,10 @@ def test_non_rgb_modes_are_encodable():
 
 def test_endpoint_problems():
     ok = vision_llm.endpoint_problems
-    assert ok("ollama", "http://ollama:11434/v1", "qwen", None) == []
+    assert ok("ollama", "http://ollama:11434", "qwen", None) == []
+    assert any("AI_OCR_BASE_URL is required" in p for p in ok("azure", "", "dep", "key"))
+    assert any("AI_OCR_API_KEY" in p for p in ok("azure", "https://r.openai.azure.com", "dep", None))
+    assert ok("azure", "https://r.openai.azure.com", "dep", "key") == []
     assert ok("anthropic", "", "claude", "key") == []
     assert any("AI_OCR_PROVIDER" in p for p in ok("nope", "", "m", "k"))
     assert any("AI_OCR_BASE_URL is required" in p for p in ok("ollama", "", "m", None))
@@ -352,6 +436,7 @@ def test_signature_changes_with_everything_that_changes_the_text():
         _settings(max_dimension=800),
         _settings(base_url="https://elsewhere/v1"),
         _settings(temperature=0.5),
+        _settings(num_ctx=4096),
     ):
         assert changed.signature() != base.signature()
     # The key and timeouts don't change what comes back.

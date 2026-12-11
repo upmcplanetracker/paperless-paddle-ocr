@@ -47,7 +47,7 @@ def ai_on(monkeypatch):
     monkeypatch.setattr(cfg, "PAPERLESS_ERROR_TAG", "ocr_failed")
     monkeypatch.setattr(cfg, "PAPERLESS_REPROCESS", False)
     monkeypatch.setattr(cfg, "AI_OCR_PROVIDER", "ollama")
-    monkeypatch.setattr(cfg, "AI_OCR_BASE_URL", "http://ollama:11434/v1")
+    monkeypatch.setattr(cfg, "AI_OCR_BASE_URL", "http://ollama:11434")
     monkeypatch.setattr(cfg, "AI_OCR_MODEL", "qwen2.5vl")
     monkeypatch.setattr(cfg, "AI_OCR_API_KEY", None)
     monkeypatch.setattr(ocr_worker, "_AI_CLIENT", None)
@@ -401,6 +401,7 @@ def test_ai_settings_without_a_provider_are_an_error_not_silently_off(monkeypatc
         ("AI_OCR_MAX_TOKENS", 0, "AI_OCR_MAX_TOKENS"),
         ("AI_OCR_DPI", 0, "AI_OCR_DPI"),
         ("AI_OCR_RETRIES", -1, "AI_OCR_RETRIES"),
+        ("AI_OCR_NUM_CTX", -1, "AI_OCR_NUM_CTX"),
         ("AI_OCR_MAX_PAGES", -1, "AI_OCR_MAX_PAGES"),
         ("AI_OCR_MAX_DIMENSION", -5, "AI_OCR_MAX_DIMENSION"),
         ("AI_OCR_TEMPERATURE", 3.0, "AI_OCR_TEMPERATURE"),

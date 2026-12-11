@@ -336,9 +336,9 @@ nothing and the worker behaves as before.
 
 | Variable | Default | Description |
 |---|---|---|
-| `AI_OCR_PROVIDER` | *(off)* | `ollama`, `litellm`, `openai-compatible`, `openai`, `openrouter`, `huggingface`, `gemini` or `anthropic` (see below) |
-| `AI_OCR_MODEL` | *(required)* | Model name as the provider spells it (`qwen2.5vl:7b`, `anthropic/claude-sonnet-4.5`, ...). Must accept images |
-| `AI_OCR_BASE_URL` | provider default | Required for `ollama`, `litellm` and `openai-compatible`. Overrides the default for the others (e.g. an enterprise gateway) |
+| `AI_OCR_PROVIDER` | *(off)* | `ollama`, `litellm`, `openai-compatible`, `openai`, `azure`, `openrouter`, `huggingface`, `gemini` or `anthropic` (see below) |
+| `AI_OCR_MODEL` | *(required)* | Model name as the provider spells it (`qwen2.5vl:7b`, `anthropic/claude-sonnet-4.5`, ...). Must accept images. For `azure` this is the **deployment name** |
+| `AI_OCR_BASE_URL` | provider default | Required for `ollama`, `litellm`, `openai-compatible` and `azure`. Overrides the default for the others (e.g. an enterprise gateway) |
 | `AI_OCR_API_KEY` | *(none)* | Required for the hosted providers. Put it in the env file, not in the compose file or the Quadlet |
 | `PAPERLESS_AI_INPUT_TAG` | `to_ocr_ai` | The tag that routes a document to the LLM. Created in paperless at startup. Needs `PAPERLESS_INPUT_TAG` to be set too, and must differ from every other tag setting |
 | `AI_OCR_PROMPT` | built-in transcription prompt | System prompt. Changing it re-runs cached documents |
@@ -349,18 +349,21 @@ nothing and the worker behaves as before.
 | `AI_OCR_DPI` | `150` | PDF render resolution for the LLM. Pages are also scaled so the long edge is at most `AI_OCR_MAX_DIMENSION` |
 | `AI_OCR_MAX_DIMENSION` | `2000` | Pixels on the long edge of the JPEG sent; `0` sends the full render. Models downscale big images themselves, so more only costs upload time and tokens |
 | `AI_OCR_MAX_PAGES` | `100` | A document with more pages fails with the error tag before any page is sent (one LLM call per page); `0` = no limit |
+| `AI_OCR_NUM_CTX` | `8192` | `ollama` only: context window requested per page (an image takes thousands of tokens of it). `0` leaves it to the server |
+| `AI_OCR_AZURE_API_VERSION` | `2024-10-21` | `azure` only: the `api-version` query parameter |
 | `AI_OCR_VERIFY_SSL` | `true` | `false` for a self-signed certificate on your own server |
 
 ### Providers
 
-Two wire formats cover everything, so adding a provider is a preset, not code.
+Four wire formats cover everything, so adding most providers is a preset, not code.
 
 | `AI_OCR_PROVIDER` | Protocol | Default base URL | Key |
 |---|---|---|---|
-| `ollama` | OpenAI-compatible | *(set `AI_OCR_BASE_URL`, e.g. `http://ollama:11434/v1`)* | no |
+| `ollama` | Ollama native `/api/chat` | *(set `AI_OCR_BASE_URL`, e.g. `http://ollama:11434`; a trailing `/v1` is accepted)* | no |
 | `litellm` | OpenAI-compatible | *(set `AI_OCR_BASE_URL`, e.g. `http://litellm:4000/v1`)* | if your proxy has one |
 | `openai-compatible` | OpenAI-compatible | *(set `AI_OCR_BASE_URL`)* vLLM, LM Studio, llama.cpp server, Groq, Together... | optional |
 | `openai` | OpenAI-compatible | `https://api.openai.com/v1` | yes |
+| `azure` | Azure OpenAI deployment | *(set `AI_OCR_BASE_URL` to the resource, `https://<name>.openai.azure.com`)* | yes (`api-key`) |
 | `openrouter` | OpenAI-compatible | `https://openrouter.ai/api/v1` | yes |
 | `huggingface` | OpenAI-compatible | `https://router.huggingface.co/v1` | yes (HF token) |
 | `gemini` | OpenAI-compatible | `https://generativelanguage.googleapis.com/v1beta/openai` | yes |
@@ -369,21 +372,33 @@ Two wire formats cover everything, so adding a provider is a preset, not code.
 ```yaml
 # Local model through Ollama
 AI_OCR_PROVIDER: "ollama"
-AI_OCR_BASE_URL: "http://ollama:11434/v1"
+AI_OCR_BASE_URL: "http://ollama:11434"
 AI_OCR_MODEL: "qwen2.5vl:7b"
 AI_OCR_TIMEOUT: "300"
+
+# Azure OpenAI (AI_OCR_API_KEY goes in the env file)
+AI_OCR_PROVIDER: "azure"
+AI_OCR_BASE_URL: "https://my-resource.openai.azure.com"
+AI_OCR_MODEL: "my-gpt4o-deployment"
 
 # Claude directly (AI_OCR_API_KEY goes in the env file)
 AI_OCR_PROVIDER: "anthropic"
 AI_OCR_MODEL: "<a Claude model name>"
 ```
 
-Ollama notes: its default context window is small, and an image takes
-thousands of tokens of it. If the model returns nothing useful or only the
-start of a page, raise `OLLAMA_CONTEXT_LENGTH` on the Ollama server (or set
-`num_ctx` in a LiteLLM model entry). Pick a model that actually reads
-images; a text-only model is reported at the first page as "doesn't accept
-images".
+Ollama notes: the `ollama` provider uses Ollama's native API so it can ask
+for a big enough context window per page (`AI_OCR_NUM_CTX`); through the
+OpenAI-style `/v1` an image can silently overflow the default window and
+come back empty or cut off. A different value than the loaded model uses
+makes Ollama reload it. Pick a model that actually reads images; a text-only
+model is reported at the first page. To keep using Ollama's `/v1` instead,
+use `openai-compatible`. Models behind LiteLLM (`litellm`) set `num_ctx` in
+the LiteLLM model entry.
+
+Azure notes: use the resource endpoint, not a full deployment URL. The
+deployment must be a vision-capable model (e.g. a GPT-4o family one). A
+`404 DeploymentNotFound` means the name in `AI_OCR_MODEL` is wrong and, like
+any unusable backend, leaves documents queued.
 
 ### How documents are routed
 

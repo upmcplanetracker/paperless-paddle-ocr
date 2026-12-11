@@ -69,8 +69,8 @@ can't block it.
 
 `vision_llm.py` is the only other module. It is pure: it knows nothing about
 paperless or `Config`, takes a `VisionLLMSettings`, and turns one page image
-into text over one of two wire formats (OpenAI-compatible chat completions,
-or Anthropic Messages). Providers are presets in `PROVIDERS`, not code.
+into text over one of four wire formats (OpenAI-compatible chat completions,
+Anthropic Messages, Ollama's native chat, Azure OpenAI deployments). Providers are presets in `PROVIDERS`, not code.
 
 `process_document()` sets `use_ai` from the document's *current* tags
 (`PAPERLESS_AI_INPUT_TAG`, only when `AI_OCR_PROVIDER` is set). From there
@@ -182,7 +182,7 @@ instance, not the default `pytest` run.
   document and `get_ocr_engine()` caches one engine per distinct model
 - **New AI providers**: an OpenAI-compatible endpoint is a `Preset` in
   `vision_llm.PROVIDERS` (base URL, key required, token field name); anything
-  else speaks one of the two protocols already, or needs a new branch in
+  else speaks one of the protocols already, or needs a new branch in
   `VisionLLMClient._build_request` / `_extract_text`
 - **New backends**: `OCR_ENGINE` is passed straight through to
   `PaddleOCR(engine=...)`; add the name to `OCR_ENGINES` (the startup

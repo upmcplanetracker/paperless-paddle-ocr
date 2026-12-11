@@ -173,7 +173,8 @@ Logging
 AI OCR (vision LLM; see vision_llm.py and docs/CONFIGURATION.md)
 -----------------------------------------------------------------
 AI_OCR_PROVIDER     Enables AI OCR: ollama, litellm, openai-compatible,
-                     openai, openrouter, huggingface, gemini or anthropic
+                     openai, openrouter, huggingface, gemini, anthropic or
+                     azure (ollama uses Ollama's native API)
                      (default: off). Documents carrying PAPERLESS_AI_INPUT_TAG
                      are transcribed by the model instead of PaddleOCR.
 PAPERLESS_AI_INPUT_TAG
@@ -198,6 +199,10 @@ AI_OCR_MAX_DIMENSION
 AI_OCR_MAX_PAGES    Documents with more pages fail before any page is sent;
                      0 = no limit (default: 100)
 AI_OCR_VERIFY_SSL   Verify the LLM server's TLS cert (default: true)
+AI_OCR_NUM_CTX      Ollama only: context window per request, images need a
+                     lot (default: 8192; 0 = the server's default)
+AI_OCR_AZURE_API_VERSION
+                    Azure only: api-version query parameter (default: 2024-10-21)
 
 LOG_LEVEL           Python logging level (default: INFO)
 """
@@ -384,6 +389,8 @@ class Config:
     AI_OCR_MAX_DIMENSION = _env_int("AI_OCR_MAX_DIMENSION", 2000)
     AI_OCR_MAX_PAGES = _env_int("AI_OCR_MAX_PAGES", 100)
     AI_OCR_VERIFY_SSL = _env_bool("AI_OCR_VERIFY_SSL", True)
+    AI_OCR_NUM_CTX = _env_int("AI_OCR_NUM_CTX", vision_llm.DEFAULT_OLLAMA_NUM_CTX)
+    AI_OCR_AZURE_API_VERSION = _env_str("AI_OCR_AZURE_API_VERSION", vision_llm.DEFAULT_AZURE_API_VERSION)
 
     LOG_LEVEL = _env_str("LOG_LEVEL", "INFO").upper()
 
@@ -946,6 +953,8 @@ def ai_settings() -> vision_llm.VisionLLMSettings:
         retries=Config.AI_OCR_RETRIES,
         verify_ssl=Config.AI_OCR_VERIFY_SSL,
         max_dimension=Config.AI_OCR_MAX_DIMENSION,
+        num_ctx=Config.AI_OCR_NUM_CTX,
+        api_version=Config.AI_OCR_AZURE_API_VERSION,
     )
 
 
@@ -2652,6 +2661,7 @@ def validate_ai_config() -> list[str]:
         ("AI_OCR_RETRIES", Config.AI_OCR_RETRIES),
         ("AI_OCR_MAX_DIMENSION", Config.AI_OCR_MAX_DIMENSION),
         ("AI_OCR_MAX_PAGES", Config.AI_OCR_MAX_PAGES),
+        ("AI_OCR_NUM_CTX", Config.AI_OCR_NUM_CTX),
     ):
         if value < 0:
             errors.append(f"{name} must not be negative (got {value}).")

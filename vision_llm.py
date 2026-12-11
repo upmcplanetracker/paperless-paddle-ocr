@@ -5,12 +5,16 @@ Sends one page image to a vision-capable LLM and returns its transcription.
 Used by ocr_worker.py for documents tagged for AI OCR (handwriting, forms,
 anything PaddleOCR reads badly).
 
-Two wire protocols cover practically every provider:
+Four wire protocols cover practically every provider:
 
 ``openai``     ``POST {base}/chat/completions`` with ``image_url`` data URIs.
-               Ollama (``/v1``), LiteLLM, OpenRouter, OpenAI, vLLM, LM Studio,
-               the Hugging Face router, Gemini's compatibility endpoint, Groq...
+               LiteLLM, OpenRouter, OpenAI, vLLM, LM Studio, the Hugging Face
+               router, Gemini's compatibility endpoint, Groq...
 ``anthropic``  Claude's native ``POST {base}/v1/messages``.
+``ollama``     Ollama's native ``POST {base}/api/chat``, which (unlike its
+               OpenAI-compatible ``/v1``) can set the context window per request.
+``azure``      Azure OpenAI deployments: the OpenAI format with the deployment
+               in the path, an ``api-version`` and an ``api-key`` header.
 
 Nothing here knows about paperless or the worker's configuration: callers
 build a ``VisionLLMSettings`` and call ``VisionLLMClient.transcribe()``.
@@ -39,7 +43,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import requests
 from PIL import Image
@@ -86,7 +90,7 @@ class LLMRequestError(LLMError):
 class Preset:
     """Defaults for a named provider."""
 
-    protocol: str  # "openai" | "anthropic"
+    protocol: str  # "openai" | "anthropic" | "ollama" | "azure"
     base_url: str | None  # None: the person must supply one (self-hosted)
     key_required: bool
     default_temperature: float | None = None  # None: leave to the provider
@@ -95,7 +99,7 @@ class Preset:
 
 PROVIDERS: dict[str, Preset] = {
     # Self-hosted / gateways: no sensible default address from inside a container.
-    "ollama": Preset("openai", None, False, default_temperature=0.0),
+    "ollama": Preset("ollama", None, False, default_temperature=0.0),
     "litellm": Preset("openai", None, False, default_temperature=0.0),
     "openai-compatible": Preset("openai", None, False, default_temperature=0.0),
     # Hosted.
@@ -104,7 +108,11 @@ PROVIDERS: dict[str, Preset] = {
     "huggingface": Preset("openai", "https://router.huggingface.co/v1", True, default_temperature=0.0),
     "gemini": Preset("openai", "https://generativelanguage.googleapis.com/v1beta/openai", True),
     "anthropic": Preset("anthropic", "https://api.anthropic.com", True),
+    # The resource endpoint (https://<name>.openai.azure.com) is yours; AI_OCR_MODEL is the deployment name.
+    "azure": Preset("azure", None, True, max_tokens_field="max_completion_tokens"),
 }
+DEFAULT_AZURE_API_VERSION = "2024-10-21"
+DEFAULT_OLLAMA_NUM_CTX = 8192
 
 
 def endpoint_problems(provider: str, base_url: str, model: str, api_key: str | None) -> list[str]:
@@ -140,6 +148,8 @@ class VisionLLMSettings:
     retries: int = 2
     verify_ssl: bool = True
     max_dimension: int = 2000
+    num_ctx: int = 0  # Ollama only: context window per request; 0 = server default
+    api_version: str = DEFAULT_AZURE_API_VERSION  # Azure only
 
     @property
     def preset(self) -> Preset:
@@ -164,6 +174,7 @@ class VisionLLMSettings:
                 self.prompt,
                 str(self.max_dimension),
                 str(self.temperature),
+                str(self.num_ctx),
             )
         )
 
@@ -179,6 +190,10 @@ def build_settings(
     """Fill in the preset's defaults; ``endpoint_problems`` must have passed."""
     preset = PROVIDERS[provider]
     url = (base_url or preset.base_url or "").rstrip("/")
+    if preset.protocol == "ollama":
+        # Accept the OpenAI-style address people copy from other tools too.
+        for suffix in ("/v1", "/api"):
+            url = url.removesuffix(suffix)
     return VisionLLMSettings(
         provider=provider,
         base_url=url,
@@ -289,13 +304,43 @@ class VisionLLMClient:
                     }
                 ],
             }
-        else:
-            url = f"{s.base_url}/chat/completions"
+        elif s.protocol == "ollama":
+            url = f"{s.base_url}/api/chat"
             headers = {"content-type": "application/json"}
-            if s.api_key:
+            if s.api_key:  # a reverse proxy in front of Ollama
                 headers["authorization"] = f"Bearer {s.api_key}"
+            options: dict[str, Any] = {"num_predict": s.max_tokens}
+            if s.num_ctx:
+                options["num_ctx"] = s.num_ctx
+            if s.temperature is not None:
+                options["temperature"] = s.temperature
+            return (
+                url,
+                headers,
+                {
+                    "model": s.model,
+                    "stream": False,
+                    "options": options,
+                    "messages": [
+                        {"role": "system", "content": s.prompt},
+                        {"role": "user", "content": USER_TURN, "images": [b64_jpeg]},
+                    ],
+                },
+            )
+        else:  # "openai" and "azure" share the body; only the address and auth differ
+            headers = {"content-type": "application/json"}
+            if s.protocol == "azure":
+                url = (
+                    f"{s.base_url}/openai/deployments/{quote(s.model, safe='')}/chat/completions"
+                    f"?api-version={quote(s.api_version, safe='')}"
+                )
+                if s.api_key:
+                    headers["api-key"] = s.api_key
+            else:
+                url = f"{s.base_url}/chat/completions"
+                if s.api_key:
+                    headers["authorization"] = f"Bearer {s.api_key}"
             body = {
-                "model": s.model,
                 s.preset.max_tokens_field: s.max_tokens,
                 "messages": [
                     {"role": "system", "content": s.prompt},
@@ -308,6 +353,8 @@ class VisionLLMClient:
                     },
                 ],
             }
+            if s.protocol != "azure":  # Azure picks the model by deployment in the URL
+                body["model"] = s.model
         if s.temperature is not None:
             body["temperature"] = s.temperature
         return url, headers, body
@@ -378,9 +425,8 @@ class VisionLLMClient:
 
     # -- response parsing ---------------------------------------------------
     def _extract_text(self, data: dict[str, Any]) -> str:
-        return (
-            self._parse_anthropic(data) if self.settings.protocol == "anthropic" else self._parse_openai(data)
-        )
+        parsers = {"anthropic": self._parse_anthropic, "ollama": self._parse_ollama}
+        return parsers.get(self.settings.protocol, self._parse_openai)(data)
 
     def _parse_openai(self, data: dict[str, Any]) -> str:
         choices = data.get("choices")
@@ -404,6 +450,19 @@ class VisionLLMClient:
             if refusal:
                 raise LLMRequestError(f"model refused: {str(refusal)[:ERROR_BODY_CHARS]}")
             return ""
+        if not isinstance(content, str):
+            raise LLMRequestError("unexpected response content type")
+        return content
+
+    def _parse_ollama(self, data: dict[str, Any]) -> str:
+        if data.get("error"):
+            raise LLMRequestError(f"{self.settings.host}: {str(data['error'])[:ERROR_BODY_CHARS]}")
+        if data.get("done_reason") == "length":
+            raise LLMRequestError(self._truncated())
+        message = data.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if content is None:
+            raise LLMRequestError(f"{self.settings.host}: no message in the response")
         if not isinstance(content, str):
             raise LLMRequestError("unexpected response content type")
         return content

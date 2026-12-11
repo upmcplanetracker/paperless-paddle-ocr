@@ -59,8 +59,8 @@ services:
       # --- Optional: AI OCR through a vision LLM ------------------------------
       # Tag a document to_ocr_ai to have the model read it instead of PaddleOCR
       # (handwriting etc.). Pages are SENT to the server below; docs/CONFIGURATION.md#ai-ocr-vision-llm
-      # AI_OCR_PROVIDER: "ollama"    # ollama | litellm | openai-compatible | openai | openrouter | huggingface | gemini | anthropic
-      # AI_OCR_BASE_URL: "http://ollama:11434/v1"
+      # AI_OCR_PROVIDER: "ollama"    # ollama | litellm | openai-compatible | openai | azure | openrouter | huggingface | gemini | anthropic
+      # AI_OCR_BASE_URL: "http://ollama:11434"
       # AI_OCR_MODEL: "qwen2.5vl:7b"
       # AI_OCR_TIMEOUT: "300"        # seconds per page; local CPU models are slow
       # AI_OCR_MAX_PAGES: "100"      # longer documents fail before any page is sent

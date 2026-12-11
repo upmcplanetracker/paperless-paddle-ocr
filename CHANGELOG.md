@@ -14,7 +14,9 @@ and this project uses [Semantic Versioning](https://semver.org/).
   The document then finishes like any other (`ocr_done`, tags cleaned up).
   Off until `AI_OCR_PROVIDER` is set. Providers: `ollama`, `litellm`,
   `openai-compatible` (vLLM, LM Studio, Groq...), `openai`, `openrouter`,
-  `huggingface`, `gemini` and `anthropic`, over two wire formats. A dead or
+  `huggingface`, `gemini`, `azure` (deployments) and `anthropic`, over four wire
+  formats; `ollama` uses Ollama's native API so the context window
+  (`AI_OCR_NUM_CTX`) can be set per page. A dead or
   misconfigured backend stops the run and leaves documents queued instead of
   error-tagging them; truncated answers fail rather than saving half a page;
   `AI_OCR_MAX_PAGES` guards against tagging a huge PDF by mistake. The AI tag

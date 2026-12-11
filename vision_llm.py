@@ -24,8 +24,9 @@ session, which carries the paperless API token.
 Failures are split in two so the worker can react correctly:
 
 ``LLMUnavailableError``  the backend as a whole can't serve requests (can't
-                         connect, bad key, unknown model, endpoint serves
-                         something else, still overloaded after the retries).
+                         connect, bad key, unknown model, a redirect, an
+                         endpoint that serves some other API, still
+                         overloaded after the retries).
                          Not the document's fault: keep it queued.
 ``LLMRequestError``      this page can't be transcribed (rejected input,
                          timeout, refusal, output cut off). Error-tag the
@@ -42,7 +43,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -67,8 +68,9 @@ JPEG_QUALITY = 90
 # (529 is Anthropic's "overloaded").
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504, 529})
 # Statuses meaning the backend as a whole is unusable, not just this page:
-# bad or missing key, no credit, no access, unknown model or wrong URL.
-UNAVAILABLE_STATUSES = frozenset({401, 402, 403, 404})
+# bad or missing key, no credit, no access, unknown model, wrong URL or a
+# path that exists but doesn't take POST (405).
+UNAVAILABLE_STATUSES = frozenset({401, 402, 403, 404, 405})
 MAX_BACKOFF_SECONDS = 30.0
 MAX_RETRY_AFTER_SECONDS = 60.0
 ERROR_BODY_CHARS = 300
@@ -375,7 +377,12 @@ class VisionLLMClient:
         for attempt in range(s.retries + 1):
             last = attempt == s.retries
             try:
-                resp = self._session.post(url, headers=headers, json=body, timeout=(10.0, s.timeout))
+                # Redirects are not followed: requests would turn the POST into
+                # a GET (a confusing per-page 405) and forward x-api-key /
+                # api-key headers to the new host (it only strips Authorization).
+                resp = self._session.post(
+                    url, headers=headers, json=body, timeout=(10.0, s.timeout), allow_redirects=False
+                )
             except requests.exceptions.ReadTimeout as exc:
                 # Retrying a request that already ran for the full timeout
                 # would only repeat it; slow models need a bigger timeout.
@@ -384,7 +391,9 @@ class VisionLLMClient:
                 ) from exc
             except requests.exceptions.SSLError as exc:
                 raise LLMUnavailableError(f"TLS error talking to {s.host}: {exc}") from exc
-            except requests.exceptions.ConnectionError as exc:
+            except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
+                # ChunkedEncodingError: the connection dropped mid-answer; as
+                # transient as a refused connection, so retry it the same way.
                 if last:
                     raise LLMUnavailableError(f"can't connect to {s.host}: {exc}") from exc
                 self._backoff(attempt, None, f"can't connect to {s.host}")
@@ -393,6 +402,12 @@ class VisionLLMClient:
                 raise LLMUnavailableError(f"request to {s.host} failed: {exc}") from exc
 
             status = resp.status_code
+            if 300 <= status < 400:
+                where = resp.headers.get("Location", "?")
+                raise LLMUnavailableError(
+                    f"{s.host} redirected the request (HTTP {status} -> {where}); "
+                    "set AI_OCR_BASE_URL to the final address"
+                )
             if status in RETRY_STATUSES:
                 if last:
                     raise LLMUnavailableError(
@@ -442,9 +457,7 @@ class VisionLLMClient:
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             # Some gateways (OpenRouter) report upstream errors inside a 200.
-            err = data.get("error")
-            detail = (err.get("message") if isinstance(err, dict) else err) or "no choices in the response"
-            raise LLMRequestError(f"{self.settings.host}: {str(detail)[:ERROR_BODY_CHARS]}")
+            self._raise_embedded_error(data, "no choices in the response")
         choice = choices[0]
         finish = choice.get("finish_reason")
         if finish == "length":
@@ -459,7 +472,9 @@ class VisionLLMClient:
             refusal = message.get("refusal") if isinstance(message, dict) else None
             if refusal:
                 raise LLMRequestError(f"model refused: {str(refusal)[:ERROR_BODY_CHARS]}")
-            return ""
+            # Not a blank page (the prompt asks for a sentinel for that): treating
+            # a missing answer as "" would mark the document done with no text.
+            raise LLMRequestError(f"{self.settings.host}: the answer has no text (finish_reason={finish!r})")
         if not isinstance(content, str):
             raise LLMRequestError("unexpected response content type")
         return content
@@ -470,9 +485,13 @@ class VisionLLMClient:
         if data.get("done_reason") == "length":
             raise LLMRequestError(self._truncated())
         message = data.get("message")
-        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(message, dict):
+            self._raise_embedded_error(data, "no message in the response")
+        if data.get("done") is False:
+            raise LLMRequestError(f"{self.settings.host}: the answer is incomplete (done=false)")
+        content = message.get("content")
         if content is None:
-            raise LLMRequestError(f"{self.settings.host}: no message in the response")
+            raise LLMRequestError(f"{self.settings.host}: no message content in the response")
         if not isinstance(content, str):
             raise LLMRequestError("unexpected response content type")
         return content
@@ -485,10 +504,31 @@ class VisionLLMClient:
             raise LLMRequestError("model refused to transcribe the page (stop_reason=refusal)")
         blocks = data.get("content")
         if not isinstance(blocks, list):
-            err = data.get("error")
-            detail = (err.get("message") if isinstance(err, dict) else err) or "no content in the response"
+            self._raise_embedded_error(data, "no content in the response")
+        raw = [b.get("text") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+        texts = [t for t in raw if isinstance(t, str)]
+        if not texts or len(texts) != len(raw):
+            # No text block at all is a missing answer, not a blank page.
+            raise LLMRequestError(f"{self.settings.host}: the answer has no text (stop_reason={stop!r})")
+        return "".join(texts)
+
+    def _raise_embedded_error(self, data: dict[str, Any], missing: str) -> NoReturn:
+        """Raise for a 200 whose body has no answer.
+
+        An ``error`` in the body is the provider failing this request (OpenRouter
+        relays upstream errors that way): a per-page LLMRequestError. No error
+        and no answer means the URL serves some other API (wrong provider or
+        base URL), which would fail every page the same way: LLMUnavailableError,
+        so the documents stay queued instead of all being error-tagged.
+        """
+        err = data.get("error")
+        detail = err.get("message") if isinstance(err, dict) else err
+        if detail:
             raise LLMRequestError(f"{self.settings.host}: {str(detail)[:ERROR_BODY_CHARS]}")
-        return "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+        raise LLMUnavailableError(
+            f"{self.settings.host}: {missing}; is AI_OCR_PROVIDER right for this AI_OCR_BASE_URL? "
+            f"(response keys: {', '.join(sorted(map(str, data))[:10]) or 'none'})"
+        )
 
     def _truncated(self) -> str:
         return (

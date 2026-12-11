@@ -86,8 +86,27 @@ Errors are classified so a dead backend can't error-tag a queue:
 `LLMUnavailableError` becomes `AIBackendUnavailableError` (claim released,
 AI documents are held for the run while `to_ocr` documents carry on; a
 one-time outage note is posted via the notes API after `AI_OCR_NOTIFY_AFTER`); `LLMRequestError` is an ordinary per-document
-OCR failure. The client uses its own `requests.Session`, never `SESSION`,
-which carries the paperless token.
+OCR failure. A 200 without an answer is split the same way: an `error` in
+the body is the provider failing that page, while no error and no answer
+means the URL serves another API (unavailable). Redirects are not followed.
+The client uses its own `requests.Session`, never `SESSION`, which carries
+the paperless token.
+
+The outage note's "already posted" flag is kept in memory and as a marker
+file in `OCR_CACHE_DIR` (`AIHealth.marker`, one per user), so restarts during
+one outage don't repeat it; any successful AI page or probe clears it.
+
+## Multiple users
+
+`build_users()` turns `PAPERLESS_USERS` into `PaperlessUser`s (token,
+optional LLM key, own `AIHealth`). `run_users()` calls `use_user()` (swaps
+the `SESSION` token, clears tag and LLM-client caches) and `run_once()` for
+each in turn; one user's exception is logged and the others still run.
+`connect_users()` does the same at startup: a rejected token is skipped
+unless every token is, and the first accepted user creates missing tags.
+Tags are shared; `_pick_tag_id()` resolves a duplicated name to the lowest
+ID so the same ID is used on every run. The startup probe runs once per
+distinct LLM key (`HealthGroup` fans the result out).
 
 ## Tag writes
 

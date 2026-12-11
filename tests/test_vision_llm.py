@@ -169,8 +169,20 @@ def test_ollama_length_error_and_missing_message_fail_the_page():
     client, _, _ = _client(settings, _resp(_ollama_ok("partial", "length")))
     with pytest.raises(LLMRequestError, match="AI_OCR_MAX_TOKENS"):
         client.transcribe(_page())
+    client, _, _ = _client(settings, _resp({"done": True, "error": "boom"}))
+    with pytest.raises(LLMRequestError, match="boom"):
+        client.transcribe(_page())
+    # No message and no error: this URL serves some other API, so the whole
+    # backend is unusable and the documents stay queued.
     client, _, _ = _client(settings, _resp({"done": True}))
-    with pytest.raises(LLMRequestError, match="no message"):
+    with pytest.raises(LLMUnavailableError, match="no message"):
+        client.transcribe(_page())
+
+
+def test_ollama_incomplete_answer_fails_the_page():
+    settings = _settings("ollama", base_url="http://o:11434", api_key=None)
+    client, _, _ = _client(settings, _resp({"done": False, "message": {"content": "half a pa"}}))
+    with pytest.raises(LLMRequestError, match="incomplete"):
         client.transcribe(_page())
 
 
@@ -243,11 +255,68 @@ def test_openai_multipart_content_is_joined():
     assert client.transcribe(_page()) == "ab"
 
 
-def test_null_content_is_an_empty_page():
-    client, _, _ = _client(
-        _settings(), _resp({"choices": [{"message": {"content": None}, "finish_reason": "stop"}]})
-    )
+def test_null_content_fails_the_page_instead_of_saving_it_blank():
+    # A missing answer is not a blank page (that's the [[NO_TEXT]] sentinel);
+    # returning "" would mark the document done with its text lost.
+    for finish in ("stop", "tool_calls", None):
+        client, _, _ = _client(
+            _settings(), _resp({"choices": [{"message": {"content": None}, "finish_reason": finish}]})
+        )
+        with pytest.raises(LLMRequestError, match="no text"):
+            client.transcribe(_page())
+
+
+def test_empty_string_content_is_still_a_blank_page():
+    client, _, _ = _client(_settings(), _resp(_openai_ok("")))
     assert client.transcribe(_page()) == ""
+
+
+def test_anthropic_answer_without_a_text_block_fails_the_page():
+    settings = _settings("anthropic")
+    client, _, _ = _client(settings, _resp({"content": [], "stop_reason": "end_turn"}))
+    with pytest.raises(LLMRequestError, match="no text"):
+        client.transcribe(_page())
+
+
+def test_200_with_an_unknown_body_means_wrong_endpoint_not_a_bad_page():
+    # e.g. AI_OCR_PROVIDER=openai pointed at something that answers JSON but
+    # isn't chat completions: every page would fail, so hold the queue.
+    client, _, _ = _client(_settings(), _resp({"models": []}))
+    with pytest.raises(LLMUnavailableError, match="AI_OCR_PROVIDER"):
+        client.transcribe(_page())
+    client, _, _ = _client(_settings("anthropic"), _resp({"id": "x"}))
+    with pytest.raises(LLMUnavailableError):
+        client.transcribe(_page())
+
+
+def test_200_with_an_embedded_error_is_still_a_page_failure():
+    client, _, _ = _client(_settings(), _resp({"error": {"message": "upstream said no"}}))
+    with pytest.raises(LLMRequestError, match="upstream said no"):
+        client.transcribe(_page())
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+def test_redirects_are_not_followed_and_hold_the_queue(status):
+    client, session, _ = _client(
+        _settings("anthropic"), _resp(status=status, headers={"Location": "https://elsewhere/v1"}, text="")
+    )
+    with pytest.raises(LLMUnavailableError, match="redirected.*elsewhere"):
+        client.transcribe(_page())
+    # Following would re-send x-api-key to the new host and turn POST into GET.
+    assert session.post.call_args.kwargs["allow_redirects"] is False
+
+
+def test_405_means_wrong_endpoint():
+    client, _, _ = _client(_settings(), _resp({"detail": "Method Not Allowed"}, status=405))
+    with pytest.raises(LLMUnavailableError):
+        client.transcribe(_page())
+
+
+def test_connection_dropped_mid_answer_is_retried():
+    session_resps = [requests.exceptions.ChunkedEncodingError("reset"), _resp(_openai_ok("ok"))]
+    client, _, sleeps = _client(_settings(), *session_resps)
+    assert client.transcribe(_page()) == "ok"
+    assert len(sleeps) == 1
 
 
 def test_openai_refusal_fails_the_page():

@@ -238,3 +238,115 @@ def test_other_threads_are_not_labelled(two_users, caplog):
     t.start()
     t.join()
     assert caplog.records[-1].getMessage() == "from thread"
+
+
+def test_users_sharing_a_key_get_one_startup_probe(monkeypatch, two_users):
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_STARTUP_CHECK", True)
+    two_users[1].ai_key = None  # both on the shared key now
+    calls = []
+    monkeypatch.setattr(
+        ocr_worker,
+        "probe_ai_backend",
+        lambda client, health, label: calls.append((client.settings.api_key, label, health)),
+    )
+    for thread in ocr_worker.start_ai_probe(two_users):
+        thread.join(2)
+    assert len(calls) == 1
+    key, label, health = calls[0]
+    assert (key, label) == ("shared", "alice, Bob")
+    health.mark_down()
+    assert two_users[0].health.down and two_users[1].health.down
+    health.mark_up()
+    assert not two_users[0].health.down and not two_users[1].health.down
+
+
+def test_each_user_has_their_own_outage_marker(two_users):
+    markers = {u.health.marker for u in two_users}
+    assert len(markers) == 2 and ocr_worker.AI_HEALTH.marker not in markers
+
+
+def test_one_rejected_token_at_startup_does_not_stop_the_others(monkeypatch, two_users, caplog):
+    def wait():
+        if ocr_worker.CURRENT_USER.name == "alice":
+            raise ocr_worker.PaperlessAuthError("Paperless rejected the token for user 'alice' (HTTP 401).")
+
+    created, warned = [], []
+    monkeypatch.setattr(ocr_worker, "wait_for_paperless", wait)
+    monkeypatch.setattr(
+        ocr_worker, "ensure_model_tags_exist", lambda: created.append(ocr_worker.CURRENT_USER.name)
+    )
+    monkeypatch.setattr(ocr_worker, "warn_invisible_tags", lambda user: warned.append(user.name))
+    ocr_worker.connect_users(two_users)
+    assert created == ["Bob"] and warned == []  # tags set up by the first accepted user
+    assert "User alice is skipped" in caplog.text
+
+
+def test_every_token_rejected_still_fails_startup(monkeypatch, two_users):
+    def wait():
+        raise ocr_worker.PaperlessAuthError("rejected")
+
+    monkeypatch.setattr(ocr_worker, "wait_for_paperless", wait)
+    with pytest.raises(ocr_worker.PaperlessAuthError, match="every user"):
+        ocr_worker.connect_users(two_users)
+
+
+def test_single_user_rejected_token_still_fails_fast(monkeypatch):
+    def wait():
+        raise ocr_worker.PaperlessAuthError("rejected")
+
+    monkeypatch.setattr(ocr_worker, "wait_for_paperless", wait)
+    with pytest.raises(ocr_worker.PaperlessAuthError, match="rejected"):
+        ocr_worker.connect_users([ocr_worker.PaperlessUser("", "t")])
+
+
+def test_startup_tag_errors_do_not_stop_the_worker(monkeypatch, two_users):
+    import requests
+
+    monkeypatch.setattr(ocr_worker, "wait_for_paperless", lambda: None)
+
+    def boom():
+        raise requests.HTTPError("500")
+
+    monkeypatch.setattr(ocr_worker, "ensure_model_tags_exist", boom)
+    monkeypatch.setattr(ocr_worker, "warn_invisible_tags", lambda user: [])
+    ocr_worker.connect_users(two_users)  # must not raise
+
+
+def test_tag_visibility_check_survives_http_errors(monkeypatch, two_users):
+    import requests
+
+    monkeypatch.setattr(ocr_worker.SESSION, "get", MagicMock(side_effect=requests.ConnectionError("x")))
+    assert ocr_worker.warn_invisible_tags(two_users[0]) == []
+
+
+def test_per_user_ai_key_without_ai_is_a_config_error(monkeypatch, two_users):
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_BASE_URL", "")
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_MODEL", "")
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_API_KEY", None)
+    errors = ocr_worker.validate_ai_config()
+    assert any("AI_OCR_API_KEY_BOB" in e for e in errors), errors
+
+
+def _tag_lookup(monkeypatch, results):
+    resp = MagicMock()
+    resp.raise_for_status.return_value = None
+    resp.json.return_value = {"results": results}
+    monkeypatch.setattr(ocr_worker.SESSION, "get", MagicMock(return_value=resp))
+
+
+def test_duplicate_tag_names_resolve_to_the_same_id_every_time(monkeypatch, two_users, caplog):
+    ocr_worker._DUPLICATE_TAGS_WARNED.clear()
+    ocr_worker.use_user(two_users[1])
+    _tag_lookup(monkeypatch, [{"id": 40, "name": "to_ocr"}, {"id": 7, "name": "to_ocr"}])
+    assert ocr_worker.get_or_create_tag_id("to_ocr") == 7
+    ocr_worker._TAG_ID_CACHE.clear()
+    _tag_lookup(monkeypatch, [{"id": 7, "name": "to_ocr"}, {"id": 40, "name": "to_ocr"}])
+    assert ocr_worker.get_or_create_tag_id("to_ocr") == 7
+    assert caplog.text.count("exists 2 times") == 1  # warned once, not every run
+
+
+def test_exact_spelling_still_wins_over_lower_id(monkeypatch):
+    _tag_lookup(monkeypatch, [{"id": 1, "name": "To_OCR"}, {"id": 9, "name": "to_ocr"}])
+    ocr_worker._TAG_ID_CACHE.clear()
+    assert ocr_worker.get_or_create_tag_id("to_ocr") == 9

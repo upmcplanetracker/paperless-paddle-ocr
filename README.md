@@ -16,7 +16,7 @@
 
 A small, CPU-friendly sidecar worker that OCRs [paperless-ngx](https://github.com/paperless-ngx/paperless-ngx)
 documents with **[PaddleOCR PP-OCRv6](https://github.com/PaddlePaddle/PaddleOCR)** and writes the text
-back through the paperless REST API. Use it when Tesseract struggles with a
+back through the paperless REST API with an added link to AI for OCR via VL models for handwritten pages. Use it when Tesseract struggles with a
 document, or when you want PaddleOCR's accuracy on scans or non-Latin scripts.
 
 ## Features

@@ -27,7 +27,9 @@ There is no automated CI; run all four locally before merging.
 
 - Keep `ocr_worker.py` a single, readable file unless there's a strong
   reason to split it up — this project favors "read the whole worker in
-  five minutes" over premature modularization.
+  five minutes" over premature modularization. The one exception is
+  `vision_llm.py`, the optional AI OCR client: it knows nothing about
+  paperless or `Config`, so it reads and tests on its own.
 - New behavior controlled by an environment variable should be documented
   in three places: the `Config` class docstring in `ocr_worker.py`,
   `docs/CONFIGURATION.md`, and the table in `README.md` if it's a

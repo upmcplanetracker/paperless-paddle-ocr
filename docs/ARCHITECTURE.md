@@ -2,7 +2,8 @@
 
 ## Overview
 
-`ocr_worker.py` is a single-process, single-file worker:
+`ocr_worker.py` is a single-process worker (plus `vision_llm.py`, the
+optional [AI OCR route](#ai-ocr-route)):
 
 ```
 +-----------------+      poll (tagged docs)      +------------------+
@@ -63,6 +64,29 @@ can't block it.
 8. Sleep for `PAPERLESS_INTERVAL_SECONDS` and repeat (daemon mode), or exit
    (oneshot mode; exit code 1 if the run failed). With `PAPERLESS_TRIGGER_MODE=webhook`, a `POST /trigger`
    ends the sleep early (see [Webhook trigger](CONFIGURATION.md#webhook-trigger))
+
+## AI OCR route
+
+`vision_llm.py` is the only other module. It is pure: it knows nothing about
+paperless or `Config`, takes a `VisionLLMSettings`, and turns one page image
+into text over one of two wire formats (OpenAI-compatible chat completions,
+or Anthropic Messages). Providers are presets in `PROVIDERS`, not code.
+
+`process_document()` sets `use_ai` from the document's *current* tags
+(`PAPERLESS_AI_INPUT_TAG`, only when `AI_OCR_PROVIDER` is set). From there
+the document takes the same path as any other: `extract_text(ai=True)` swaps
+PaddleOCR for `ai_recognizer()` inside `_ocr_pages()`, so rendering,
+progress, heartbeats, per-page checkpoints and the result cache all apply.
+Differences: the cache key comes from `VisionLLMSettings.signature()`, the AI
+tag skips the processed-tag check, `fetch_candidate_documents()` adds a
+second query for it, and every place that removes the input tag removes the
+AI tag too (`input_tag_names()`).
+
+Errors are classified so a dead backend can't error-tag a queue:
+`LLMUnavailableError` becomes `OCREngineUnavailableError` (claim released,
+run stops, documents stay queued); `LLMRequestError` is an ordinary per-document
+OCR failure. The client uses its own `requests.Session`, never `SESSION`,
+which carries the paperless token.
 
 ## Tag writes
 
@@ -156,6 +180,10 @@ instance, not the default `pytest` run.
   model; `OCR_REC_MODEL` overrides both). `OCR_TAG_MODELS` values go
   through the same resolver; `select_model_for_doc()` picks one per
   document and `get_ocr_engine()` caches one engine per distinct model
+- **New AI providers**: an OpenAI-compatible endpoint is a `Preset` in
+  `vision_llm.PROVIDERS` (base URL, key required, token field name); anything
+  else speaks one of the two protocols already, or needs a new branch in
+  `VisionLLMClient._build_request` / `_extract_text`
 - **New backends**: `OCR_ENGINE` is passed straight through to
   `PaddleOCR(engine=...)`; add the name to `OCR_ENGINES` (the startup
   check) when PaddleOCR gains a new one

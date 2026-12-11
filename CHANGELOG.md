@@ -7,6 +7,20 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **AI OCR through a vision LLM.** Tag a document `to_ocr_ai`
+  (`PAPERLESS_AI_INPUT_TAG`) and its pages are transcribed by a vision model
+  instead of PaddleOCR, for handwriting and documents PaddleOCR reads badly.
+  The document then finishes like any other (`ocr_done`, tags cleaned up).
+  Off until `AI_OCR_PROVIDER` is set. Providers: `ollama`, `litellm`,
+  `openai-compatible` (vLLM, LM Studio, Groq...), `openai`, `openrouter`,
+  `huggingface`, `gemini` and `anthropic`, over two wire formats. A dead or
+  misconfigured backend stops the run and leaves documents queued instead of
+  error-tagging them; truncated answers fail rather than saving half a page;
+  `AI_OCR_MAX_PAGES` guards against tagging a huge PDF by mistake. The AI tag
+  also re-OCRs documents already marked done. See
+  [AI OCR](docs/CONFIGURATION.md#ai-ocr-vision-llm).
+
 ### Fixed
 Audit of every external boundary (environment, paperless API, files,
 container stop/restart) for silent data loss, crashes and repeated work.

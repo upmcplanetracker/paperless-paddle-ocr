@@ -50,6 +50,8 @@ def ai_on(monkeypatch):
     monkeypatch.setattr(cfg, "AI_OCR_BASE_URL", "http://ollama:11434")
     monkeypatch.setattr(cfg, "AI_OCR_MODEL", "qwen2.5vl")
     monkeypatch.setattr(cfg, "AI_OCR_API_KEY", None)
+    monkeypatch.setattr(cfg, "AI_OCR_NOTIFY_AFTER", 120)
+    monkeypatch.setattr(ocr_worker, "AI_HEALTH", ocr_worker.AIHealth())
     monkeypatch.setattr(ocr_worker, "_AI_CLIENT", None)
     monkeypatch.setattr(ocr_worker, "get_or_create_tag_id", lambda name: TAG_IDS.get(name) if name else None)
     ocr_worker._TAG_ID_CACHE.clear()
@@ -181,26 +183,142 @@ def test_a_page_the_llm_rejects_error_tags_the_document(monkeypatch, doc_env):
     assert sorted(current[1]) == sorted([ERROR, OTHER])
 
 
-def test_unavailable_backend_keeps_everything_queued_and_stops_the_run(monkeypatch, doc_env):
-    current, _, _ = doc_env
+def _down_run(monkeypatch, docs):
+    """run_once with an unreachable LLM; returns the ids process_document saw."""
 
     def down(*_a, **_k):
         raise vision_llm.LLMUnavailableError("can't connect to ollama:11434")
 
-    monkeypatch.setattr(ocr_worker, "extract_text", down)
+    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, ai=False, **k: down() if ai else "paddle text")
     monkeypatch.setattr(ocr_worker, "recover_stale_claims", lambda: None)
     monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DELAY_SECONDS", 0)
-    docs = [{"id": 1, "title": "a", "tags": [AI]}, {"id": 2, "title": "b", "tags": [AI]}]
     monkeypatch.setattr(ocr_worker, "fetch_candidate_documents", lambda: docs)
+    monkeypatch.setattr(ocr_worker, "get_ocr_engine", lambda *a, **k: MagicMock())
     seen = []
     real = ocr_worker.process_document
     monkeypatch.setattr(ocr_worker, "process_document", lambda d: seen.append(d["id"]) or real(d))
+    return seen
 
-    with pytest.raises(ocr_worker.OCREngineUnavailableError, match="AI OCR backend unavailable"):
-        ocr_worker.run_once()
 
-    assert seen == [1]  # the second document was never attempted
-    assert current[1] == [AI]  # claim released, queue tag kept, no error tag
+def test_unreachable_backend_holds_ai_documents_but_still_processes_the_rest(monkeypatch, doc_env):
+    current, _, _ = doc_env
+    docs = [
+        {"id": 1, "title": "a", "tags": [AI]},
+        {"id": 2, "title": "b", "tags": [AI]},
+        {"id": 3, "title": "c", "tags": [INPUT]},
+    ]
+    seen = _down_run(monkeypatch, docs)
+
+    ocr_worker.run_once()  # must not raise
+
+    assert seen == [1, 3]  # doc 2 held without being attempted; doc 3 (to_ocr) still ran
+    assert ocr_worker.AI_HEALTH.down
+
+
+def test_held_document_keeps_its_queue_tag_and_claim_is_released(monkeypatch, doc_env):
+    current, _, _ = doc_env
+    _down_run(monkeypatch, [{"id": 1, "title": "a", "tags": [AI]}])
+    ocr_worker.run_once()
+    assert current[1] == [AI]
+
+
+def test_later_runs_hold_ai_documents_without_attempting_them(monkeypatch, doc_env):
+    docs = [{"id": 1, "title": "a", "tags": [AI]}]
+    seen = _down_run(monkeypatch, docs)
+    probe = MagicMock(side_effect=vision_llm.LLMUnavailableError("still down"))
+    monkeypatch.setattr(vision_llm.VisionLLMClient, "probe", probe)
+    ocr_worker.AI_HEALTH.mark_down()
+
+    ocr_worker.run_once()
+
+    assert seen == []
+    probe.assert_called_once()
+
+
+def test_recovery_resumes_ai_documents(monkeypatch, doc_env):
+    docs = [{"id": 1, "title": "a", "tags": [AI]}]
+    seen = _down_run(monkeypatch, docs)
+    monkeypatch.setattr(vision_llm.VisionLLMClient, "probe", lambda self: 0.1)
+    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "ok")
+    ocr_worker.AI_HEALTH.mark_down()
+
+    ocr_worker.run_once()
+
+    assert seen == [1]
+    assert not ocr_worker.AI_HEALTH.down
+
+
+def test_outage_note_is_posted_once_after_the_delay(monkeypatch, doc_env):
+    docs = [{"id": 1, "title": "a", "tags": [AI]}, {"id": 2, "title": "b", "tags": [AI]}]
+    _down_run(monkeypatch, docs)
+    monkeypatch.setattr(
+        vision_llm.VisionLLMClient, "probe", MagicMock(side_effect=vision_llm.LLMUnavailableError("x"))
+    )
+    post = MagicMock(return_value=_response({}))
+    monkeypatch.setattr(ocr_worker.SESSION, "post", post)
+    clock = [1000.0]
+    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: clock[0])
+
+    ocr_worker.run_once()  # outage starts now: under 120s, no note
+    post.assert_not_called()
+
+    clock[0] += 121
+    ocr_worker.run_once()  # long enough: one note on the first held document
+    ocr_worker.run_once()  # same outage: no second note
+    ocr_worker.run_once()
+
+    assert post.call_count == 1
+    url = post.call_args.args[0]
+    assert url.endswith("/api/documents/1/notes/")
+    note = post.call_args.kwargs["json"]["note"]
+    assert "check the AI server manually" in note and "retries every 1 minute" in note
+
+
+def test_a_new_outage_after_recovery_gets_a_new_note(monkeypatch, doc_env):
+    post = MagicMock(return_value=_response({}))
+    monkeypatch.setattr(ocr_worker.SESSION, "post", post)
+    clock = [1000.0]
+    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: clock[0])
+    health = ocr_worker.AI_HEALTH
+    health.mark_down()
+    clock[0] += 200
+    assert health.claim_notice() is True
+    assert health.claim_notice() is False
+    health.mark_up()
+    health.mark_down()
+    clock[0] += 200
+    assert health.claim_notice() is True
+
+
+def test_failed_note_is_retried_next_run(monkeypatch, doc_env):
+    import requests
+
+    ocr_worker.AI_HEALTH.mark_down()
+    monkeypatch.setattr(ocr_worker.SESSION, "post", MagicMock(side_effect=requests.ConnectionError("no")))
+    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: ocr_worker.AI_HEALTH.down_since + 500)
+    assert ocr_worker.AI_HEALTH.claim_notice()
+    ocr_worker.notify_ai_down(1)  # must not raise
+    assert ocr_worker.AI_HEALTH.claim_notice()  # released for another attempt
+
+
+def test_notify_after_zero_never_posts(monkeypatch, doc_env):
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_NOTIFY_AFTER", 0)
+    ocr_worker.AI_HEALTH.mark_down()
+    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: ocr_worker.AI_HEALTH.down_since + 10_000)
+    assert ocr_worker.AI_HEALTH.claim_notice() is False
+
+
+def test_dry_run_posts_no_note(monkeypatch, doc_env):
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DRY_RUN", True)
+    ocr_worker.AI_HEALTH.mark_down()
+    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: ocr_worker.AI_HEALTH.down_since + 500)
+    monkeypatch.setattr(
+        vision_llm.VisionLLMClient, "probe", MagicMock(side_effect=vision_llm.LLMUnavailableError("x"))
+    )
+    post = MagicMock()
+    monkeypatch.setattr(ocr_worker.SESSION, "post", post)
+    assert ocr_worker.ai_gate([{"id": 1}]) is False
+    post.assert_not_called()
 
 
 def test_dry_run_changes_nothing(monkeypatch, doc_env):

@@ -59,7 +59,7 @@ workflows that remove the input tag afterwards.
 | Stopped (`podman stop`, image update, reboot) | kept, retried | removed before exit | none; OCR resumes at the next page ([Stopping and restarts](#stopping-and-restarts)) |
 | Killed (OOM kill, crash, stop timeout exceeded) | kept, retried | released on the next poll | after `PAPERLESS_MAX_RECOVERIES`: error tag added, input tag removed. OCR resumes at the next page |
 | Conflicting model tags | removed | never applied | error tag added |
-| AI OCR: server unusable (can't connect, bad key, unknown model) | kept, retried | removed | none; the run stops and the next run retries ([AI OCR](#ai-ocr-vision-llm)) |
+| AI OCR: server unusable (can't connect, bad key, unknown model) | kept, retried | removed | none; AI documents are held, other documents carry on, and every run retries ([AI OCR](#ai-ocr-vision-llm)) |
 | Unsupported file type (paperless records it as something other than a PDF/image, with no archived PDF) | removed | never applied | none |
 | Download isn't the document (e.g. a proxy or login page) | kept, retried | never applied | none; logged as an error |
 | OCR engine can't load (model download failed) | kept, retried | never applied | none; the run stops and the next run retries |
@@ -352,6 +352,7 @@ nothing and the worker behaves as before.
 | `AI_OCR_NUM_CTX` | `8192` | `ollama` only: context window requested per page (an image takes thousands of tokens of it). `0` leaves it to the server |
 | `AI_OCR_AZURE_API_VERSION` | `2024-10-21` | `azure` only: the `api-version` query parameter |
 | `AI_OCR_VERIFY_SSL` | `true` | `false` for a self-signed certificate on your own server |
+| `AI_OCR_NOTIFY_AFTER` | `120` | Seconds the LLM must stay unreachable before ONE note is posted on a held AI document in paperless; `0` = never |
 | `AI_OCR_STARTUP_CHECK` | `true` | At startup, a background thread sends a blank test page to the LLM and logs `AI OCR: connected to …` or `NOT connected … Retrying in Ns` (5s doubling to 60s) until it answers. Never blocks the worker; AI-tagged documents wait while it is down. `false` skips the call (e.g. to avoid a paid request on every restart) |
 
 ### Providers
@@ -399,7 +400,7 @@ the LiteLLM model entry.
 Azure notes: use the resource endpoint, not a full deployment URL. The
 deployment must be a vision-capable model (e.g. a GPT-4o family one). A
 `404 DeploymentNotFound` means the name in `AI_OCR_MODEL` is wrong and, like
-any unusable backend, leaves documents queued.
+any unusable backend, holds the documents.
 
 ### How documents are routed
 
@@ -423,10 +424,20 @@ tag (polling needs nothing extra).
   error tag, like any OCR failure.
 - **The server can't be used** (connection refused, bad key, no credit,
   unknown model, wrong URL, a text-only model, still rate-limited or down
-  after the retries): not the document's fault, so it keeps its tags, the run
-  stops, and the next run retries. Pages already done are checkpointed, so a
-  paid API isn't charged twice for them. Fix the setting and restart, or wait
-  out the outage.
+  after the retries): not the document's fault, so it keeps its tags and is
+  **held**. The worker never crashes over this: documents tagged `to_ocr` keep
+  processing, and every run first sends one blank test page to the LLM and
+  releases the held documents as soon as it answers. Pages already done are
+  checkpointed, so a paid API isn't charged twice for them. Fix the setting
+  and restart, or wait out the outage.
+- **One notice per outage.** Once the LLM has been unreachable for
+  `AI_OCR_NOTIFY_AFTER` seconds (default 120), the worker posts a single note
+  on the first held document (visible in paperless under that document's
+  Notes) saying the AI is unreachable, that it retries every minute and on
+  every run, and that you should check the server manually. Paperless has no
+  general notification API, so a document note is what the REST API can
+  create. No second note until the LLM has recovered and failed again; `0`
+  disables it. Needs the token's user to be allowed to add notes.
 - A refusal or a chatty answer that the model doesn't mark as a refusal
   (`I can't read this`) is saved as the transcription: the worker can't tell
   it from text. Spot-check the first documents.

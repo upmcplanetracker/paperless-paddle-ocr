@@ -83,8 +83,9 @@ second query for it, and every place that removes the input tag removes the
 AI tag too (`input_tag_names()`).
 
 Errors are classified so a dead backend can't error-tag a queue:
-`LLMUnavailableError` becomes `OCREngineUnavailableError` (claim released,
-run stops, documents stay queued); `LLMRequestError` is an ordinary per-document
+`LLMUnavailableError` becomes `AIBackendUnavailableError` (claim released,
+AI documents are held for the run while `to_ocr` documents carry on; a
+one-time outage note is posted via the notes API after `AI_OCR_NOTIFY_AFTER`); `LLMRequestError` is an ordinary per-document
 OCR failure. The client uses its own `requests.Session`, never `SESSION`,
 which carries the paperless token.
 

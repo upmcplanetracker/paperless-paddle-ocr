@@ -199,6 +199,8 @@ AI_OCR_MAX_DIMENSION
 AI_OCR_MAX_PAGES    Documents with more pages fail before any page is sent;
                      0 = no limit (default: 100)
 AI_OCR_VERIFY_SSL   Verify the LLM server's TLS cert (default: true)
+AI_OCR_NOTIFY_AFTER Seconds the LLM must stay unreachable before ONE note is posted on a
+                    held AI document in Paperless (default: 120; 0 = never)
 AI_OCR_STARTUP_CHECK Probe the LLM in the background at startup and log
                     "connected" / "NOT connected" until it answers (default: true)
 AI_OCR_NUM_CTX      Ollama only: context window per request, images need a
@@ -392,6 +394,7 @@ class Config:
     AI_OCR_MAX_PAGES = _env_int("AI_OCR_MAX_PAGES", 100)
     AI_OCR_VERIFY_SSL = _env_bool("AI_OCR_VERIFY_SSL", True)
     AI_OCR_STARTUP_CHECK = _env_bool("AI_OCR_STARTUP_CHECK", True)
+    AI_OCR_NOTIFY_AFTER = _env_int("AI_OCR_NOTIFY_AFTER", 120)
     AI_OCR_NUM_CTX = _env_int("AI_OCR_NUM_CTX", vision_llm.DEFAULT_OLLAMA_NUM_CTX)
     AI_OCR_AZURE_API_VERSION = _env_str("AI_OCR_AZURE_API_VERSION", vision_llm.DEFAULT_AZURE_API_VERSION)
 
@@ -523,6 +526,10 @@ class UnexpectedResponseError(requests.RequestException):
     any other failed API call: log it and write nothing, rather than act on
     data it misread (e.g. PATCH a tag list that dropped the user's tags).
     """
+
+
+class AIBackendUnavailableError(RuntimeError):
+    """The vision LLM can't be reached; AI documents wait, everything else carries on."""
 
 
 class OCREngineUnavailableError(RuntimeError):
@@ -982,6 +989,108 @@ def describe_ai_backend() -> str:
 AI_PROBE_MAX_DELAY = 60.0
 
 
+class AIHealth:
+    """Thread-safe record of whether the vision LLM is reachable.
+
+    Tracks one outage at a time: ``down_since`` is when it started and
+    ``notified`` that its single Paperless note has been posted. Both reset
+    when the backend answers again.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.down_since: float | None = None
+        self.notified = False
+
+    @property
+    def down(self) -> bool:
+        return self.down_since is not None
+
+    def mark_down(self) -> None:
+        with self._lock:
+            if self.down_since is None:
+                self.down_since = time.monotonic()
+
+    def mark_up(self) -> None:
+        with self._lock:
+            if self.down_since is not None:
+                logger.info("AI OCR: backend is reachable again; AI-tagged documents resume.")
+            self.down_since = None
+            self.notified = False
+
+    def outage_seconds(self) -> float:
+        with self._lock:
+            return 0.0 if self.down_since is None else time.monotonic() - self.down_since
+
+    def claim_notice(self) -> bool:
+        """True exactly once per outage, after it has lasted AI_OCR_NOTIFY_AFTER seconds."""
+        with self._lock:
+            after = Config.AI_OCR_NOTIFY_AFTER
+            if self.down_since is None or self.notified or not after:
+                return False
+            if time.monotonic() - self.down_since < after:
+                return False
+            self.notified = True
+            return True
+
+    def release_notice(self) -> None:
+        """Allow another attempt when posting the note failed."""
+        with self._lock:
+            self.notified = False
+
+
+AI_HEALTH = AIHealth()
+
+
+def notify_ai_down(doc_id: int) -> None:
+    """Post the one-time "AI backend unreachable" note on a held AI document.
+
+    Paperless has no general notification API; a document note is the one
+    user-visible message the REST API can create. Failure to post is logged
+    and retried on the next run, never raised.
+    """
+    minutes = max(1, round(AI_PROBE_MAX_DELAY / 60))
+    note = (
+        f"paperless-paddle-ocr: cannot reach the AI OCR backend ({describe_ai_backend()}) "
+        f"for {AI_HEALTH.outage_seconds() / 60:.0f}+ minutes. Documents tagged "
+        f"'{ai_tag_name()}' are on hold and stay tagged; 'to_ocr'-style documents are processed normally. "
+        f"The worker retries every {minutes} minute(s) and on every run, but please check the AI "
+        "server manually. This note is posted once per outage."
+    )
+    try:
+        resp = SESSION.post(
+            f"{Config.PAPERLESS_BASE_URL}/api/documents/{doc_id}/notes/",
+            json={"note": note},
+            timeout=Config.PAPERLESS_HTTP_TIMEOUT,
+        )
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        AI_HEALTH.release_notice()
+        logger.warning("AI OCR: couldn't post the outage note on document %s: %s", doc_id, exc)
+        return
+    logger.warning("AI OCR: posted an outage note on document %s.", doc_id)
+
+
+def ai_gate(docs: list[dict]) -> bool:
+    """Decide whether AI documents may be processed this run; True = go ahead.
+
+    While the backend is marked down, probe it once per run. Still down:
+    post the single outage note (once it has lasted AI_OCR_NOTIFY_AFTER) on
+    the first held document and hold every AI document for this run.
+    """
+    if not AI_HEALTH.down:
+        return True
+    try:
+        vision_llm.VisionLLMClient(ai_settings(), sleep=_interruptible_sleep).probe()
+    except vision_llm.LLMError as exc:
+        logger.warning("AI OCR: backend still unreachable (%s); holding AI-tagged documents this run.", exc)
+        if docs and AI_HEALTH.claim_notice() and not Config.PAPERLESS_DRY_RUN:
+            notify_ai_down(docs[0]["id"])
+        return False
+    AI_HEALTH.mark_up()
+    return True
+
+
 def probe_ai_backend(client: vision_llm.VisionLLMClient | None = None) -> bool:
     """Probe the vision LLM until it answers or the worker stops; True once connected.
 
@@ -1000,6 +1109,7 @@ def probe_ai_backend(client: vision_llm.VisionLLMClient | None = None) -> bool:
         except ShutdownRequested:
             return False
         except vision_llm.LLMError as exc:
+            AI_HEALTH.mark_down()
             kind = (
                 "unreachable" if isinstance(exc, vision_llm.LLMUnavailableError) else "rejected the test page"
             )
@@ -1015,6 +1125,7 @@ def probe_ai_backend(client: vision_llm.VisionLLMClient | None = None) -> bool:
                 return False
             delay = min(delay * 2, AI_PROBE_MAX_DELAY)
             continue
+        AI_HEALTH.mark_up()
         logger.info("AI OCR: connected to %s (test page answered in %.1fs)", backend, took)
         return True
     return False
@@ -2290,11 +2401,12 @@ def process_document(doc: dict) -> None:
             release_claim_for_shutdown(doc_id, claimed)
             raise
         except vision_llm.LLMUnavailableError as exc:
-            # Not this document's fault, and the next one would fail the same
-            # way: leave everything queued and stop the run.
+            # Not this document's fault, and the next AI document would fail
+            # the same way: leave it queued; run_once holds the rest.
             logger.error("[DOC:%s] AI OCR backend unavailable: %s", doc_id, exc)
             release_claim_backend_unavailable(doc_id, claimed)
-            raise OCREngineUnavailableError(f"AI OCR backend unavailable: {exc}") from exc
+            AI_HEALTH.mark_down()
+            raise AIBackendUnavailableError(f"AI OCR backend unavailable: {exc}") from exc
         except Exception as exc:  # noqa: BLE001 - one bad doc shouldn't kill the run
             # A known, explained failure doesn't need a traceback.
             logger.error(
@@ -2835,19 +2947,32 @@ def run_once() -> None:
     next; that document keeps its processing tag, so stale-claim recovery
     retries it next run and eventually gives up on it if it keeps failing.
 
-    OCREngineUnavailableError ends the run with the remaining documents
-    untouched, and ShutdownRequested propagates to main().
+    AIBackendUnavailableError holds only the AI-tagged documents for the rest
+    of the run (others carry on). OCREngineUnavailableError ends the run with
+    the remaining documents untouched, and ShutdownRequested propagates to main().
     """
     _TAG_ID_CACHE.clear()
     recover_stale_claims()
     docs = fetch_candidate_documents()
     logger.info("Found %d document(s) to process", len(docs))
 
+    ai_tag_id = resolve_ai_tag_id()
+    ai_docs = [d for d in docs if ai_tag_id and ai_tag_id in d.get("tags", [])]
+    hold_ai = bool(ai_docs) and not ai_gate(ai_docs)
+
     for doc in docs:
         if SHUTDOWN.is_set():
             raise ShutdownRequested
+        if ai_tag_id and ai_tag_id in doc.get("tags", []) and hold_ai:
+            logger.info("[DOC:%s] Held: AI OCR backend is unreachable", doc.get("id"))
+            continue
         try:
             process_document(doc)
+        except AIBackendUnavailableError:
+            hold_ai = True
+            if ai_docs and AI_HEALTH.claim_notice() and not Config.PAPERLESS_DRY_RUN:
+                notify_ai_down(ai_docs[0]["id"])
+            continue
         except OCREngineUnavailableError:
             raise
         except Exception as exc:  # noqa: BLE001 - one bad doc shouldn't end the run

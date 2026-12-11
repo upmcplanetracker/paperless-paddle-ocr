@@ -551,6 +551,29 @@ def test_startup_creates_the_ai_tag(monkeypatch, ai_on):
     assert "to_ocr_ai" in created
 
 
+def _banner(monkeypatch, caplog):
+    """Run main() up to the point where startup stops, and return the log text."""
+    caplog.set_level("INFO", logger=ocr_worker.logger.name)
+    for name in ("acquire_singleton_lock", "wait_for_paperless", "start_health_server"):
+        monkeypatch.setattr(ocr_worker, name, lambda: None)
+    monkeypatch.setattr(ocr_worker, "preload_custom_ocr_engine", ocr_worker.SHUTDOWN.set)
+    ocr_worker.main()
+    return caplog.text
+
+
+def test_startup_logs_the_builtin_prompt(monkeypatch, ai_on, caplog):
+    text = _banner(monkeypatch, caplog)
+    assert "AI_OCR PROMPT          : built-in default" in text
+    assert "You are an OCR engine." in text
+
+
+def test_startup_logs_a_custom_prompt(monkeypatch, ai_on, caplog):
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROMPT", "Read\nthe page.")
+    text = _banner(monkeypatch, caplog)
+    assert "custom (AI_OCR_PROMPT)" in text
+    assert "AI_OCR PROMPT TEXT     : Read the page." in text
+
+
 # -- startup probe -----------------------------------------------------------
 def _probe_client(outcomes):
     """Client whose probe() raises/returns the given outcomes in order."""

@@ -341,7 +341,7 @@ nothing and the worker behaves as before.
 | `AI_OCR_BASE_URL` | provider default | Required for `ollama`, `litellm`, `openai-compatible` and `azure`. Overrides the default for the others (e.g. an enterprise gateway) |
 | `AI_OCR_API_KEY` | *(none)* | Required for the hosted providers. Put it in the env file, not in the compose file or the Quadlet |
 | `PAPERLESS_AI_INPUT_TAG` | `to_ocr_ai` | The tag that routes a document to the LLM. Created in paperless at startup. Needs `PAPERLESS_INPUT_TAG` to be set too, and must differ from every other tag setting |
-| `AI_OCR_PROMPT` | built-in transcription prompt | System prompt. Changing it re-runs cached documents |
+| `AI_OCR_PROMPT` | built-in transcription prompt | System prompt, logged in full at startup. Changing it re-runs cached documents |
 | `AI_OCR_TIMEOUT` | `120` | Seconds to wait for one page. Local models on a CPU may need much more |
 | `AI_OCR_MAX_TOKENS` | `4096` | Cap on the answer length per page. A page that hits it **fails** instead of saving a half-transcription: raise it for dense pages |
 | `AI_OCR_TEMPERATURE` | provider default; `0` for the self-hosted presets | `0`-`2`. Leave unset for hosted providers unless you know the model accepts it |

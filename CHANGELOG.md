@@ -9,6 +9,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 - AI OCR outage handling: an unreachable LLM never crashes or stops the worker; AI-tagged documents are held and retried every run (blank test page) while `to_ocr` documents carry on, and one note is posted on a held document after `AI_OCR_NOTIFY_AFTER` seconds (default 120) telling you to check the server.
+- AI OCR startup also logs the transcription prompt in full (built-in or custom `AI_OCR_PROMPT`).
 - AI OCR startup: logs every AI setting, then probes the LLM in the background with a test page and logs connected / NOT connected, retrying until it answers (`AI_OCR_STARTUP_CHECK`).
 - **AI OCR through a vision LLM.** Tag a document `to_ocr_ai`
   (`PAPERLESS_AI_INPUT_TAG`) and its pages are transcribed by a vision model

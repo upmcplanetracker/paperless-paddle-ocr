@@ -3281,6 +3281,13 @@ def main() -> None:
         if ai.protocol == "azure":
             logger.info("AI_OCR AZURE_API_VER   : %s", ai.api_version)
         logger.info(
+            "AI_OCR PROMPT          : %s",
+            "custom (AI_OCR_PROMPT)"
+            if Config.AI_OCR_PROMPT != vision_llm.DEFAULT_PROMPT
+            else "built-in default",
+        )
+        logger.info("AI_OCR PROMPT TEXT     : %s", " ".join(Config.AI_OCR_PROMPT.split()))
+        logger.info(
             "AI_OCR STARTUP_CHECK   : %s",
             "on (test page sent in background)" if Config.AI_OCR_STARTUP_CHECK else "off",
         )

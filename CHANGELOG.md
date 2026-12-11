@@ -11,6 +11,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - **Multiple users.** `PAPERLESS_USERS` plus `PAPERLESS_API_TOKEN_<NAME>` lets one worker OCR for several paperless users in turn; `AI_OCR_API_KEY_<NAME>` gives a user their own LLM key. Tags stay shared (create once as admin). Unset = unchanged single-token behaviour.
 - Multi-user logs: every line from a user's pass is prefixed `[name]`.
 - AI OCR outage handling: an unreachable LLM never crashes or stops the worker; AI-tagged documents are held and retried every run (blank test page) while `to_ocr` documents carry on, and one note is posted on a held document after `AI_OCR_NOTIFY_AFTER` seconds (default 120) telling you to check the server.
+- AI OCR startup also logs the transcription prompt in full (built-in or custom `AI_OCR_PROMPT`).
 - AI OCR startup: logs every AI setting, then probes the LLM in the background with a test page and logs connected / NOT connected, retrying until it answers (`AI_OCR_STARTUP_CHECK`).
 - **AI OCR through a vision LLM.** Tag a document `to_ocr_ai`
   (`PAPERLESS_AI_INPUT_TAG`) and its pages are transcribed by a vision model

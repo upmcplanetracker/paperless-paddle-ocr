@@ -26,7 +26,12 @@ minutes (StopTimeout / stop_grace_period). A second signal exits at once.
 Paperless connection
 ---------------------
 PAPERLESS_BASE_URL        Base URL of the paperless-ngx instance (required)
-PAPERLESS_API_TOKEN       API token (required)
+PAPERLESS_API_TOKEN       API token (required unless PAPERLESS_USERS is set)
+PAPERLESS_USERS           Comma-separated user names for a multi-user setup, e.g.
+                          "alice,bob". Each needs PAPERLESS_API_TOKEN_<NAME>
+                          (upper-cased) and may have AI_OCR_API_KEY_<NAME>, which
+                          falls back to AI_OCR_API_KEY. Tags are shared: create
+                          them once as an admin, visible to every user.
 PAPERLESS_VERIFY_SSL      Verify TLS certs ("true"/"false", default: true)
 PAPERLESS_HTTP_TIMEOUT    Read timeout in seconds for every paperless API
                            call (default: 300). Connect timeout is fixed at
@@ -223,11 +228,14 @@ import json
 import logging
 import math
 import os
+import re
 import signal
 import socket
 import sys
 import threading
 import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -949,13 +957,19 @@ def input_tag_names() -> list[str | None]:
     return [Config.PAPERLESS_INPUT_TAG, *([ai_tag] if ai_tag else [])]
 
 
-def ai_settings() -> vision_llm.VisionLLMSettings:
+def ai_api_key(user: PaperlessUser | None = None) -> str | None:
+    """The LLM key for ``user`` (default: the current one): their own, else the shared one."""
+    user = user or CURRENT_USER
+    return (user.ai_key if user else None) or Config.AI_OCR_API_KEY
+
+
+def ai_settings(user: PaperlessUser | None = None) -> vision_llm.VisionLLMSettings:
     """Vision-LLM settings from the environment (validated at startup)."""
     return vision_llm.build_settings(
         Config.AI_OCR_PROVIDER,
         Config.AI_OCR_BASE_URL,
         Config.AI_OCR_MODEL,
-        Config.AI_OCR_API_KEY,
+        ai_api_key(user),
         temperature=Config.AI_OCR_TEMPERATURE,
         prompt=Config.AI_OCR_PROMPT,
         timeout=Config.AI_OCR_TIMEOUT,
@@ -1042,6 +1056,90 @@ class AIHealth:
 AI_HEALTH = AIHealth()
 
 
+@dataclass
+class PaperlessUser:
+    """One paperless account the worker OCRs documents for."""
+
+    name: str  # "" in single-user mode
+    token: str
+    ai_key: str | None = None  # own LLM key; None = the shared AI_OCR_API_KEY
+    health: AIHealth = field(default_factory=AIHealth)
+
+    @property
+    def label(self) -> str:
+        return self.name or "default"
+
+
+USERS: list[PaperlessUser] = []
+CURRENT_USER: PaperlessUser | None = None
+_USER_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def build_users(environ: Mapping[str, str] | None = None) -> tuple[list[PaperlessUser], list[str]]:
+    """Users from PAPERLESS_USERS (or the single PAPERLESS_API_TOKEN) plus config errors.
+
+    Without PAPERLESS_USERS this is exactly the old single-token setup.
+    Tokens and keys are read from ``PAPERLESS_API_TOKEN_<NAME>`` and
+    ``AI_OCR_API_KEY_<NAME>`` (name upper-cased).
+    """
+    env = os.environ if environ is None else environ
+    raw = env.get("PAPERLESS_USERS", "").strip()
+    if not raw:
+        stray = sorted(
+            k for k in env if k.startswith(("PAPERLESS_API_TOKEN_", "AI_OCR_API_KEY_")) and env[k].strip()
+        )
+        stray_errors = [
+            f"{k} is set but PAPERLESS_USERS isn't; list the user there to enable multi-user mode."
+            for k in stray
+        ]
+        token = env.get("PAPERLESS_API_TOKEN", "").strip()
+        return ([PaperlessUser("", token, None, AI_HEALTH)] if token else []), stray_errors
+
+    errors: list[str] = []
+    if env.get("PAPERLESS_API_TOKEN", "").strip():
+        errors.append("Set either PAPERLESS_USERS or PAPERLESS_API_TOKEN, not both.")
+    names = [n.strip() for n in raw.split(",") if n.strip()]
+    seen: set[str] = set()
+    users: list[PaperlessUser] = []
+    for name in names:
+        if not _USER_NAME_RE.match(name):
+            errors.append(f"PAPERLESS_USERS: {name!r} may only contain letters, digits and underscores.")
+            continue
+        if name.upper() in seen:
+            errors.append(f"PAPERLESS_USERS lists {name!r} more than once (names are case-insensitive).")
+            continue
+        seen.add(name.upper())
+        token = env.get(f"PAPERLESS_API_TOKEN_{name.upper()}", "").strip()
+        if not token:
+            errors.append(f"PAPERLESS_API_TOKEN_{name.upper()} is required for user {name!r}.")
+            continue
+        users.append(
+            PaperlessUser(name, token, env.get(f"AI_OCR_API_KEY_{name.upper()}", "").strip() or None)
+        )
+    for key in sorted(env):
+        for prefix in ("PAPERLESS_API_TOKEN_", "AI_OCR_API_KEY_"):
+            if key.startswith(prefix) and env[key].strip() and key[len(prefix) :] not in seen:
+                errors.append(f"{key} is set but {key[len(prefix) :]} isn't in PAPERLESS_USERS (typo?).")
+    if not users and not errors:
+        errors.append("PAPERLESS_USERS is set but lists no users.")
+    return users, errors
+
+
+def use_user(user: PaperlessUser) -> None:
+    """Make ``user`` the account every paperless call and LLM call acts as.
+
+    Swaps the SESSION token and clears everything that depends on who is
+    asking: tag IDs (a different account may see different tags), the cached
+    LLM client (own key) and the AI outage state.
+    """
+    global CURRENT_USER, AI_HEALTH, _AI_CLIENT
+    CURRENT_USER = user
+    AI_HEALTH = user.health
+    _AI_CLIENT = None
+    SESSION.headers["Authorization"] = f"Token {user.token}"
+    _TAG_ID_CACHE.clear()
+
+
 def notify_ai_down(doc_id: int) -> None:
     """Post the one-time "AI backend unreachable" note on a held AI document.
 
@@ -1051,7 +1149,8 @@ def notify_ai_down(doc_id: int) -> None:
     """
     minutes = max(1, round(AI_PROBE_MAX_DELAY / 60))
     note = (
-        f"paperless-paddle-ocr: cannot reach the AI OCR backend ({describe_ai_backend()}) "
+        f"paperless-paddle-ocr: cannot reach the AI OCR backend ({describe_ai_backend()}"
+        f"{f', user {CURRENT_USER.name}' if CURRENT_USER and CURRENT_USER.name else ''}) "
         f"for {AI_HEALTH.outage_seconds() / 60:.0f}+ minutes. Documents tagged "
         f"'{ai_tag_name()}' are on hold and stay tagged; 'to_ocr'-style documents are processed normally. "
         f"The worker retries every {minutes} minute(s) and on every run, but please check the AI "
@@ -1091,7 +1190,9 @@ def ai_gate(docs: list[dict]) -> bool:
     return True
 
 
-def probe_ai_backend(client: vision_llm.VisionLLMClient | None = None) -> bool:
+def probe_ai_backend(
+    client: vision_llm.VisionLLMClient | None = None, health: AIHealth | None = None, label: str = ""
+) -> bool:
     """Probe the vision LLM until it answers or the worker stops; True once connected.
 
     Retries forever with a 5s -> 60s backoff, logging every outcome. It never
@@ -1099,7 +1200,8 @@ def probe_ai_backend(client: vision_llm.VisionLLMClient | None = None) -> bool:
     while the backend is down (see process_document).
     """
     client = client or vision_llm.VisionLLMClient(ai_settings(), sleep=_interruptible_sleep)
-    backend = describe_ai_backend()
+    health = health or AI_HEALTH
+    backend = describe_ai_backend() + (f" (user {label})" if label else "")
     delay = 5.0
     attempt = 0
     while not SHUTDOWN.is_set():
@@ -1109,7 +1211,7 @@ def probe_ai_backend(client: vision_llm.VisionLLMClient | None = None) -> bool:
         except ShutdownRequested:
             return False
         except vision_llm.LLMError as exc:
-            AI_HEALTH.mark_down()
+            health.mark_down()
             kind = (
                 "unreachable" if isinstance(exc, vision_llm.LLMUnavailableError) else "rejected the test page"
             )
@@ -1125,19 +1227,28 @@ def probe_ai_backend(client: vision_llm.VisionLLMClient | None = None) -> bool:
                 return False
             delay = min(delay * 2, AI_PROBE_MAX_DELAY)
             continue
-        AI_HEALTH.mark_up()
+        health.mark_up()
         logger.info("AI OCR: connected to %s (test page answered in %.1fs)", backend, took)
         return True
     return False
 
 
-def start_ai_probe() -> threading.Thread | None:
-    """Run probe_ai_backend in a daemon thread when AI OCR and its startup check are on."""
+def start_ai_probe(users: list[PaperlessUser] | None = None) -> list[threading.Thread]:
+    """Probe the LLM once per user (own key) in daemon threads, when AI OCR and its startup check are on."""
     if not (ai_enabled() and Config.AI_OCR_STARTUP_CHECK):
-        return None
-    thread = threading.Thread(target=probe_ai_backend, name="ai-probe", daemon=True)
-    thread.start()
-    return thread
+        return []
+    threads = []
+    for user in users or USERS or [CURRENT_USER or PaperlessUser("", "", None, AI_HEALTH)]:
+        client = vision_llm.VisionLLMClient(ai_settings(user), sleep=_interruptible_sleep)
+        thread = threading.Thread(
+            target=probe_ai_backend,
+            args=(client, user.health, user.name),
+            name=f"ai-probe-{user.label}",
+            daemon=True,
+        )
+        thread.start()
+        threads.append(thread)
+    return threads
 
 
 def ai_recognizer():
@@ -1662,8 +1773,13 @@ def wait_for_paperless() -> None:
                 logger.info("Paperless API is ready.")
                 return
             if resp.status_code in (401, 403):
+                who = (
+                    f"the token for user {CURRENT_USER.name!r}"
+                    if CURRENT_USER and CURRENT_USER.name
+                    else "PAPERLESS_API_TOKEN"
+                )
                 raise RuntimeError(
-                    f"Paperless rejected PAPERLESS_API_TOKEN (HTTP {resp.status_code}). "
+                    f"Paperless rejected {who} (HTTP {resp.status_code}). "
                     "Check the token (paperless: Settings -> My Profile -> API Token)."
                 )
         except requests.RequestException:
@@ -2808,9 +2924,13 @@ def validate_ai_config() -> list[str]:
             return [f"{', '.join(stray)} set but AI_OCR_PROVIDER isn't; set it to enable AI OCR."]
         return []
 
-    errors = vision_llm.endpoint_problems(
-        Config.AI_OCR_PROVIDER, Config.AI_OCR_BASE_URL, Config.AI_OCR_MODEL, Config.AI_OCR_API_KEY
-    )
+    errors: list[str] = []
+    for key in {ai_api_key(u) for u in USERS} or {Config.AI_OCR_API_KEY}:
+        for problem in vision_llm.endpoint_problems(
+            Config.AI_OCR_PROVIDER, Config.AI_OCR_BASE_URL, Config.AI_OCR_MODEL, key
+        ):
+            if problem not in errors:
+                errors.append(problem)
     if not Config.PAPERLESS_AI_INPUT_TAG:
         errors.append("PAPERLESS_AI_INPUT_TAG must not be empty when AI OCR is enabled.")
     if not Config.PAPERLESS_INPUT_TAG:
@@ -2938,6 +3058,74 @@ def ensure_model_tags_exist() -> None:
     resolve_ai_tag_id()
 
 
+def required_tag_names() -> list[str]:
+    """Every tag name the worker reads or writes (shared by all users)."""
+    names = [
+        *input_tag_names(),
+        Config.PAPERLESS_PROCESSING_TAG,
+        Config.PAPERLESS_PROCESSED_TAG,
+        Config.PAPERLESS_OUTPUT_TAG,
+        Config.PAPERLESS_ERROR_TAG,
+        *get_tag_models(),
+    ]
+    return sorted({n for n in names if n})
+
+
+def warn_invisible_tags(user: PaperlessUser) -> list[str]:
+    """Warn about shared tags the current user's token can't see; returns their names.
+
+    Tags are meant to be created once by an admin and shared with every
+    user. A tag a user can't see would be silently re-created under their own
+    account by get_or_create_tag_id, splitting the queue, so say so at startup.
+    """
+    missing = []
+    for name in required_tag_names():
+        resp = SESSION.get(f"{Config.PAPERLESS_BASE_URL}/api/tags/", params={"name__iexact": name})
+        resp.raise_for_status()
+        if not _json_dict(resp, f"tag lookup for {name!r}").get("results"):
+            missing.append(name)
+    if missing:
+        logger.warning(
+            "User %s can't see tag(s) %s. Create them once as an admin and share them with every user "
+            "(View/Change); otherwise each user ends up with a private copy.",
+            user.label,
+            ", ".join(missing),
+        )
+    return missing
+
+
+def run_users(users: list[PaperlessUser] | None = None) -> None:
+    """One polling run for every user, one after another.
+
+    A single user behaves exactly like run_once(). With several, a failure
+    for one user (revoked token, paperless error) is logged and the others
+    still run; the run then fails so oneshot mode exits non-zero.
+    OCREngineUnavailableError and ShutdownRequested stop everyone: they are
+    about the shared engine or the process, not one account.
+    """
+    users = users or USERS
+    if len(users) <= 1:
+        if users:
+            use_user(users[0])
+        run_once()
+        return
+    failed: list[str] = []
+    for user in users:
+        if SHUTDOWN.is_set():
+            raise ShutdownRequested
+        logger.info("--- User %s ---", user.label)
+        use_user(user)
+        try:
+            run_once()
+        except (OCREngineUnavailableError, ShutdownRequested):
+            raise
+        except Exception as exc:  # noqa: BLE001 - one user's failure must not starve the others
+            logger.error("Run failed for user %s: %s", user.label, exc, exc_info=True)
+            failed.append(user.label)
+    if failed:
+        raise RuntimeError(f"Run failed for user(s): {', '.join(failed)}")
+
+
 def run_once() -> None:
     """One polling run: recover stale claims, then OCR every queued document.
 
@@ -2986,11 +3174,14 @@ def run_once() -> None:
 
 
 def main() -> None:
+    global USERS
     errors = list(CONFIG_ERRORS)
+    USERS, user_errors = build_users()
+    errors.extend(user_errors)
     if not Config.PAPERLESS_BASE_URL:
         errors.append("PAPERLESS_BASE_URL is required.")
-    if not Config.PAPERLESS_API_TOKEN:
-        errors.append("PAPERLESS_API_TOKEN is required.")
+    if not USERS and not user_errors:
+        errors.append("PAPERLESS_API_TOKEN is required (or list users in PAPERLESS_USERS).")
     errors.extend(validate_runtime_config())
     errors.extend(validate_ai_config())
     for check in (validate_trigger_config, validate_ocr_model_config):
@@ -3004,6 +3195,13 @@ def main() -> None:
 
     logger.info("=== Configuration ===")
     logger.info("PAPERLESS_BASE_URL     : %s", Config.PAPERLESS_BASE_URL)
+    if len(USERS) > 1 or (USERS and USERS[0].name):
+        for user in USERS:
+            logger.info(
+                "PAPERLESS USER         : %s (token set, AI key %s)",
+                user.label,
+                "own" if user.ai_key else "shared" if Config.AI_OCR_API_KEY else "(none)",
+            )
     logger.info("PAPERLESS_INPUT_TAG    : %s", Config.PAPERLESS_INPUT_TAG or "(none - process all)")
     logger.info("PAPERLESS_OUTPUT_TAG   : %s", Config.PAPERLESS_OUTPUT_TAG or "(none)")
     logger.info("PAPERLESS_PROCESSING_TAG: %s", Config.PAPERLESS_PROCESSING_TAG)
@@ -3088,9 +3286,14 @@ def main() -> None:
         start_health_server()
         prune_results_cache()
         preload_custom_ocr_engine()
-        start_ai_probe()
-        wait_for_paperless()
-        ensure_model_tags_exist()
+        start_ai_probe(USERS)
+        for index, user in enumerate(USERS):
+            use_user(user)
+            wait_for_paperless()
+            if index == 0:
+                ensure_model_tags_exist()
+            else:
+                warn_invisible_tags(user)
 
         while True:
             # A stop requested during the slow startup steps (model
@@ -3101,7 +3304,7 @@ def main() -> None:
             run_failed = False
             try:
                 logger.info("=== Starting OCR run ===")
-                run_once()
+                run_users()
                 logger.info("=== Run completed ===")
             except Exception as exc:  # noqa: BLE001 - keep the daemon alive
                 logger.error("Run failed: %s", exc, exc_info=True)

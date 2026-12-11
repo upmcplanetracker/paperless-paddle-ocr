@@ -216,6 +216,12 @@ is only reachable from a network you fully trust, you can opt out with
    the tag during consumption (a mail rule or another workflow), add a second
    **Document Added** trigger with the same tag filter. Model tags from
    `OCR_TAG_MODELS` don't need their own trigger.
+
+   **With [AI OCR](#ai-ocr-vision-llm) on**, also add a **Document Updated**
+   trigger (and a **Document Added** one, if consumption can apply it) with
+   *Has these tag(s)* set to `to_ocr_ai` (`PAPERLESS_AI_INPUT_TAG`). A
+   trigger matches its own tag, so without it AI-tagged documents wait for
+   the fallback poll. Both triggers can share the one Webhook action below.
 2. **Actions**: add a **Webhook** action:
 
    | Field | Value |
@@ -484,9 +490,25 @@ any unusable backend, holds the documents.
 
 Both queue tags are removed when the document finishes, so the AI tag can't
 re-trigger itself. To have the AI tag applied automatically, use a paperless
-workflow; for the [webhook trigger](#webhook-trigger), add a second workflow
-whose trigger matches `to_ocr_ai`, since a workflow trigger matches one exact
-tag (polling needs nothing extra).
+workflow. With the [webhook trigger](#webhook-trigger), the workflow needs a
+trigger for `to_ocr_ai` as well as `to_ocr`, or AI-tagged documents wait for
+the fallback poll (polling needs nothing extra).
+
+### Re-running a document the other way
+
+Every route OCRs the file fresh: cached text is kept per engine, model and
+prompt, so neither route reuses the other's result. If the second route
+finds no text, the document keeps its current content.
+
+| Done with | To redo with | Do this |
+|---|---|---|
+| PaddleOCR (`to_ocr`) | The LLM | Add `to_ocr_ai`. Nothing to remove: the AI tag picks up documents already done |
+| The LLM (`to_ocr_ai`) | PaddleOCR | Remove the **processed tag** (`paddle_processed`) and add `to_ocr`. Removing only `ocr_done` isn't enough: `to_ocr` skips documents with the processed tag |
+| Either | The same route again | Same as above: `to_ocr_ai` alone, or `to_ocr` after removing `paddle_processed` |
+
+With [one done tag](#one-done-tag-instead-of-two) (`PAPERLESS_OUTPUT_TAG` and
+`PAPERLESS_PROCESSED_TAG` both `ocr_done`), removing `ocr_done` is the same
+thing. With `PAPERLESS_REPROCESS=true`, `to_ocr` alone is enough.
 
 ### Failures
 

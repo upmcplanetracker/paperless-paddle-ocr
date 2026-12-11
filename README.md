@@ -100,6 +100,10 @@ The full reference is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 Each run claims documents carrying the input tag, downloads them, renders PDF
 pages with PyMuPDF, runs PaddleOCR, and `PATCH`es the text back into the
 document's `content`. Tags are updated to mark the document done or failed.
+To redo a document with the other engine, see
+[Re-running a document the other way](docs/CONFIGURATION.md#re-running-a-document-the-other-way)
+(PaddleOCR → AI: add `to_ocr_ai`; AI → PaddleOCR: remove `paddle_processed`, add `to_ocr`).
+With the webhook trigger, add a workflow trigger for `to_ocr_ai` too.
 Step-by-step detail is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#run-flow).
 
 ## Limitations

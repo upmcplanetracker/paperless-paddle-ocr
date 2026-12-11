@@ -66,6 +66,9 @@ container restarts, compose/Quadlet environment):
 - A document shared view-only with a listed user is skipped at info level instead
   of logging a claim error every run.
 - `AI_OCR_API_KEY_<NAME>` set while AI OCR is off is a config error, not ignored.
+- Docs: how to re-run a document with the other engine (AI → PaddleOCR needs the
+  processed tag removed, not just `ocr_done`), and the webhook setup now says to add a
+  workflow trigger for `to_ocr_ai`, or AI-tagged documents wait for the fallback poll.
 - **docker-compose.yml: multi-user mode could never start**, because compose always
   set `PAPERLESS_API_TOKEN=changeme`; and `AI_OCR_API_KEY`, `PAPERLESS_WEBHOOK_TOKEN`
   and per-user tokens put in `.env` never reached the container (`.env` was only used

@@ -39,7 +39,7 @@ document, or when you want PaddleOCR's accuracy on scans or non-Latin scripts.
 git clone https://github.com/upmcplanetracker/paperless-paddle-ocr.git
 cd paperless-paddle-ocr
 cp .env.example .env
-# set PAPERLESS_API_TOKEN in .env
+# set PAPERLESS_API_TOKEN in .env (or PAPERLESS_USERS + per-user tokens)
 # set PAPERLESS_BASE_URL in docker-compose.yml
 
 docker compose up -d
@@ -77,7 +77,7 @@ reported, not silently ignored). The ones you'll most likely touch:
 | Variable | Default | What it does |
 |---|---|---|
 | `PAPERLESS_BASE_URL` | *(required)* | Your paperless-ngx URL |
-| `PAPERLESS_API_TOKEN` | *(required)* | Paperless API token |
+| `PAPERLESS_API_TOKEN` | *(required)* | Paperless API token ([several users](docs/CONFIGURATION.md#multiple-users): `PAPERLESS_USERS` instead) |
 | `PAPERLESS_INPUT_TAG` | *(all docs)* | Only OCR documents with this tag |
 | `PAPERLESS_OUTPUT_TAG` | *(none)* | Tag added after a successful OCR |
 | `PAPERLESS_ERROR_TAG` | *(none)* | Tag added when OCR fails |

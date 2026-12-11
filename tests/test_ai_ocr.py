@@ -271,7 +271,72 @@ def test_outage_note_is_posted_once_after_the_delay(monkeypatch, doc_env):
     url = post.call_args.args[0]
     assert url.endswith("/api/documents/1/notes/")
     note = post.call_args.kwargs["json"]["note"]
-    assert "check the AI server manually" in note and "retries every 1 minute" in note
+    assert "check the AI server manually" in note and "start of every run" in note
+    # Names the configured tags, not a hard-coded 'to_ocr'.
+    assert "'to_ocr_ai' are on hold" in note and "'to_ocr' documents are processed" in note
+
+
+def test_outage_note_is_not_reposted_after_a_restart(monkeypatch, doc_env, tmp_path):
+    marker = tmp_path / "ai-outage-noted"
+    clock = [1000.0]
+    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: clock[0])
+    first = ocr_worker.AIHealth(marker)
+    first.mark_down()
+    clock[0] += 200
+    assert first.claim_notice() is True and marker.exists()
+
+    restarted = ocr_worker.AIHealth(marker)  # same outage, new process
+    restarted.mark_down()
+    clock[0] += 200
+    assert restarted.claim_notice() is False
+
+    restarted.mark_up()  # recovery clears it for the next outage
+    assert not marker.exists()
+    restarted.mark_down()
+    clock[0] += 200
+    assert restarted.claim_notice() is True
+
+
+def test_failed_note_clears_the_marker(monkeypatch, doc_env, tmp_path):
+    marker = tmp_path / "m"
+    health = ocr_worker.AIHealth(marker)
+    health.mark_down()
+    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: health.down_since + 500)
+    assert health.claim_notice()
+    health.release_notice()
+    assert not marker.exists() and health.claim_notice()
+
+
+def test_note_goes_on_the_document_that_was_held(monkeypatch, doc_env):
+    """AI dies on doc 2 after doc 1 succeeded: the note belongs on doc 2."""
+    docs = [{"id": 1, "title": "a", "tags": [AI]}, {"id": 2, "title": "b", "tags": [AI]}]
+    monkeypatch.setattr(ocr_worker, "recover_stale_claims", lambda: None)
+    monkeypatch.setattr(ocr_worker, "fetch_candidate_documents", lambda: docs)
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_NOTIFY_AFTER", 1)
+    ocr_worker.AI_HEALTH.down_since = None
+    calls = iter([None, ocr_worker.AIBackendUnavailableError("down")])
+
+    def process(doc):
+        outcome = next(calls)
+        if outcome:
+            ocr_worker.AI_HEALTH.down_since = 0.0  # down long enough already
+            raise outcome
+
+    monkeypatch.setattr(ocr_worker, "process_document", process)
+    noted = []
+    monkeypatch.setattr(ocr_worker, "notify_ai_down", noted.append)
+    ocr_worker.run_once()
+    assert noted == [2]
+
+
+def test_successful_ai_document_clears_a_stale_outage(monkeypatch, doc_env, tmp_path):
+    marker = tmp_path / "m"
+    marker.touch()
+    monkeypatch.setattr(ocr_worker, "AI_HEALTH", ocr_worker.AIHealth(marker))
+    ocr_worker.AI_HEALTH.mark_down()
+    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "text")
+    ocr_worker.process_document({"id": 9, "title": "t", "tags": [AI]})
+    assert not ocr_worker.AI_HEALTH.down and not marker.exists()
 
 
 def test_a_new_outage_after_recovery_gets_a_new_note(monkeypatch, doc_env):
@@ -632,3 +697,19 @@ def test_client_probe_sends_a_real_request(ai_on):
     client = vision_llm.VisionLLMClient(ocr_worker.ai_settings(), session=session)
     assert client.probe() >= 0
     assert session.post.call_count == 1
+
+
+def test_view_only_document_is_skipped_quietly(monkeypatch, doc_env, caplog):
+    """Multi-user: a doc shared view-only can't be claimed; that's not an error."""
+    import requests
+
+    _, patch_mock, calls = doc_env
+    forbidden = _response({})
+    forbidden.status_code = 403
+    forbidden.raise_for_status.side_effect = requests.HTTPError("403", response=forbidden)
+    patch_mock.return_value = forbidden
+    caplog.set_level("INFO", logger=ocr_worker.logger.name)
+    ocr_worker.process_document({"id": 3, "title": "shared", "tags": [AI]})
+    assert calls == []  # never OCR'd
+    assert "may view but not change" in caplog.text
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]

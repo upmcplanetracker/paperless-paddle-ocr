@@ -29,6 +29,51 @@ and this project uses [Semantic Versioning](https://semver.org/).
   [AI OCR](docs/CONFIGURATION.md#ai-ocr-vision-llm).
 
 ### Fixed
+Boundary audit of AI OCR and multi-user mode (LLM responses, startup,
+container restarts, compose/Quadlet environment):
+
+- **A missing LLM answer is no longer saved as a blank page.** An OpenAI-style
+  `content: null` (no refusal), an Anthropic reply without a text block or an
+  Ollama `done: false` returned `""`, so the document was marked done with its
+  text silently lost. These now fail the page (error tag); a real blank page is
+  still `[[NO_TEXT]]` or an empty string.
+- **A misconfigured LLM URL holds the queue instead of error-tagging it.** A
+  200 whose body is neither an answer nor an error (the URL speaks another API),
+  a `405`, or a redirect failed every AI document one by one; they are now
+  "backend unavailable" and the documents stay queued.
+- **Redirects from the LLM server are not followed.** requests turned the POST
+  into a GET and forwarded `x-api-key` / `api-key` to the new host (it only
+  strips `Authorization`). Set `AI_OCR_BASE_URL` to the final address.
+- A connection dropped mid-answer (`ChunkedEncodingError`) is retried like a
+  refused connection.
+- **The AI outage note is posted once per outage, not once per restart.** The
+  "posted" flag is also kept as a marker file in `OCR_CACHE_DIR`, cleared when
+  the backend answers. The note goes on the document that was actually held
+  (not the run's first AI document, which may already be done), names the
+  configured tags instead of a hard-coded `to_ocr`, and no longer claims a
+  once-a-minute retry the worker doesn't do.
+- The startup AI probe runs once per distinct API key instead of once per user,
+  so users on the shared key don't each send a (billed) test page.
+- **One user's rejected token no longer stops every user.** In multi-user mode a
+  401/403 at startup exited the worker, and the restart policy looped it forever;
+  the user is now logged and skipped (and retried every run), and startup fails
+  only if every token is rejected. Missing tags are created by the first accepted
+  user; tag-visibility and tag-setup errors at startup are logged, not fatal.
+- **A tag name visible twice (shared + private copy) resolves to the same ID on
+  every run** (the lower one, with a one-time warning). Picking whichever the API
+  listed first could claim a document under one ID and fail to release it under
+  the other.
+- A document shared view-only with a listed user is skipped at info level instead
+  of logging a claim error every run.
+- `AI_OCR_API_KEY_<NAME>` set while AI OCR is off is a config error, not ignored.
+- **docker-compose.yml: multi-user mode could never start**, because compose always
+  set `PAPERLESS_API_TOKEN=changeme`; and `AI_OCR_API_KEY`, `PAPERLESS_WEBHOOK_TOKEN`
+  and per-user tokens put in `.env` never reached the container (`.env` was only used
+  for interpolation). Compose now loads `.env` with `env_file` (optional, Compose
+  v2.24+) and no longer forces a token. `.env.example` and the Quadlet env file
+  example list the multi-user variables; the Quadlet no longer shows tokens as
+  `Environment=` lines.
+
 Audit of every external boundary (environment, paperless API, files,
 container stop/restart) for silent data loss, crashes and repeated work.
 

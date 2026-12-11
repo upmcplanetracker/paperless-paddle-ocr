@@ -20,8 +20,8 @@ Description=paperless-ngx PaddleOCR worker
 Image=ghcr.io/upmcplanetracker/paperless-paddle-ocr:latest
 ContainerName=paperless-paddle-ocr
 
-# PAPERLESS_BASE_URL and PAPERLESS_API_TOKEN live here (a relative path is
-# resolved next to this file).
+# PAPERLESS_BASE_URL, the token(s) and any API keys live here (a relative path
+# is resolved next to this file). Multi-user tokens go there too.
 EnvironmentFile=paperless-paddle-ocr.env
 
 # --- Tagging / workflow ----------------------------------------------------
@@ -83,14 +83,13 @@ Environment=OCR_CACHE_DIR=/app/.paddle_cache
 # Environment=AI_OCR_MODEL=qwen2.5vl:7b
 # Environment=AI_OCR_TIMEOUT=300
 # Environment=AI_OCR_MAX_PAGES=100
-# Multi-user (instead of PAPERLESS_API_TOKEN):
-# Environment=PAPERLESS_USERS=alice,bob
-# Environment=PAPERLESS_API_TOKEN_ALICE=
-# Environment=PAPERLESS_API_TOKEN_BOB=
-# Environment=AI_OCR_API_KEY_BOB=
 # Environment=AI_OCR_NOTIFY_AFTER=120
 # Environment=AI_OCR_STARTUP_CHECK=true
 # Environment=PAPERLESS_AI_INPUT_TAG=to_ocr_ai
+
+# --- Optional: several paperless users -----------------------------------------
+# PAPERLESS_USERS, PAPERLESS_API_TOKEN_<NAME> and AI_OCR_API_KEY_<NAME> go in
+# the env file (they are secrets). See docs/CONFIGURATION.md#multiple-users.
 
 Environment=TZ=UTC
 Environment=LOG_LEVEL=INFO

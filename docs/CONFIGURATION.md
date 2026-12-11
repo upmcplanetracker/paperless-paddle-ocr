@@ -2,7 +2,9 @@
 
 All configuration is via environment variables — there are no config files.
 Set these in `docker-compose.yml`, the [Podman Quadlet](#podman-quadlet-rootless),
-a `docker run -e ...`, or your `.env` file (compose only).
+a `docker run -e ...`, or your `.env` file (compose loads it into the
+container; a variable set under `environment:` in the compose file wins over
+`.env`). Tokens and API keys belong in `.env` or the Quadlet env file.
 
 Every value is checked at startup and all problems are logged together
 before the worker exits, so a typo can't quietly change behaviour:
@@ -23,7 +25,7 @@ before the worker exits, so a typo can't quietly change behaviour:
 | Variable | Default | Description |
 |---|---|---|
 | `PAPERLESS_BASE_URL` | *(required)* | Base URL of your paperless-ngx instance, starting with `http://` or `https://` |
-| `PAPERLESS_API_TOKEN` | *(required, unless `PAPERLESS_USERS` is set)* | API token (Settings → My Profile → API Token in paperless-ngx). If paperless rejects it (401/403) the worker exits at startup with that error instead of waiting out `PAPERLESS_STARTUP_TIMEOUT` |
+| `PAPERLESS_API_TOKEN` | *(required, unless `PAPERLESS_USERS` is set)* | API token (Settings → My Profile → API Token in paperless-ngx). If paperless rejects it (401/403) the worker exits at startup with that error instead of waiting out `PAPERLESS_STARTUP_TIMEOUT` (with `PAPERLESS_USERS`, only when every user's token is rejected) |
 | `PAPERLESS_VERIFY_SSL` | `true` | Set `false` to skip TLS cert verification (e.g. self-signed certs) |
 | `PAPERLESS_HTTP_TIMEOUT` | `300` | Read timeout in seconds for every paperless API call (connect timeout is fixed at 10s). Raise it if paperless is slow to accept very large content updates |
 | `PAPERLESS_DOWNLOAD_ORIGINAL` | `false` | OCR the originally uploaded file (`/download/?original=true`) instead of the archived PDF paperless made from it. The archived PDF is the default because paperless also creates one for types the worker can't read itself (Office documents, e-mails); with `true` those are skipped as unsupported |
@@ -32,13 +34,16 @@ before the worker exits, so a typo can't quietly change behaviour:
 
 By default the worker acts as one paperless user (`PAPERLESS_API_TOKEN`) and
 only sees the documents that user may view and change. To OCR for several
-users with one worker, list them and give each their own token:
+users with one worker, list them and give each their own token. These are
+secrets, so put them in `.env` (compose) or the Quadlet env file, not in
+`docker-compose.yml` or the `.container` file, and don't set
+`PAPERLESS_API_TOKEN` as well:
 
-```yaml
-PAPERLESS_USERS: "alice,bob"
-PAPERLESS_API_TOKEN_ALICE: "..."
-PAPERLESS_API_TOKEN_BOB: "..."
-AI_OCR_API_KEY_BOB: "..."   # optional: bob's own LLM key (alice uses AI_OCR_API_KEY)
+```bash
+PAPERLESS_USERS=alice,bob
+PAPERLESS_API_TOKEN_ALICE=...
+PAPERLESS_API_TOKEN_BOB=...
+AI_OCR_API_KEY_BOB=...   # optional: bob's own LLM key (alice uses AI_OCR_API_KEY)
 ```
 
 | Variable | Description |
@@ -57,15 +62,27 @@ are never logged, and the LLM client never sees a paperless token. In multi-user
 
 Unlisted variables are errors, not ignored: a `PAPERLESS_API_TOKEN_<NAME>` or
 `AI_OCR_API_KEY_<NAME>` whose name isn't in `PAPERLESS_USERS` stops startup,
-which catches typos. Startup checks every token.
+which catches typos, and so does an `AI_OCR_API_KEY_<NAME>` while AI OCR is
+off. Startup checks every token: a rejected one is logged
+(`User bob is skipped until it's fixed`) and the other users start normally,
+since exiting would put the container in a restart loop and stop everyone.
+That user's pass fails, and is logged, on every run until the token is
+fixed. Startup only fails if every token is rejected.
+
+A document shared with a user **view-only** is skipped for that user
+(`may view but not change it`, an info line); its owner, or another listed
+user who may change it, processes it.
 
 **Tags are shared.** All users use the same tag names (`to_ocr`, `to_ocr_ai`,
 `ocr_done`, the processing, processed and error tags, and any model tags).
 Create them **once as an admin** and give every user View/Change access (or
 make them public), because a tag a user can't see would otherwise be
-re-created under that user's account and split the queue. The first user's
-token creates any that are missing at startup; later users only get a warning
-(`User bob can't see tag(s) ...`). An admin or superuser token sees every
+re-created under that user's account and split the queue. The first accepted
+user's token creates any that are missing at startup; later users only get a
+warning (`User bob can't see tag(s) ...`). If a user can see two tags with the
+same name (a shared one and a private copy), the worker always uses the one
+with the lower ID and logs `Tag 'to_ocr' exists 2 times ...` once: delete or
+rename the extra copy. An admin or superuser token sees every
 document, so don't list one alongside regular users unless you want it to OCR
 other people's queued documents too.
 
@@ -406,8 +423,8 @@ nothing and the worker behaves as before.
 | `AI_OCR_NUM_CTX` | `8192` | `ollama` only: context window requested per page (an image takes thousands of tokens of it). `0` leaves it to the server |
 | `AI_OCR_AZURE_API_VERSION` | `2024-10-21` | `azure` only: the `api-version` query parameter |
 | `AI_OCR_VERIFY_SSL` | `true` | `false` for a self-signed certificate on your own server |
-| `AI_OCR_NOTIFY_AFTER` | `120` | Seconds the LLM must stay unreachable before ONE note is posted on a held AI document in paperless; `0` = never |
-| `AI_OCR_STARTUP_CHECK` | `true` | At startup, a background thread sends a blank test page to the LLM and logs `AI OCR: connected to …` or `NOT connected … Retrying in Ns` (5s doubling to 60s) until it answers. Never blocks the worker; AI-tagged documents wait while it is down. `false` skips the call (e.g. to avoid a paid request on every restart) |
+| `AI_OCR_NOTIFY_AFTER` | `120` | Seconds the LLM must stay unreachable before ONE note is posted on a held AI document in paperless; `0` = never. Not repeated after a container restart during the same outage |
+| `AI_OCR_STARTUP_CHECK` | `true` | At startup, a background thread sends a blank test page to the LLM and logs `AI OCR: connected to …` or `NOT connected … Retrying in Ns` (5s doubling to 60s) until it answers. Never blocks the worker; AI-tagged documents wait while it is down. With several users, one test page per distinct API key (users on the shared key share one). `false` skips the call (e.g. to avoid a paid request on every restart) |
 
 ### Providers
 
@@ -474,24 +491,30 @@ tag (polling needs nothing extra).
 ### Failures
 
 - **The page was rejected** (bad request, unreadable image, a refusal, a
-  timeout, an answer cut off by `AI_OCR_MAX_TOKENS`): the document gets the
-  error tag, like any OCR failure.
+  timeout, an answer cut off by `AI_OCR_MAX_TOKENS`, an answer with no text
+  at all): the document gets the error tag, like any OCR failure. A missing
+  answer is never saved as a blank page; a truly blank page is the model
+  answering `[[NO_TEXT]]` (or an empty string).
 - **The server can't be used** (connection refused, bad key, no credit,
-  unknown model, wrong URL, a text-only model, still rate-limited or down
-  after the retries): not the document's fault, so it keeps its tags and is
-  **held**. The worker never crashes over this: documents tagged `to_ocr` keep
+  unknown model, wrong URL, a redirect, a URL that answers but speaks a
+  different API than `AI_OCR_PROVIDER`, a text-only model, still
+  rate-limited or down after the retries): not the document's fault, so it
+  keeps its tags and is **held**. Redirects are not followed: fix
+  `AI_OCR_BASE_URL` to the final address (following one would resend your
+  API key to the new host). The worker never crashes over this: documents tagged `to_ocr` keep
   processing, and every run first sends one blank test page to the LLM and
   releases the held documents as soon as it answers. Pages already done are
   checkpointed, so a paid API isn't charged twice for them. Fix the setting
   and restart, or wait out the outage.
 - **One notice per outage.** Once the LLM has been unreachable for
   `AI_OCR_NOTIFY_AFTER` seconds (default 120), the worker posts a single note
-  on the first held document (visible in paperless under that document's
-  Notes) saying the AI is unreachable, that it retries every minute and on
-  every run, and that you should check the server manually. Paperless has no
+  on a held document (visible in paperless under that document's Notes)
+  saying the AI is unreachable, that it is tested again at the start of every
+  run, and that you should check the server manually. Paperless has no
   general notification API, so a document note is what the REST API can
-  create. No second note until the LLM has recovered and failed again; `0`
-  disables it. Needs the token's user to be allowed to add notes.
+  create. No second note until the LLM has recovered and failed again, even
+  across container restarts (a marker file in `OCR_CACHE_DIR` remembers it);
+  `0` disables it. Needs the token's user to be allowed to add notes.
 - A refusal or a chatty answer that the model doesn't mark as a refusal
   (`I can't read this`) is saved as the transcription: the worker can't tell
   it from text. Spot-check the first documents.
@@ -554,7 +577,7 @@ interruption, and still resumes from its checkpoint.
 |---|---|---|
 | `paperless-paddle-ocr.container` | `~/.config/containers/systemd/paperless-paddle-ocr.container` | The container: same environment, hardening, health check and stop timeout as compose |
 | `paperless-paddle-ocr-cache.volume` | `~/.config/containers/systemd/paperless-paddle-ocr-cache.volume` | Named volume for `OCR_CACHE_DIR` |
-| `paperless-paddle-ocr.env.example` | `~/.config/containers/systemd/paperless-paddle-ocr.env` (`chmod 600`) | `PAPERLESS_BASE_URL`, `PAPERLESS_API_TOKEN` and other secrets |
+| `paperless-paddle-ocr.env.example` | `~/.config/containers/systemd/paperless-paddle-ocr.env` (`chmod 600`) | `PAPERLESS_BASE_URL`, `PAPERLESS_API_TOKEN` (or `PAPERLESS_USERS` + per-user tokens) and other secrets |
 
 ```bash
 systemctl --user daemon-reload

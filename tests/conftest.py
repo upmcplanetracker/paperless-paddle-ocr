@@ -67,10 +67,16 @@ def _clear_ocr_results_cache():
     between each other (e.g. two tests using the same doc id/checksum)."""
     import ocr_worker
 
-    shutil.rmtree(ocr_worker.OCR_RESULTS_CACHE_DIR, ignore_errors=True)
+    def wipe():
+        shutil.rmtree(ocr_worker.OCR_RESULTS_CACHE_DIR, ignore_errors=True)
+        # AI outage-note markers live next to results/ and outlast a process.
+        for marker in ocr_worker.Config.OCR_CACHE_DIR.glob("ai-outage-noted*"):
+            marker.unlink(missing_ok=True)
+
+    wipe()
     ocr_worker.OCR_RESULTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     yield
-    shutil.rmtree(ocr_worker.OCR_RESULTS_CACHE_DIR, ignore_errors=True)
+    wipe()
 
 
 @pytest.fixture(autouse=True)

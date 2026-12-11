@@ -65,6 +65,8 @@ def _restore_user_state(monkeypatch):
     monkeypatch.setattr(ocr_worker, "CURRENT_USER", None)
     monkeypatch.setattr(ocr_worker, "USERS", [])
     ocr_worker._TAG_ID_CACHE.clear()
+    yield
+    ocr_worker.LOG_USER.set("")
 
 
 @pytest.fixture
@@ -203,3 +205,36 @@ def test_outage_note_names_the_user(monkeypatch, two_users):
     ocr_worker.AI_HEALTH.mark_down()
     ocr_worker.notify_ai_down(5)
     assert "user Bob" in post.call_args.kwargs["json"]["note"]
+
+
+def test_log_lines_carry_the_user_name_in_multi_user_mode(two_users, caplog):
+    import logging
+
+    caplog.set_level(logging.INFO, logger=ocr_worker.logger.name)
+    ocr_worker.use_user(two_users[1])
+    ocr_worker.logger.info("[DOC:%s] Starting processing: %s", 7, "x")
+    assert caplog.records[-1].getMessage() == "[Bob] [DOC:7] Starting processing: x"
+    ocr_worker.use_user(two_users[0])
+    ocr_worker.logger.info("hello")
+    assert caplog.records[-1].getMessage() == "[alice] hello"
+
+
+def test_single_user_logs_have_no_prefix(caplog):
+    import logging
+
+    caplog.set_level(logging.INFO, logger=ocr_worker.logger.name)
+    ocr_worker.use_user(ocr_worker.PaperlessUser("", "t"))
+    ocr_worker.logger.info("plain")
+    assert caplog.records[-1].getMessage() == "plain"
+
+
+def test_other_threads_are_not_labelled(two_users, caplog):
+    import logging
+    import threading
+
+    caplog.set_level(logging.INFO, logger=ocr_worker.logger.name)
+    ocr_worker.use_user(two_users[0])
+    t = threading.Thread(target=lambda: ocr_worker.logger.info("from thread"))
+    t.start()
+    t.join()
+    assert caplog.records[-1].getMessage() == "from thread"

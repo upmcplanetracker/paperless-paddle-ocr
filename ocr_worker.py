@@ -219,6 +219,7 @@ LOG_LEVEL           Python logging level (default: INFO)
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import fcntl
 import hashlib
 import hmac
@@ -484,6 +485,24 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger("paperless-paddle-ocr")
+
+# Name of the paperless user the worker thread is acting for ("" = single-user mode).
+# A ContextVar, not a global: probe and health threads start with the default, so
+# their lines (which name the user themselves where it matters) aren't mislabelled.
+LOG_USER: contextvars.ContextVar[str] = contextvars.ContextVar("log_user", default="")
+
+
+class UserPrefixFilter(logging.Filter):
+    """Prefix log messages with ``[user]`` while a named user's documents are processed."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        user = LOG_USER.get()
+        if user:
+            record.msg = f"[{user}] {record.msg}"
+        return True
+
+
+logger.addFilter(UserPrefixFilter())
 
 OCR_MIME_TYPES = {
     "application/pdf",
@@ -1134,6 +1153,7 @@ def use_user(user: PaperlessUser) -> None:
     """
     global CURRENT_USER, AI_HEALTH, _AI_CLIENT
     CURRENT_USER = user
+    LOG_USER.set(user.name)
     AI_HEALTH = user.health
     _AI_CLIENT = None
     SESSION.headers["Authorization"] = f"Token {user.token}"

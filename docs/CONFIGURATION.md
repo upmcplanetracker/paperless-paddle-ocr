@@ -53,7 +53,7 @@ only read and written with their own permissions. One user's AI outage
 doesn't hold the others, and a bad token for one user is logged and the rest
 still run (the run counts as failed, so `oneshot` exits 1). The LLM server,
 model, prompt and every other `AI_OCR_*` setting are shared. Tokens and keys
-are never logged, and the LLM client never sees a paperless token.
+are never logged, and the LLM client never sees a paperless token. In multi-user mode every log line from a user's pass is prefixed with their name, e.g. `[bob] [DOC:12] Starting processing: ...`; single-user logs are unchanged.
 
 Unlisted variables are errors, not ignored: a `PAPERLESS_API_TOKEN_<NAME>` or
 `AI_OCR_API_KEY_<NAME>` whose name isn't in `PAPERLESS_USERS` stops startup,

@@ -45,7 +45,8 @@ before the worker exits, so a typo can't quietly change behaviour:
 
 ### What happens to the tags
 
-The worker queues documents that have `PAPERLESS_INPUT_TAG` and don't have
+The worker queues documents that have `PAPERLESS_INPUT_TAG` (or, with
+[AI OCR](#ai-ocr-vision-llm) on, the AI tag) and don't have
 `PAPERLESS_PROCESSING_TAG` or (unless `PAPERLESS_REPROCESS=true`)
 `PAPERLESS_PROCESSED_TAG`. Every outcome leaves a document either done, out
 of the queue, or queued for a deliberate retry, so you don't need paperless
@@ -58,6 +59,7 @@ workflows that remove the input tag afterwards.
 | Stopped (`podman stop`, image update, reboot) | kept, retried | removed before exit | none; OCR resumes at the next page ([Stopping and restarts](#stopping-and-restarts)) |
 | Killed (OOM kill, crash, stop timeout exceeded) | kept, retried | released on the next poll | after `PAPERLESS_MAX_RECOVERIES`: error tag added, input tag removed. OCR resumes at the next page |
 | Conflicting model tags | removed | never applied | error tag added |
+| AI OCR: server unusable (can't connect, bad key, unknown model) | kept, retried | removed | none; the run stops and the next run retries ([AI OCR](#ai-ocr-vision-llm)) |
 | Unsupported file type (paperless records it as something other than a PDF/image, with no archived PDF) | removed | never applied | none |
 | Download isn't the document (e.g. a proxy or login page) | kept, retried | never applied | none; logged as an error |
 | OCR engine can't load (model download failed) | kept, retried | never applied | none; the run stops and the next run retries |
@@ -309,6 +311,134 @@ OCR TAG MODEL          : ppocr_ar -> PaddleOCR's PP-OCRv5 model for lang=ar (OCR
 OCR TAG MODEL          : ppocr_hi -> PP-OCRv5_server_det + devanagari_PP-OCRv5_mobile_rec
 [DOC:42] Using PP-OCRv5_server_det + arabic_PP-OCRv5_mobile_rec (tag ppocr_ar)
 ```
+
+## AI OCR (vision LLM)
+
+For handwriting, forms and anything PaddleOCR reads badly, tag the document
+with the **AI tag** (`to_ocr_ai`) instead of, or as well as, the regular
+input tag. Its pages are then transcribed by a vision-capable LLM, and the
+document finishes exactly like a PaddleOCR one: text written to `content`,
+input and processing tags removed, processed/output tags (`ocr_done`) added,
+error tag on failure.
+
+It is **off** until you set `AI_OCR_PROVIDER`. With it off, the AI tag means
+nothing and the worker behaves as before.
+
+> [!WARNING]
+> Every page of a tagged document is sent to the configured server as a JPEG.
+> For anything private, point it at a model you host (`ollama`, `litellm`,
+> `openai-compatible`). A hosted provider means a third party sees the
+> documents; for regulated data (medical, legal, financial) check that you
+> have the agreement the regulation requires first. The startup log and each
+> AI document's log line name the server the pages go to.
+
+### Settings
+
+| Variable | Default | Description |
+|---|---|---|
+| `AI_OCR_PROVIDER` | *(off)* | `ollama`, `litellm`, `openai-compatible`, `openai`, `azure`, `openrouter`, `huggingface`, `gemini` or `anthropic` (see below) |
+| `AI_OCR_MODEL` | *(required)* | Model name as the provider spells it (`qwen2.5vl:7b`, `anthropic/claude-sonnet-4.5`, ...). Must accept images. For `azure` this is the **deployment name** |
+| `AI_OCR_BASE_URL` | provider default | Required for `ollama`, `litellm`, `openai-compatible` and `azure`. Overrides the default for the others (e.g. an enterprise gateway) |
+| `AI_OCR_API_KEY` | *(none)* | Required for the hosted providers. Put it in the env file, not in the compose file or the Quadlet |
+| `PAPERLESS_AI_INPUT_TAG` | `to_ocr_ai` | The tag that routes a document to the LLM. Created in paperless at startup. Needs `PAPERLESS_INPUT_TAG` to be set too, and must differ from every other tag setting |
+| `AI_OCR_PROMPT` | built-in transcription prompt | System prompt. Changing it re-runs cached documents |
+| `AI_OCR_TIMEOUT` | `120` | Seconds to wait for one page. Local models on a CPU may need much more |
+| `AI_OCR_MAX_TOKENS` | `4096` | Cap on the answer length per page. A page that hits it **fails** instead of saving a half-transcription: raise it for dense pages |
+| `AI_OCR_TEMPERATURE` | provider default; `0` for the self-hosted presets | `0`-`2`. Leave unset for hosted providers unless you know the model accepts it |
+| `AI_OCR_RETRIES` | `2` | Retries for rate limits (`429`), server errors and dropped connections, with backoff (`Retry-After` is honoured, up to 60s) |
+| `AI_OCR_DPI` | `150` | PDF render resolution for the LLM. Pages are also scaled so the long edge is at most `AI_OCR_MAX_DIMENSION` |
+| `AI_OCR_MAX_DIMENSION` | `2000` | Pixels on the long edge of the JPEG sent; `0` sends the full render. Models downscale big images themselves, so more only costs upload time and tokens |
+| `AI_OCR_MAX_PAGES` | `100` | A document with more pages fails with the error tag before any page is sent (one LLM call per page); `0` = no limit |
+| `AI_OCR_NUM_CTX` | `8192` | `ollama` only: context window requested per page (an image takes thousands of tokens of it). `0` leaves it to the server |
+| `AI_OCR_AZURE_API_VERSION` | `2024-10-21` | `azure` only: the `api-version` query parameter |
+| `AI_OCR_VERIFY_SSL` | `true` | `false` for a self-signed certificate on your own server |
+
+### Providers
+
+Four wire formats cover everything, so adding most providers is a preset, not code.
+
+| `AI_OCR_PROVIDER` | Protocol | Default base URL | Key |
+|---|---|---|---|
+| `ollama` | Ollama native `/api/chat` | *(set `AI_OCR_BASE_URL`, e.g. `http://ollama:11434`; a trailing `/v1` is accepted)* | no |
+| `litellm` | OpenAI-compatible | *(set `AI_OCR_BASE_URL`, e.g. `http://litellm:4000/v1`)* | if your proxy has one |
+| `openai-compatible` | OpenAI-compatible | *(set `AI_OCR_BASE_URL`)* vLLM, LM Studio, llama.cpp server, Groq, Together... | optional |
+| `openai` | OpenAI-compatible | `https://api.openai.com/v1` | yes |
+| `azure` | Azure OpenAI deployment | *(set `AI_OCR_BASE_URL` to the resource, `https://<name>.openai.azure.com`)* | yes (`api-key`) |
+| `openrouter` | OpenAI-compatible | `https://openrouter.ai/api/v1` | yes |
+| `huggingface` | OpenAI-compatible | `https://router.huggingface.co/v1` | yes (HF token) |
+| `gemini` | OpenAI-compatible | `https://generativelanguage.googleapis.com/v1beta/openai` | yes |
+| `anthropic` | Anthropic Messages | `https://api.anthropic.com` | yes |
+
+```yaml
+# Local model through Ollama
+AI_OCR_PROVIDER: "ollama"
+AI_OCR_BASE_URL: "http://ollama:11434"
+AI_OCR_MODEL: "qwen2.5vl:7b"
+AI_OCR_TIMEOUT: "300"
+
+# Azure OpenAI (AI_OCR_API_KEY goes in the env file)
+AI_OCR_PROVIDER: "azure"
+AI_OCR_BASE_URL: "https://my-resource.openai.azure.com"
+AI_OCR_MODEL: "my-gpt4o-deployment"
+
+# Claude directly (AI_OCR_API_KEY goes in the env file)
+AI_OCR_PROVIDER: "anthropic"
+AI_OCR_MODEL: "<a Claude model name>"
+```
+
+Ollama notes: the `ollama` provider uses Ollama's native API so it can ask
+for a big enough context window per page (`AI_OCR_NUM_CTX`); through the
+OpenAI-style `/v1` an image can silently overflow the default window and
+come back empty or cut off. A different value than the loaded model uses
+makes Ollama reload it. Pick a model that actually reads images; a text-only
+model is reported at the first page. To keep using Ollama's `/v1` instead,
+use `openai-compatible`. Models behind LiteLLM (`litellm`) set `num_ctx` in
+the LiteLLM model entry.
+
+Azure notes: use the resource endpoint, not a full deployment URL. The
+deployment must be a vision-capable model (e.g. a GPT-4o family one). A
+`404 DeploymentNotFound` means the name in `AI_OCR_MODEL` is wrong and, like
+any unusable backend, leaves documents queued.
+
+### How documents are routed
+
+| Tags on the document | OCR |
+|---|---|
+| `to_ocr` | PaddleOCR |
+| `to_ocr_ai` | The LLM |
+| `to_ocr` + `to_ocr_ai` | The LLM. The AI tag is an explicit request, so it wins over the input tag and over [model tags](#choosing-a-model-per-document) |
+| `to_ocr_ai` + `ocr_done` / processed tag | The LLM again. Unlike the input tag, the AI tag also re-OCRs documents that are already done, so you can redo one PaddleOCR read badly |
+
+Both queue tags are removed when the document finishes, so the AI tag can't
+re-trigger itself. To have the AI tag applied automatically, use a paperless
+workflow; for the [webhook trigger](#webhook-trigger), add a second workflow
+whose trigger matches `to_ocr_ai`, since a workflow trigger matches one exact
+tag (polling needs nothing extra).
+
+### Failures
+
+- **The page was rejected** (bad request, unreadable image, a refusal, a
+  timeout, an answer cut off by `AI_OCR_MAX_TOKENS`): the document gets the
+  error tag, like any OCR failure.
+- **The server can't be used** (connection refused, bad key, no credit,
+  unknown model, wrong URL, a text-only model, still rate-limited or down
+  after the retries): not the document's fault, so it keeps its tags, the run
+  stops, and the next run retries. Pages already done are checkpointed, so a
+  paid API isn't charged twice for them. Fix the setting and restart, or wait
+  out the outage.
+- A refusal or a chatty answer that the model doesn't mark as a refusal
+  (`I can't read this`) is saved as the transcription: the worker can't tell
+  it from text. Spot-check the first documents.
+
+Page text from the model is untrusted input like any OCR text: it only ever
+becomes the document's `content`, and the worker gives the model no tools.
+A document can still try to talk the model into writing something else
+(prompt injection), so don't treat AI-OCR'd text as verified.
+
+The result cache and page checkpoints are keyed by the provider, URL, model,
+prompt and image size, so changing any of them re-runs the document instead
+of reusing text from the old setup. `PAPERLESS_DRY_RUN=true` still calls the
+LLM (and is billed) because it runs the OCR; it only skips the writes.
 
 ## Logging
 

@@ -24,6 +24,7 @@ document, or when you want PaddleOCR's accuracy on scans or non-Latin scripts.
 - **PP-OCRv6**, CPU-friendly, with optional OpenVINO acceleration on Intel
 - **Tag-driven**: queue documents with an input tag, get output/error tags back
 - **Many languages**, set globally or [per document with a tag](docs/CONFIGURATION.md#choosing-a-model-per-document)
+- **Optional AI OCR**: tag a document `to_ocr_ai` and a [vision LLM](docs/CONFIGURATION.md#ai-ocr-vision-llm) (Ollama, OpenRouter, Claude, OpenAI, ...) reads it instead, for handwriting PaddleOCR can't
 - **Optional webhook** so a paperless Workflow starts OCR the moment a document is tagged
 - **Self-healing**: a stopped or crashed worker resumes a document at the page it reached, and OCR text is cached so a failed update never redoes the OCR
 - **No poppler or system OCR binaries**: PDFs are rendered with PyMuPDF

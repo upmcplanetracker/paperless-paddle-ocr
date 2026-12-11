@@ -30,8 +30,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir --disable-pip-version-check --require-hashes -r requirements.txt
 
-# Application code
-COPY ocr_worker.py .
+# Application code (vision_llm.py is the optional AI OCR client)
+COPY ocr_worker.py vision_llm.py ./
 
 # Non-root user for security. The model cache dir is created and owned by
 # this user up front so PaddleOCR can download/cache weights at runtime

@@ -169,6 +169,41 @@ OCR_RESULTS_CACHE_MAX_AGE_DAYS
 
 Logging
 --------
+
+AI OCR (vision LLM; see vision_llm.py and docs/CONFIGURATION.md)
+-----------------------------------------------------------------
+AI_OCR_PROVIDER     Enables AI OCR: ollama, litellm, openai-compatible,
+                     openai, openrouter, huggingface, gemini, anthropic or
+                     azure (ollama uses Ollama's native API)
+                     (default: off). Documents carrying PAPERLESS_AI_INPUT_TAG
+                     are transcribed by the model instead of PaddleOCR.
+PAPERLESS_AI_INPUT_TAG
+                    Tag that routes a document to the LLM (default:
+                     to_ocr_ai). Removed once processed, like the input tag;
+                     wins over the input tag and also re-OCRs documents
+                     already marked processed
+AI_OCR_MODEL        Model name, must accept images (required)
+AI_OCR_BASE_URL     Required for ollama/litellm/openai-compatible; overrides
+                     the default URL of the others
+AI_OCR_API_KEY      Required for the hosted providers
+AI_OCR_PROMPT       Transcription system prompt (default: built in)
+AI_OCR_TIMEOUT      Seconds to wait for one page (default: 120)
+AI_OCR_MAX_TOKENS   Answer length cap per page; a page that hits it fails
+                     rather than saving a partial transcription (default: 4096)
+AI_OCR_TEMPERATURE  0-2 (default: provider's; 0 for self-hosted presets)
+AI_OCR_RETRIES      Retries for 429/5xx/dropped connections (default: 2)
+AI_OCR_DPI          PDF render DPI for the LLM (default: 150)
+AI_OCR_MAX_DIMENSION
+                    Long edge in pixels of the JPEG sent; 0 = no scaling
+                     (default: 2000)
+AI_OCR_MAX_PAGES    Documents with more pages fail before any page is sent;
+                     0 = no limit (default: 100)
+AI_OCR_VERIFY_SSL   Verify the LLM server's TLS cert (default: true)
+AI_OCR_NUM_CTX      Ollama only: context window per request, images need a
+                     lot (default: 8192; 0 = the server's default)
+AI_OCR_AZURE_API_VERSION
+                    Azure only: api-version query parameter (default: 2024-10-21)
+
 LOG_LEVEL           Python logging level (default: INFO)
 """
 
@@ -196,6 +231,8 @@ from urllib.parse import urlsplit
 import numpy as np
 import requests
 from PIL import Image, ImageOps
+
+import vision_llm
 
 # ---------------------------------------------------------------------------
 # Configuration (all via environment variables)
@@ -267,6 +304,13 @@ def _env_float(name: str, default: float) -> float:
     return value
 
 
+def _env_opt_float(name: str) -> float | None:
+    """Like ``_env_float`` but unset or blank means "not set" (None)."""
+    if not os.environ.get(name, "").strip():
+        return None
+    return _env_float(name, 0.0)
+
+
 # ISO-style codes people reach for (and that older docs here suggested) that
 # PaddleOCR spells differently. Unknown codes pass through unchanged.
 OCR_LANG_ALIASES = {"ja": "japan", "zh": "ch", "ko": "korean"}
@@ -329,6 +373,24 @@ class Config:
     OCR_MAX_PAGE_PIXELS = _env_int("OCR_MAX_PAGE_PIXELS", 50_000_000)
     OCR_RESULTS_CACHE_MAX_AGE_DAYS = _env_int("OCR_RESULTS_CACHE_MAX_AGE_DAYS", 30)
     OCR_CACHE_DIR = Path(_env_str("OCR_CACHE_DIR", "/app/.paddle_cache"))
+
+    # AI (vision LLM) OCR. Off unless AI_OCR_PROVIDER is set; see vision_llm.py.
+    PAPERLESS_AI_INPUT_TAG = _env_str("PAPERLESS_AI_INPUT_TAG", "to_ocr_ai") or None
+    AI_OCR_PROVIDER = _env_str("AI_OCR_PROVIDER").lower()
+    AI_OCR_BASE_URL = _env_str("AI_OCR_BASE_URL").rstrip("/")
+    AI_OCR_MODEL = _env_str("AI_OCR_MODEL")
+    AI_OCR_API_KEY = _env_str("AI_OCR_API_KEY") or None
+    AI_OCR_PROMPT = _env_str("AI_OCR_PROMPT") or vision_llm.DEFAULT_PROMPT
+    AI_OCR_TIMEOUT = _env_float("AI_OCR_TIMEOUT", 120)
+    AI_OCR_MAX_TOKENS = _env_int("AI_OCR_MAX_TOKENS", 4096)
+    AI_OCR_TEMPERATURE = _env_opt_float("AI_OCR_TEMPERATURE")
+    AI_OCR_RETRIES = _env_int("AI_OCR_RETRIES", 2)
+    AI_OCR_DPI = _env_int("AI_OCR_DPI", 150)
+    AI_OCR_MAX_DIMENSION = _env_int("AI_OCR_MAX_DIMENSION", 2000)
+    AI_OCR_MAX_PAGES = _env_int("AI_OCR_MAX_PAGES", 100)
+    AI_OCR_VERIFY_SSL = _env_bool("AI_OCR_VERIFY_SSL", True)
+    AI_OCR_NUM_CTX = _env_int("AI_OCR_NUM_CTX", vision_llm.DEFAULT_OLLAMA_NUM_CTX)
+    AI_OCR_AZURE_API_VERSION = _env_str("AI_OCR_AZURE_API_VERSION", vision_llm.DEFAULT_AZURE_API_VERSION)
 
     LOG_LEVEL = _env_str("LOG_LEVEL", "INFO").upper()
 
@@ -475,6 +537,10 @@ class ImageTooLargeError(ValueError):
     179 MP) at all, so OCR_MAX_PAGE_PIXELS never gets the chance to scale
     them down. The document fails with the error tag.
     """
+
+
+class AIPageLimitError(ValueError):
+    """A document has more pages than AI_OCR_MAX_PAGES (each page is a paid or slow LLM call)."""
 
 
 class ShutdownRequested(BaseException):
@@ -844,6 +910,84 @@ def get_ocr_engine(model_kwargs: ModelKwargs | None = None) -> PaddleOCR:
 
 
 # PIL modes holding more than 8 bits per channel; scaled down to 8-bit "L".
+# ---------------------------------------------------------------------------
+# AI (vision LLM) OCR
+# ---------------------------------------------------------------------------
+def ai_enabled() -> bool:
+    """AI OCR is on when AI_OCR_PROVIDER is set."""
+    return bool(Config.AI_OCR_PROVIDER)
+
+
+def ai_tag_name() -> str | None:
+    """The tag that routes a document to the vision LLM, or None when AI OCR is off.
+
+    Every AI-related branch keys off this, so with AI OCR off the worker
+    behaves exactly as before.
+    """
+    return Config.PAPERLESS_AI_INPUT_TAG if ai_enabled() else None
+
+
+def resolve_ai_tag_id() -> int | None:
+    """The AI tag's paperless ID (created if missing); None when AI OCR is off."""
+    ai_tag = ai_tag_name()
+    return get_or_create_tag_id(ai_tag) if ai_tag else None
+
+
+def input_tag_names() -> list[str | None]:
+    """Tags that queue a document: the input tag, plus the AI tag when AI OCR is on."""
+    ai_tag = ai_tag_name()
+    return [Config.PAPERLESS_INPUT_TAG, *([ai_tag] if ai_tag else [])]
+
+
+def ai_settings() -> vision_llm.VisionLLMSettings:
+    """Vision-LLM settings from the environment (validated at startup)."""
+    return vision_llm.build_settings(
+        Config.AI_OCR_PROVIDER,
+        Config.AI_OCR_BASE_URL,
+        Config.AI_OCR_MODEL,
+        Config.AI_OCR_API_KEY,
+        temperature=Config.AI_OCR_TEMPERATURE,
+        prompt=Config.AI_OCR_PROMPT,
+        timeout=Config.AI_OCR_TIMEOUT,
+        max_tokens=Config.AI_OCR_MAX_TOKENS,
+        retries=Config.AI_OCR_RETRIES,
+        verify_ssl=Config.AI_OCR_VERIFY_SSL,
+        max_dimension=Config.AI_OCR_MAX_DIMENSION,
+        num_ctx=Config.AI_OCR_NUM_CTX,
+        api_version=Config.AI_OCR_AZURE_API_VERSION,
+    )
+
+
+_AI_CLIENT: vision_llm.VisionLLMClient | None = None
+
+
+def get_ai_client() -> vision_llm.VisionLLMClient:
+    """The shared vision-LLM client. Its session is separate from SESSION on
+    purpose: SESSION carries the paperless API token, which must never be
+    sent to an LLM provider."""
+    global _AI_CLIENT
+    if _AI_CLIENT is None:
+        _AI_CLIENT = vision_llm.VisionLLMClient(ai_settings(), sleep=_interruptible_sleep)
+    return _AI_CLIENT
+
+
+def describe_ai_backend() -> str:
+    settings = ai_settings()
+    return f"{settings.provider} / {settings.model} @ {settings.host}"
+
+
+def ai_recognizer():
+    """Page recognizer for _ocr_pages that transcribes with the vision LLM."""
+    client = get_ai_client()
+
+    def recognize(image: Image.Image) -> tuple[str, float | None]:
+        # to_bgr_array flattens transparency, 16-bit and CMYK images; flip it back to RGB.
+        rgb = Image.fromarray(np.ascontiguousarray(to_bgr_array(image)[:, :, ::-1]))
+        return client.transcribe(rgb), None
+
+    return recognize
+
+
 _HIGH_BIT_DEPTH_MODES = frozenset({"I", "I;16", "I;16B", "I;16L", "I;16N", "F"})
 
 
@@ -1005,12 +1149,13 @@ def iter_image_frames(image: Image.Image, mime_type: str, doc_id: int | None = N
 
 
 def _ocr_pages(
-    ocr: PaddleOCR,
+    ocr: PaddleOCR | None,
     pages,
     total_pages: int,
     doc_id: int | None,
     done: list[str] | None = None,
     on_page=None,
+    recognize=None,
 ) -> list[str]:
     """OCR an iterable of (page_number, PIL.Image), closing each image after use.
 
@@ -1019,6 +1164,9 @@ def _ocr_pages(
     text)`` is called after each page, before the next one starts, so a
     checkpoint is on disk before a shutdown is honoured. A requested
     shutdown is checked before every page and raises ShutdownRequested.
+
+    ``recognize(image) -> (text, avg_confidence)`` replaces PaddleOCR (``ocr``
+    may then be None); the AI route passes the vision-LLM recognizer.
 
     Beats the health heartbeat after every page and logs progress
     milestones for multi-page documents.
@@ -1029,7 +1177,10 @@ def _ocr_pages(
         try:
             if SHUTDOWN.is_set():
                 raise ShutdownRequested
-            text, avg_conf = ocr_image(ocr, image)
+            if recognize is not None:
+                text, avg_conf = recognize(image)
+            else:
+                text, avg_conf = ocr_image(ocr, image)
         finally:
             image.close()
         conf_str = f", avg conf {avg_conf:.2f}" if avg_conf is not None else ""
@@ -1074,8 +1225,9 @@ def extract_text(
     doc_id: int | None = None,
     model_kwargs: ModelKwargs | None = None,
     checkpoint: PageCheckpoint | None = None,
+    ai: bool = False,
 ) -> str:
-    """Extract text from a PDF or image using PaddleOCR.
+    """Extract text from a PDF or image using PaddleOCR, or a vision LLM with ``ai``.
 
     ``model_kwargs`` picks the model (see ``select_model_for_doc``); None
     means the default model. ``doc_id`` is only used to prefix log lines.
@@ -1084,15 +1236,31 @@ def extract_text(
     heartbeat. With a ``checkpoint``, each finished page is saved to it and
     pages it already holds are skipped, so an interrupted run resumes where
     it stopped instead of starting over.
+
+    With ``ai`` the pages go to the vision LLM at AI_OCR_DPI instead (see
+    vision_llm.py); a document over AI_OCR_MAX_PAGES raises AIPageLimitError
+    before any page is sent.
     """
-    ocr = get_ocr_engine(model_kwargs)
+    if ai:
+        ocr, recognize, dpi = None, ai_recognizer(), Config.AI_OCR_DPI
+    else:
+        ocr, recognize, dpi = get_ocr_engine(model_kwargs), None, Config.OCR_DPI
+
+    def check_page_limit(total_pages: int) -> None:
+        limit = Config.AI_OCR_MAX_PAGES
+        if ai and limit and total_pages > limit:
+            raise AIPageLimitError(
+                f"{total_pages} pages is over AI_OCR_MAX_PAGES={limit}; each page is a separate LLM "
+                "call. Raise the limit, or use the regular OCR tag for this document"
+            )
 
     if mime_type == "application/pdf":
         total_pages = pdf_page_count(file_content, doc_id)
+        check_page_limit(total_pages)
         done, on_page = _resume_from_checkpoint(checkpoint, total_pages, doc_id)
-        logger.info("[DOC:%s] OCR'ing %d page(s) at %d DPI", doc_id, total_pages, Config.OCR_DPI)
-        pages = iter_pdf_page_images(file_content, Config.OCR_DPI, doc_id, start_page=len(done) + 1)
-        parts = _ocr_pages(ocr, pages, total_pages, doc_id, done, on_page)
+        logger.info("[DOC:%s] OCR'ing %d page(s) at %d DPI", doc_id, total_pages, dpi)
+        pages = iter_pdf_page_images(file_content, dpi, doc_id, start_page=len(done) + 1)
+        parts = _ocr_pages(ocr, pages, total_pages, doc_id, done, on_page, recognize)
     else:
         try:
             opened = Image.open(io.BytesIO(file_content))
@@ -1105,11 +1273,12 @@ def extract_text(
             ) from exc
         with opened as image:
             total_pages = image_frame_count(image, mime_type)
+            check_page_limit(total_pages)
             done, on_page = _resume_from_checkpoint(checkpoint, total_pages, doc_id)
             if total_pages > 1:
                 logger.info("[DOC:%s] OCR'ing %d image page(s)", doc_id, total_pages)
             frames = iter_image_frames(image, mime_type, doc_id, start_page=len(done) + 1)
-            parts = _ocr_pages(ocr, frames, total_pages, doc_id, done, on_page)
+            parts = _ocr_pages(ocr, frames, total_pages, doc_id, done, on_page, recognize)
 
     return "\n\n".join(p for p in parts if p)
 
@@ -1398,17 +1567,35 @@ def fetch_candidate_documents() -> list[dict]:
     if input_tag_id:
         docs = [d for d in docs if input_tag_id in get_tag_ids_from_doc(d)]
 
+    # The AI tag is an explicit request for the vision LLM, so unlike the
+    # regular input tag it also picks up documents already marked processed
+    # (e.g. one PaddleOCR read badly); the tag is removed once it's done.
+    ai_tag_id = resolve_ai_tag_id()
+    if ai_tag_id:
+        ai_params: dict = {"page_size": 100, "fields": "id,title,tags", "tags__id": ai_tag_id}
+        if processing_tag_id:
+            ai_params["tags__id__none"] = str(processing_tag_id)
+        listed = {d.get("id") for d in docs}
+        ai_docs = [
+            d
+            for d in _paginate_documents(ai_params)
+            if ai_tag_id in get_tag_ids_from_doc(d) and d.get("id") not in listed
+        ]
+        docs = sorted(docs + ai_docs, key=lambda d: d.get("id") or 0)
+
     return docs
 
 
-def _result_cache_key(checksum: str, model_kwargs: ModelKwargs) -> str:
+def _result_cache_key(checksum: str, model_kwargs: ModelKwargs, ai_signature: str | None = None) -> str:
     """Cache key for a document's OCR text: file checksum + model choice.
 
     Including the model means re-tagging a document with a different
     language after a failed update re-runs OCR instead of reusing text
-    produced by the other model.
+    produced by the other model. For AI OCR ``ai_signature`` (backend, model,
+    prompt, image size; see VisionLLMSettings.signature) takes the model's place.
     """
-    model_hash = hashlib.sha256(repr(_model_key(model_kwargs)).encode()).hexdigest()[:8]
+    identity = f"ai:{ai_signature}" if ai_signature is not None else repr(_model_key(model_kwargs))
+    model_hash = hashlib.sha256(identity.encode()).hexdigest()[:8]
     return f"{checksum}-{model_hash}"
 
 
@@ -1662,6 +1849,27 @@ def release_claim_for_shutdown(doc_id: int, claimed: bool) -> None:
         )
 
 
+def release_claim_backend_unavailable(doc_id: int, claimed: bool) -> None:
+    """Hand a document back to the queue because the AI backend is unusable.
+
+    Like release_claim_for_shutdown: only the processing tag is removed, no
+    error tag and no recovery count, since the backend failing says nothing
+    about the document. Pages already transcribed stay in the checkpoint.
+    """
+    if not claimed:
+        return
+    try:
+        update_document(doc_id, remove=[Config.PAPERLESS_PROCESSING_TAG])
+        logger.info("[DOC:%s] AI backend unavailable: released the document; it stays queued", doc_id)
+    except (requests.RequestException, DocumentGoneError) as exc:
+        logger.warning(
+            "[DOC:%s] AI backend unavailable and the processing tag couldn't be released (%s); "
+            "it will be recovered as a stale claim on the next run",
+            doc_id,
+            exc,
+        )
+
+
 def skip_non_ocr_download(doc_id: int, served_as: str, size: int, input_tag_id: int | None) -> None:
     """Handle a download that isn't a PDF or image the worker can read.
 
@@ -1703,7 +1911,7 @@ def skip_non_ocr_download(doc_id: int, served_as: str, size: int, input_tag_id: 
     logger.info("[DOC:%s] Skipping unsupported file type: %s", doc_id, original_mime)
     if input_tag_id and not Config.PAPERLESS_DRY_RUN:
         try:
-            update_document(doc_id, remove=[Config.PAPERLESS_INPUT_TAG])
+            update_document(doc_id, remove=input_tag_names())
             logger.info("[DOC:%s] Removed input tag after unsupported file type", doc_id)
         except (requests.RequestException, DocumentGoneError) as exc:
             logger.error("[DOC:%s] Failed to remove input tag: %s", doc_id, exc)
@@ -1768,10 +1976,19 @@ def recover_stale_claims() -> None:
     if not processing_tag_id:
         return
     input_tag_id = get_or_create_tag_id(Config.PAPERLESS_INPUT_TAG)
-    required = [processing_tag_id] + ([input_tag_id] if input_tag_id else [])
+    ai_tag_id = resolve_ai_tag_id()
+    # A claimed document carries the processing tag plus whichever tag queued
+    # it. With AI OCR on that may be either, so the input tag can't be required.
+    queue_ids = {i for i in (input_tag_id, ai_tag_id) if i}
+    required = [processing_tag_id] + ([input_tag_id] if input_tag_id and not ai_tag_id else [])
 
     params = {"page_size": 100, "fields": "id,title,tags", "tags__id__all": ",".join(map(str, required))}
-    stale = [d for d in _paginate_documents(params) if set(required) <= set(get_tag_ids_from_doc(d))]
+    stale = [
+        d
+        for d in _paginate_documents(params)
+        if set(required) <= set(get_tag_ids_from_doc(d))
+        and (not queue_ids or queue_ids & set(get_tag_ids_from_doc(d)))
+    ]
     if not stale:
         return
 
@@ -1802,7 +2019,7 @@ def recover_stale_claims() -> None:
         else:
             add = [Config.PAPERLESS_ERROR_TAG]
             if input_tag_id:
-                remove = [Config.PAPERLESS_PROCESSING_TAG, Config.PAPERLESS_INPUT_TAG]
+                remove = [Config.PAPERLESS_PROCESSING_TAG, *input_tag_names()]
                 new_count = None  # left the queue; re-tagging starts fresh
                 parked = "removed from the queue; re-apply the input tag to retry"
             else:
@@ -1890,10 +2107,14 @@ def process_document(doc: dict) -> None:
         logger.info("[DOC:%s] Skipping document already being processed: %s", doc_id, title)
         return
     input_tag_id = get_or_create_tag_id(Config.PAPERLESS_INPUT_TAG)
-    if input_tag_id and input_tag_id not in doc_tags:
+    # The AI tag wins over the input tag and any model tag: someone applied it
+    # on purpose to get the vision LLM instead of PaddleOCR.
+    ai_tag_id = resolve_ai_tag_id()
+    use_ai = bool(ai_tag_id and ai_tag_id in doc_tags)
+    if input_tag_id and input_tag_id not in doc_tags and not use_ai:
         logger.info("[DOC:%s] Skipping %s: input tag removed since this run started", doc_id, title)
         return
-    if not Config.PAPERLESS_REPROCESS:
+    if not Config.PAPERLESS_REPROCESS and not use_ai:
         tracking_tag_id = get_or_create_tag_id(Config.PAPERLESS_PROCESSED_TAG)
         if tracking_tag_id and tracking_tag_id in doc_tags:
             logger.info("[DOC:%s] Skipping %s: already processed since this run started", doc_id, title)
@@ -1903,11 +2124,21 @@ def process_document(doc: dict) -> None:
     HEARTBEAT.beat()
 
     # Pick the model before downloading: a conflict is decided by tags alone.
-    try:
-        model_kwargs, model_tags = select_model_for_doc(doc_tags)
-    except ModelTagConflictError as exc:
-        reject_model_tag_conflict(doc_id, exc.tags)
-        return
+    model_kwargs: ModelKwargs | None = None
+    model_tags: list[str] = []
+    if use_ai:
+        logger.info(
+            "[DOC:%s] Using AI OCR via %s (tag %s); page images are sent to that server",
+            doc_id,
+            describe_ai_backend(),
+            ai_tag_name(),
+        )
+    else:
+        try:
+            model_kwargs, model_tags = select_model_for_doc(doc_tags)
+        except ModelTagConflictError as exc:
+            reject_model_tag_conflict(doc_id, exc.tags)
+            return
     if model_kwargs is not None:
         logger.info(
             "[DOC:%s] Using %s (tag %s)", doc_id, describe_model_kwargs(model_kwargs), ", ".join(model_tags)
@@ -1938,14 +2169,18 @@ def process_document(doc: dict) -> None:
     # fields=id,title,tags, so paperless never supplies a checksum here;
     # hash the downloaded bytes instead.
     checksum = hashlib.sha256(file_content).hexdigest()
-    cache_key = _result_cache_key(checksum, model_kwargs or resolve_ocr_model_kwargs())
+    cache_key = _result_cache_key(
+        checksum,
+        {} if use_ai else (model_kwargs or resolve_ocr_model_kwargs()),
+        ai_signature=ai_settings().signature() if use_ai else None,
+    )
     cached_text = _load_cached_text(doc_id, cache_key)
 
     # Build the OCR engine before claiming. If it can't be built (model
     # download failed, bad OCR_ENGINE), that isn't this document's fault and
     # every later document would fail the same way, so stop the run and
     # leave them all queued rather than error-tag the whole queue.
-    if cached_text is None:
+    if cached_text is None and not use_ai:
         try:
             get_ocr_engine(model_kwargs)
         except Exception as exc:  # noqa: BLE001 - any init failure means "engine unavailable"
@@ -1991,15 +2226,31 @@ def process_document(doc: dict) -> None:
         checkpoint = PageCheckpoint(_checkpoint_path(doc_id, cache_key), doc_id)
         try:
             extracted_text = extract_text(
-                file_content, mime_type, doc_id=doc_id, model_kwargs=model_kwargs, checkpoint=checkpoint
+                file_content,
+                mime_type,
+                doc_id=doc_id,
+                model_kwargs=model_kwargs,
+                checkpoint=checkpoint,
+                ai=use_ai,
             )
         except ShutdownRequested:
             release_claim_for_shutdown(doc_id, claimed)
             raise
+        except vision_llm.LLMUnavailableError as exc:
+            # Not this document's fault, and the next one would fail the same
+            # way: leave everything queued and stop the run.
+            logger.error("[DOC:%s] AI OCR backend unavailable: %s", doc_id, exc)
+            release_claim_backend_unavailable(doc_id, claimed)
+            raise OCREngineUnavailableError(f"AI OCR backend unavailable: {exc}") from exc
         except Exception as exc:  # noqa: BLE001 - one bad doc shouldn't kill the run
             # A known, explained failure doesn't need a traceback.
             logger.error(
-                "[DOC:%s] OCR failed: %s", doc_id, exc, exc_info=not isinstance(exc, ImageTooLargeError)
+                "[DOC:%s] OCR failed: %s",
+                doc_id,
+                exc,
+                exc_info=not isinstance(
+                    exc, ImageTooLargeError | AIPageLimitError | vision_llm.LLMRequestError
+                ),
             )
             if not Config.PAPERLESS_DRY_RUN:
                 # Release the claim and take the document out of the queue,
@@ -2007,7 +2258,7 @@ def process_document(doc: dict) -> None:
                 # the input tag would re-OCR a document that fails every
                 # time (corrupt file, OOM on a huge PDF) on every poll.
                 # Re-apply the input tag to retry it.
-                remove = [Config.PAPERLESS_INPUT_TAG]
+                remove = input_tag_names()
                 if claimed:
                     remove.append(Config.PAPERLESS_PROCESSING_TAG)
                 try:
@@ -2033,7 +2284,7 @@ def process_document(doc: dict) -> None:
         logger.warning("[DOC:%s] No text extracted; keeping the document's existing content", doc_id)
 
     add_tags = [Config.PAPERLESS_PROCESSED_TAG, Config.PAPERLESS_OUTPUT_TAG]
-    remove_tags = [Config.PAPERLESS_ERROR_TAG, Config.PAPERLESS_PROCESSING_TAG, Config.PAPERLESS_INPUT_TAG]
+    remove_tags = [Config.PAPERLESS_ERROR_TAG, Config.PAPERLESS_PROCESSING_TAG, *input_tag_names()]
 
     if Config.PAPERLESS_DRY_RUN:
         logger.info(
@@ -2357,6 +2608,7 @@ def validate_runtime_config() -> list[str]:
         "PAPERLESS_ERROR_TAG": Config.PAPERLESS_ERROR_TAG,
         "PAPERLESS_PROCESSING_TAG": Config.PAPERLESS_PROCESSING_TAG,
         "PAPERLESS_PROCESSED_TAG": Config.PAPERLESS_PROCESSED_TAG,
+        "PAPERLESS_AI_INPUT_TAG": ai_tag_name(),
     }
     for a, b in itertools.combinations(roles, 2):
         name_a, name_b = roles[a], roles[b]
@@ -2374,6 +2626,48 @@ def validate_runtime_config() -> list[str]:
                 "Without PAPERLESS_INPUT_TAG, PAPERLESS_PROCESSED_TAG must be set, or every document "
                 "would be re-OCR'd on every poll."
             )
+    return errors
+
+
+def validate_ai_config() -> list[str]:
+    """Every problem with the AI OCR settings (none when AI OCR is off).
+
+    Settings given without AI_OCR_PROVIDER are an error rather than ignored,
+    so a missing provider can't silently leave the AI tag unused.
+    """
+    if not ai_enabled():
+        stray = [
+            name for name in ("AI_OCR_MODEL", "AI_OCR_BASE_URL", "AI_OCR_API_KEY") if getattr(Config, name)
+        ]
+        if stray:
+            return [f"{', '.join(stray)} set but AI_OCR_PROVIDER isn't; set it to enable AI OCR."]
+        return []
+
+    errors = vision_llm.endpoint_problems(
+        Config.AI_OCR_PROVIDER, Config.AI_OCR_BASE_URL, Config.AI_OCR_MODEL, Config.AI_OCR_API_KEY
+    )
+    if not Config.PAPERLESS_AI_INPUT_TAG:
+        errors.append("PAPERLESS_AI_INPUT_TAG must not be empty when AI OCR is enabled.")
+    if not Config.PAPERLESS_INPUT_TAG:
+        errors.append("AI OCR needs PAPERLESS_INPUT_TAG so documents can be told apart from the AI queue.")
+    for name, value in (
+        ("AI_OCR_TIMEOUT", Config.AI_OCR_TIMEOUT),
+        ("AI_OCR_MAX_TOKENS", Config.AI_OCR_MAX_TOKENS),
+        ("AI_OCR_DPI", Config.AI_OCR_DPI),
+    ):
+        if value <= 0:
+            errors.append(f"{name} must be greater than 0 (got {value}).")
+    for name, value in (
+        ("AI_OCR_RETRIES", Config.AI_OCR_RETRIES),
+        ("AI_OCR_MAX_DIMENSION", Config.AI_OCR_MAX_DIMENSION),
+        ("AI_OCR_MAX_PAGES", Config.AI_OCR_MAX_PAGES),
+        ("AI_OCR_NUM_CTX", Config.AI_OCR_NUM_CTX),
+    ):
+        if value < 0:
+            errors.append(f"{name} must not be negative (got {value}).")
+    temperature = Config.AI_OCR_TEMPERATURE
+    if temperature is not None and not 0 <= temperature <= 2:
+        errors.append(f"AI_OCR_TEMPERATURE must be between 0 and 2 (got {temperature}).")
     return errors
 
 
@@ -2476,6 +2770,7 @@ def ensure_model_tags_exist() -> None:
     """
     for tag in get_tag_models():
         get_or_create_tag_id(tag)
+    resolve_ai_tag_id()
 
 
 def run_once() -> None:
@@ -2519,6 +2814,7 @@ def main() -> None:
     if not Config.PAPERLESS_API_TOKEN:
         errors.append("PAPERLESS_API_TOKEN is required.")
     errors.extend(validate_runtime_config())
+    errors.extend(validate_ai_config())
     for check in (validate_trigger_config, validate_ocr_model_config):
         error = check()
         if error:
@@ -2565,6 +2861,14 @@ def main() -> None:
             "other languages use PaddleOCR's PP-OCRv5 models.",
             ", ".join(sorted(PPOCRV6_LANGS)),
         )
+    if ai_enabled():
+        logger.info(
+            "AI OCR                 : tag %s -> %s (pages are sent to that server)",
+            ai_tag_name(),
+            describe_ai_backend(),
+        )
+    else:
+        logger.info("AI OCR                 : off (set AI_OCR_PROVIDER to enable)")
     logger.info("OCR_DPI / THREADS      : %s / %s", Config.OCR_DPI, Config.OCR_THREADS)
     logger.info("DOC ORIENT / UNWARP    : %s / %s", Config.OCR_DOC_ORIENTATION, Config.OCR_DOC_UNWARPING)
     logger.info("OCR_PROGRESS_PERCENT   : %s", Config.OCR_PROGRESS_PERCENT or "(disabled)")

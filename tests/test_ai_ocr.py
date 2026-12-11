@@ -1,0 +1,433 @@
+"""AI (vision LLM) OCR routing in the worker: tag handling, failure paths,
+candidate selection and configuration checks."""
+
+from __future__ import annotations
+
+import io
+import json
+from unittest.mock import MagicMock
+
+import pytest
+from PIL import Image
+
+import ocr_worker
+import vision_llm
+
+INPUT, AI, PROCESSING, PROCESSED, ERROR, DONE, OTHER = 7, 8, 11, 10, 30, 20, 99
+TAG_IDS = {
+    "to_ocr": INPUT,
+    "to_ocr_ai": AI,
+    "paddle_processing": PROCESSING,
+    "paddle_processed": PROCESSED,
+    "ocr_failed": ERROR,
+    "ocr_done": DONE,
+}
+
+
+def _response(json_data=None, status_code=200, content=b"", headers=None):
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.json.return_value = json_data
+    resp.content = content
+    resp.headers = headers or {}
+    resp.raise_for_status.return_value = None
+    return resp
+
+
+@pytest.fixture
+def ai_on(monkeypatch):
+    """AI OCR enabled against a fake Ollama; real tag writes."""
+    cfg = ocr_worker.Config
+    monkeypatch.setattr(cfg, "PAPERLESS_DRY_RUN", False)
+    monkeypatch.setattr(cfg, "PAPERLESS_INPUT_TAG", "to_ocr")
+    monkeypatch.setattr(cfg, "PAPERLESS_AI_INPUT_TAG", "to_ocr_ai")
+    monkeypatch.setattr(cfg, "PAPERLESS_PROCESSING_TAG", "paddle_processing")
+    monkeypatch.setattr(cfg, "PAPERLESS_PROCESSED_TAG", "paddle_processed")
+    monkeypatch.setattr(cfg, "PAPERLESS_OUTPUT_TAG", "ocr_done")
+    monkeypatch.setattr(cfg, "PAPERLESS_ERROR_TAG", "ocr_failed")
+    monkeypatch.setattr(cfg, "PAPERLESS_REPROCESS", False)
+    monkeypatch.setattr(cfg, "AI_OCR_PROVIDER", "ollama")
+    monkeypatch.setattr(cfg, "AI_OCR_BASE_URL", "http://ollama:11434")
+    monkeypatch.setattr(cfg, "AI_OCR_MODEL", "qwen2.5vl")
+    monkeypatch.setattr(cfg, "AI_OCR_API_KEY", None)
+    monkeypatch.setattr(ocr_worker, "_AI_CLIENT", None)
+    monkeypatch.setattr(ocr_worker, "get_or_create_tag_id", lambda name: TAG_IDS.get(name) if name else None)
+    ocr_worker._TAG_ID_CACHE.clear()
+
+
+@pytest.fixture
+def doc_env(ai_on, monkeypatch, listed_tags_are_current, tmp_path):
+    """process_document wired to fakes; returns (current tags, patch mock, extract calls)."""
+    monkeypatch.setattr(ocr_worker, "RECOVERY_LEDGER_PATH", tmp_path / "recoveries.json")
+    monkeypatch.setattr(
+        ocr_worker.SESSION,
+        "get",
+        MagicMock(return_value=_response(content=b"%PDF-1.7", headers={"Content-Type": "application/pdf"})),
+    )
+    patch_mock = MagicMock(return_value=_response({}))
+    monkeypatch.setattr(ocr_worker.SESSION, "patch", patch_mock)
+    engine = MagicMock(side_effect=AssertionError("PaddleOCR must not be built for an AI document"))
+    monkeypatch.setattr(ocr_worker, "get_ocr_engine", engine)
+    calls: list[dict] = []
+
+    def fake_extract(_content, _mime, **kwargs):
+        calls.append(kwargs)
+        return "handwritten text"
+
+    monkeypatch.setattr(ocr_worker, "extract_text", fake_extract)
+    return listed_tags_are_current, patch_mock, calls
+
+
+# --- feature off ------------------------------------------------------------------
+
+
+def test_everything_is_inert_without_a_provider(monkeypatch):
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_INPUT_TAG", "to_ocr")
+    assert not ocr_worker.ai_enabled()
+    assert ocr_worker.ai_tag_name() is None
+    assert ocr_worker.resolve_ai_tag_id() is None
+    assert ocr_worker.input_tag_names() == ["to_ocr"]
+
+
+def test_ai_tag_is_ignored_when_the_feature_is_off(monkeypatch, doc_env):
+    """With no provider configured a to_ocr_ai tag means nothing."""
+    current, _, calls = doc_env
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
+
+    ocr_worker.process_document({"id": 1, "title": "x", "tags": [AI]})
+
+    assert calls == []
+    assert current[1] == [AI]
+
+
+# --- routing and tags -------------------------------------------------------------
+
+
+def test_ai_tagged_document_goes_to_the_llm_and_finishes_like_any_other(doc_env):
+    current, patch_mock, calls = doc_env
+
+    ocr_worker.process_document({"id": 1, "title": "x", "tags": [AI, OTHER]})
+
+    assert calls == [{"doc_id": 1, "model_kwargs": None, "checkpoint": calls[0]["checkpoint"], "ai": True}]
+    assert patch_mock.call_args_list[-1].kwargs["json"]["content"] == "handwritten text"
+    # AI tag and processing tag gone, ocr_done + processed added, unrelated tag kept.
+    assert sorted(current[1]) == sorted([PROCESSED, DONE, OTHER])
+
+
+def test_both_tags_route_to_ai_and_both_are_removed(doc_env):
+    """to_ocr is auto-applied to every consumed document, so a handwritten one
+    carries both; the explicit AI tag wins and to_ocr must not linger."""
+    current, _, calls = doc_env
+
+    ocr_worker.process_document({"id": 1, "title": "x", "tags": [INPUT, AI]})
+
+    assert calls[0]["ai"] is True
+    assert sorted(current[1]) == sorted([PROCESSED, DONE])
+
+
+def test_regular_tag_still_uses_paddle(monkeypatch, doc_env):
+    current, _, calls = doc_env
+    monkeypatch.setattr(ocr_worker, "get_ocr_engine", lambda *_a, **_k: None)
+
+    ocr_worker.process_document({"id": 1, "title": "x", "tags": [INPUT]})
+
+    assert calls[0]["ai"] is False
+    assert sorted(current[1]) == sorted([PROCESSED, DONE])
+
+
+def test_ai_tag_reprocesses_a_document_paddle_already_did(doc_env):
+    """Someone tags an already ocr_done document to_ocr_ai because Paddle read
+    it badly: that explicit request must beat the processed-tag skip."""
+    current, _, calls = doc_env
+
+    ocr_worker.process_document({"id": 1, "title": "x", "tags": [AI, PROCESSED, DONE]})
+
+    assert len(calls) == 1
+    assert AI not in current[1]
+    assert PROCESSED in current[1]
+
+
+def test_a_document_that_lost_its_queue_tags_is_skipped(doc_env):
+    """Candidate lists can be hours old; a doc whose tags were removed meanwhile is left alone."""
+    _, _, calls = doc_env
+
+    ocr_worker.process_document({"id": 1, "title": "x", "tags": [OTHER]})
+
+    assert calls == []
+
+
+def test_ai_documents_use_a_distinct_result_cache_key(ai_on):
+    paddle = ocr_worker._result_cache_key("abc", {"lang": "en"})
+    ai = ocr_worker._result_cache_key("abc", {}, ai_signature=ocr_worker.ai_settings().signature())
+    other_model = ocr_worker._result_cache_key("abc", {}, ai_signature="other")
+    assert len({paddle, ai, other_model}) == 3
+
+
+# --- failure paths ----------------------------------------------------------------
+
+
+def test_a_page_the_llm_rejects_error_tags_the_document(monkeypatch, doc_env):
+    current, _, _ = doc_env
+
+    def reject(*_a, **_k):
+        raise vision_llm.LLMRequestError("rejected the page (HTTP 400): too big")
+
+    monkeypatch.setattr(ocr_worker, "extract_text", reject)
+
+    ocr_worker.process_document({"id": 1, "title": "x", "tags": [INPUT, AI, OTHER]})
+
+    # Both queue tags and the processing tag removed; error tag added.
+    assert sorted(current[1]) == sorted([ERROR, OTHER])
+
+
+def test_unavailable_backend_keeps_everything_queued_and_stops_the_run(monkeypatch, doc_env):
+    current, _, _ = doc_env
+
+    def down(*_a, **_k):
+        raise vision_llm.LLMUnavailableError("can't connect to ollama:11434")
+
+    monkeypatch.setattr(ocr_worker, "extract_text", down)
+    monkeypatch.setattr(ocr_worker, "recover_stale_claims", lambda: None)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DELAY_SECONDS", 0)
+    docs = [{"id": 1, "title": "a", "tags": [AI]}, {"id": 2, "title": "b", "tags": [AI]}]
+    monkeypatch.setattr(ocr_worker, "fetch_candidate_documents", lambda: docs)
+    seen = []
+    real = ocr_worker.process_document
+    monkeypatch.setattr(ocr_worker, "process_document", lambda d: seen.append(d["id"]) or real(d))
+
+    with pytest.raises(ocr_worker.OCREngineUnavailableError, match="AI OCR backend unavailable"):
+        ocr_worker.run_once()
+
+    assert seen == [1]  # the second document was never attempted
+    assert current[1] == [AI]  # claim released, queue tag kept, no error tag
+
+
+def test_dry_run_changes_nothing(monkeypatch, doc_env):
+    current, patch_mock, calls = doc_env
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DRY_RUN", True)
+
+    ocr_worker.process_document({"id": 1, "title": "x", "tags": [AI]})
+
+    assert len(calls) == 1
+    patch_mock.assert_not_called()
+
+
+# --- extract_text with the AI recognizer -------------------------------------------
+
+
+def _png() -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (20, 20), "white").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_extract_text_sends_every_page_to_the_llm(monkeypatch, ai_on):
+    pages = [Image.new("RGBA", (30, 20)) for _ in range(3)]
+    monkeypatch.setattr(ocr_worker, "pdf_page_count", lambda *_a: 3)
+    dpis = []
+    monkeypatch.setattr(
+        ocr_worker,
+        "iter_pdf_page_images",
+        lambda _b, dpi, *_a, **_k: dpis.append(dpi) or iter(enumerate(pages, 1)),
+    )
+    sent = []
+    client = MagicMock()
+    client.transcribe.side_effect = lambda img: sent.append(img.mode) or f"p{len(sent)}"
+    monkeypatch.setattr(ocr_worker, "get_ai_client", lambda: client)
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_DPI", 111)
+
+    text = ocr_worker.extract_text(b"%PDF", "application/pdf", doc_id=1, ai=True)
+
+    assert text == "p1\n\np2\n\np3"
+    assert dpis == [111]
+    assert sent == ["RGB", "RGB", "RGB"]  # transparency flattened before upload
+
+
+def test_extract_text_page_limit_stops_before_any_page_is_sent(monkeypatch, ai_on):
+    monkeypatch.setattr(ocr_worker, "pdf_page_count", lambda *_a: 500)
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_MAX_PAGES", 100)
+    client = MagicMock()
+    monkeypatch.setattr(ocr_worker, "get_ai_client", lambda: client)
+
+    with pytest.raises(ocr_worker.AIPageLimitError, match="AI_OCR_MAX_PAGES=100"):
+        ocr_worker.extract_text(b"%PDF", "application/pdf", doc_id=1, ai=True)
+
+    client.transcribe.assert_not_called()
+
+
+def test_page_limit_of_zero_means_unlimited(monkeypatch, ai_on):
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_MAX_PAGES", 0)
+    client = MagicMock()
+    client.transcribe.return_value = "ok"
+    monkeypatch.setattr(ocr_worker, "get_ai_client", lambda: client)
+    assert ocr_worker.extract_text(_png(), "image/png", doc_id=1, ai=True) == "ok"
+
+
+def test_ai_client_never_sees_the_paperless_token(ai_on):
+    client = ocr_worker.get_ai_client()
+    assert client._session is not ocr_worker.SESSION
+    assert "Authorization" not in client._session.headers
+
+
+# --- candidate selection ------------------------------------------------------------
+
+
+def _serve_lists(monkeypatch, by_tag):
+    """Answer document listings by their ``tags__id`` filter; records the params."""
+    seen = []
+
+    def get(url, params=None, **_k):
+        seen.append(dict(params))
+        return _response({"results": by_tag[params["tags__id"]], "next": None})
+
+    monkeypatch.setattr(ocr_worker.SESSION, "get", MagicMock(side_effect=get))
+    return seen
+
+
+def test_candidates_include_ai_tagged_documents_even_if_already_processed(monkeypatch, ai_on):
+    seen = _serve_lists(
+        monkeypatch,
+        {
+            INPUT: [{"id": 1, "title": "a", "tags": [INPUT]}, {"id": 3, "title": "c", "tags": [INPUT, AI]}],
+            AI: [
+                {"id": 3, "title": "c", "tags": [INPUT, AI]},
+                {"id": 2, "title": "b", "tags": [AI, PROCESSED]},
+            ],
+        },
+    )
+
+    docs = ocr_worker.fetch_candidate_documents()
+
+    assert [d["id"] for d in docs] == [1, 2, 3]  # merged, de-duplicated, in id order
+    regular, ai = seen
+    assert str(PROCESSED) in regular["tags__id__none"]
+    assert ai["tags__id__none"] == str(PROCESSING)  # processed tag does NOT exclude AI requests
+
+
+def test_candidates_are_unchanged_without_ai(monkeypatch, ai_on):
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
+    seen = _serve_lists(monkeypatch, {INPUT: [{"id": 1, "title": "a", "tags": [INPUT]}]})
+    assert [d["id"] for d in ocr_worker.fetch_candidate_documents()] == [1]
+    assert len(seen) == 1
+
+
+# --- stale claims -------------------------------------------------------------------
+
+
+def test_stale_claim_recovery_covers_ai_documents(monkeypatch, ai_on, tmp_path):
+    monkeypatch.setattr(ocr_worker, "RECOVERY_LEDGER_PATH", tmp_path / "recoveries.json")
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_RECOVER_STALE_CLAIMS", True)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_MAX_RECOVERIES", 3)
+    docs = [
+        {"id": 1, "title": "ai only", "tags": [AI, PROCESSING]},  # claimed AI doc: no to_ocr on it
+        {"id": 2, "title": "regular", "tags": [INPUT, PROCESSING]},
+        {"id": 3, "title": "unrelated", "tags": [PROCESSING]},  # someone's own use of the tag
+    ]
+
+    def get(url, params=None, **_k):
+        if url.endswith("/api/documents/"):
+            return _response({"results": docs, "next": None})
+        doc = next(d for d in docs if d["id"] == int(url.rstrip("/").rsplit("/", 1)[1]))
+        return _response({"id": doc["id"], "tags": list(doc["tags"])})
+
+    monkeypatch.setattr(ocr_worker.SESSION, "get", MagicMock(side_effect=get))
+    patch_mock = MagicMock(return_value=_response({}))
+    monkeypatch.setattr(ocr_worker.SESSION, "patch", patch_mock)
+
+    ocr_worker.recover_stale_claims()
+
+    patched = {
+        c.args[0].rstrip("/").rsplit("/", 1)[1]: c.kwargs["json"]["tags"] for c in patch_mock.call_args_list
+    }
+    assert patched == {"1": [AI], "2": [INPUT]}
+    assert json.loads((tmp_path / "recoveries.json").read_text()) == {"1": 1, "2": 1}
+
+
+def test_stale_give_up_removes_both_queue_tags(monkeypatch, ai_on, tmp_path):
+    ledger = tmp_path / "recoveries.json"
+    ledger.write_text(json.dumps({"1": 3}))
+    monkeypatch.setattr(ocr_worker, "RECOVERY_LEDGER_PATH", ledger)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_RECOVER_STALE_CLAIMS", True)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_MAX_RECOVERIES", 3)
+    docs = [{"id": 1, "title": "x", "tags": [INPUT, AI, PROCESSING, OTHER]}]
+
+    def get(url, params=None, **_k):
+        if url.endswith("/api/documents/"):
+            return _response({"results": docs, "next": None})
+        return _response({"id": 1, "tags": list(docs[0]["tags"])})
+
+    monkeypatch.setattr(ocr_worker.SESSION, "get", MagicMock(side_effect=get))
+    patch_mock = MagicMock(return_value=_response({}))
+    monkeypatch.setattr(ocr_worker.SESSION, "patch", patch_mock)
+
+    ocr_worker.recover_stale_claims()
+
+    assert patch_mock.call_args.kwargs["json"]["tags"] == [ERROR, OTHER]
+
+
+# --- configuration ------------------------------------------------------------------
+
+
+def test_valid_ai_config_has_no_problems(ai_on):
+    assert ocr_worker.validate_ai_config() == []
+    assert ocr_worker.validate_runtime_config() == []
+
+
+def test_ai_config_is_not_checked_when_off(monkeypatch, ai_on):
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_MODEL", "")
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_BASE_URL", "")
+    assert ocr_worker.validate_ai_config() == []
+
+
+def test_ai_settings_without_a_provider_are_an_error_not_silently_off(monkeypatch, ai_on):
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
+    (error,) = ocr_worker.validate_ai_config()
+    assert "AI_OCR_MODEL" in error
+    assert "AI_OCR_PROVIDER" in error
+
+
+@pytest.mark.parametrize(
+    ("attr", "value", "needle"),
+    [
+        ("AI_OCR_PROVIDER", "nope", "AI_OCR_PROVIDER must be one of"),
+        ("AI_OCR_MODEL", "", "AI_OCR_MODEL is required"),
+        ("AI_OCR_BASE_URL", "", "AI_OCR_BASE_URL is required"),
+        ("AI_OCR_BASE_URL", "ollama:11434", "http://"),
+        ("PAPERLESS_AI_INPUT_TAG", None, "PAPERLESS_AI_INPUT_TAG"),
+        ("PAPERLESS_INPUT_TAG", None, "PAPERLESS_INPUT_TAG"),
+        ("AI_OCR_TIMEOUT", 0, "AI_OCR_TIMEOUT"),
+        ("AI_OCR_MAX_TOKENS", 0, "AI_OCR_MAX_TOKENS"),
+        ("AI_OCR_DPI", 0, "AI_OCR_DPI"),
+        ("AI_OCR_RETRIES", -1, "AI_OCR_RETRIES"),
+        ("AI_OCR_NUM_CTX", -1, "AI_OCR_NUM_CTX"),
+        ("AI_OCR_MAX_PAGES", -1, "AI_OCR_MAX_PAGES"),
+        ("AI_OCR_MAX_DIMENSION", -5, "AI_OCR_MAX_DIMENSION"),
+        ("AI_OCR_TEMPERATURE", 3.0, "AI_OCR_TEMPERATURE"),
+    ],
+)
+def test_invalid_ai_config_is_reported(monkeypatch, ai_on, attr, value, needle):
+    monkeypatch.setattr(ocr_worker.Config, attr, value)
+    errors = ocr_worker.validate_ai_config()
+    assert any(needle in e for e in errors), errors
+
+
+def test_hosted_provider_needs_a_key(monkeypatch, ai_on):
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "anthropic")
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_BASE_URL", "")
+    assert any("AI_OCR_API_KEY" in e for e in ocr_worker.validate_ai_config())
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_API_KEY", "k")
+    assert ocr_worker.validate_ai_config() == []
+
+
+def test_ai_tag_must_differ_from_the_other_tags(monkeypatch, ai_on):
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_AI_INPUT_TAG", "to_ocr")
+    assert any("PAPERLESS_AI_INPUT_TAG" in e for e in ocr_worker.validate_runtime_config())
+
+
+def test_startup_creates_the_ai_tag(monkeypatch, ai_on):
+    created = []
+    monkeypatch.setattr(ocr_worker, "get_or_create_tag_id", lambda name: created.append(name))
+    ocr_worker.ensure_model_tags_exist()
+    assert "to_ocr_ai" in created

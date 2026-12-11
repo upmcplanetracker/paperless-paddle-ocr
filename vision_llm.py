@@ -1,0 +1,487 @@
+"""
+Vision-LLM page transcription client
+====================================
+Sends one page image to a vision-capable LLM and returns its transcription.
+Used by ocr_worker.py for documents tagged for AI OCR (handwriting, forms,
+anything PaddleOCR reads badly).
+
+Four wire protocols cover practically every provider:
+
+``openai``     ``POST {base}/chat/completions`` with ``image_url`` data URIs.
+               LiteLLM, OpenRouter, OpenAI, vLLM, LM Studio, the Hugging Face
+               router, Gemini's compatibility endpoint, Groq...
+``anthropic``  Claude's native ``POST {base}/v1/messages``.
+``ollama``     Ollama's native ``POST {base}/api/chat``, which (unlike its
+               OpenAI-compatible ``/v1``) can set the context window per request.
+``azure``      Azure OpenAI deployments: the OpenAI format with the deployment
+               in the path, an ``api-version`` and an ``api-key`` header.
+
+Nothing here knows about paperless or the worker's configuration: callers
+build a ``VisionLLMSettings`` and call ``VisionLLMClient.transcribe()``.
+The client uses its own ``requests.Session``; never hand it the paperless
+session, which carries the paperless API token.
+
+Failures are split in two so the worker can react correctly:
+
+``LLMUnavailableError``  the backend as a whole can't serve requests (can't
+                         connect, bad key, unknown model, endpoint serves
+                         something else, still overloaded after the retries).
+                         Not the document's fault: keep it queued.
+``LLMRequestError``      this page can't be transcribed (rejected input,
+                         timeout, refusal, output cut off). Error-tag the
+                         document rather than retry it forever.
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import io
+import logging
+import re
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import quote, urlsplit
+
+import requests
+from PIL import Image
+
+logger = logging.getLogger("paperless-paddle-ocr.vision_llm")
+
+DEFAULT_PROMPT = (
+    "You are an OCR engine. Transcribe all text on this page image exactly as written, "
+    "including handwriting, in natural reading order. Keep line breaks and paragraphs; "
+    "render tables as plain rows with cells separated by ' | '. Do not summarize, translate, "
+    "correct, explain or add commentary, and do not wrap the output in code fences. Write "
+    "[illegible] for a word you cannot read. If the page has no readable text, output exactly "
+    "[[NO_TEXT]]."
+)
+USER_TURN = "Transcribe this page."
+NO_TEXT_SENTINEL = "[[NO_TEXT]]"
+
+ANTHROPIC_VERSION = "2023-06-01"
+JPEG_QUALITY = 90
+# Status codes worth retrying: rate limiting and transient server trouble
+# (529 is Anthropic's "overloaded").
+RETRY_STATUSES = frozenset({429, 500, 502, 503, 504, 529})
+# Statuses meaning the backend as a whole is unusable, not just this page:
+# bad or missing key, no credit, no access, unknown model or wrong URL.
+UNAVAILABLE_STATUSES = frozenset({401, 402, 403, 404})
+MAX_BACKOFF_SECONDS = 30.0
+MAX_RETRY_AFTER_SECONDS = 60.0
+ERROR_BODY_CHARS = 300
+
+
+class LLMError(Exception):
+    """Base class for vision-LLM failures."""
+
+
+class LLMUnavailableError(LLMError):
+    """The backend can't serve requests; documents should stay queued."""
+
+
+class LLMRequestError(LLMError):
+    """This page couldn't be transcribed; the document should be error-tagged."""
+
+
+@dataclass(frozen=True)
+class Preset:
+    """Defaults for a named provider."""
+
+    protocol: str  # "openai" | "anthropic" | "ollama" | "azure"
+    base_url: str | None  # None: the person must supply one (self-hosted)
+    key_required: bool
+    default_temperature: float | None = None  # None: leave to the provider
+    max_tokens_field: str = "max_tokens"
+
+
+PROVIDERS: dict[str, Preset] = {
+    # Self-hosted / gateways: no sensible default address from inside a container.
+    "ollama": Preset("ollama", None, False, default_temperature=0.0),
+    "litellm": Preset("openai", None, False, default_temperature=0.0),
+    "openai-compatible": Preset("openai", None, False, default_temperature=0.0),
+    # Hosted.
+    "openai": Preset("openai", "https://api.openai.com/v1", True, max_tokens_field="max_completion_tokens"),
+    "openrouter": Preset("openai", "https://openrouter.ai/api/v1", True),
+    "huggingface": Preset("openai", "https://router.huggingface.co/v1", True, default_temperature=0.0),
+    "gemini": Preset("openai", "https://generativelanguage.googleapis.com/v1beta/openai", True),
+    "anthropic": Preset("anthropic", "https://api.anthropic.com", True),
+    # The resource endpoint (https://<name>.openai.azure.com) is yours; AI_OCR_MODEL is the deployment name.
+    "azure": Preset("azure", None, True, max_tokens_field="max_completion_tokens"),
+}
+DEFAULT_AZURE_API_VERSION = "2024-10-21"
+DEFAULT_OLLAMA_NUM_CTX = 8192
+
+
+def endpoint_problems(provider: str, base_url: str, model: str, api_key: str | None) -> list[str]:
+    """Everything wrong with an endpoint configuration, for startup validation."""
+    preset = PROVIDERS.get(provider)
+    if preset is None:
+        return [f"AI_OCR_PROVIDER must be one of {', '.join(PROVIDERS)} (got {provider!r})."]
+    problems: list[str] = []
+    url = base_url or preset.base_url or ""
+    if not url:
+        problems.append(f"AI_OCR_BASE_URL is required for AI_OCR_PROVIDER={provider}.")
+    else:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            problems.append(f"AI_OCR_BASE_URL must start with http:// or https:// (got {url!r}).")
+    if not model:
+        problems.append("AI_OCR_MODEL is required when AI OCR is enabled.")
+    if preset.key_required and not api_key:
+        problems.append(f"AI_OCR_API_KEY is required for AI_OCR_PROVIDER={provider}.")
+    return problems
+
+
+@dataclass(frozen=True)
+class VisionLLMSettings:
+    provider: str
+    base_url: str
+    model: str
+    api_key: str | None
+    prompt: str = DEFAULT_PROMPT
+    timeout: float = 120.0
+    max_tokens: int = 4096
+    temperature: float | None = None
+    retries: int = 2
+    verify_ssl: bool = True
+    max_dimension: int = 2000
+    num_ctx: int = 0  # Ollama only: context window per request; 0 = server default
+    api_version: str = DEFAULT_AZURE_API_VERSION  # Azure only
+
+    @property
+    def preset(self) -> Preset:
+        return PROVIDERS[self.provider]
+
+    @property
+    def protocol(self) -> str:
+        return self.preset.protocol
+
+    @property
+    def host(self) -> str:
+        return urlsplit(self.base_url).netloc
+
+    def signature(self) -> str:
+        """Identity of everything that changes the transcription, so a cached
+        result is only reused for the same backend, model, prompt and image size."""
+        return "|".join(
+            (
+                self.provider,
+                self.base_url,
+                self.model,
+                self.prompt,
+                str(self.max_dimension),
+                str(self.temperature),
+                str(self.num_ctx),
+            )
+        )
+
+
+def build_settings(
+    provider: str,
+    base_url: str,
+    model: str,
+    api_key: str | None,
+    temperature: float | None = None,
+    **kwargs: Any,
+) -> VisionLLMSettings:
+    """Fill in the preset's defaults; ``endpoint_problems`` must have passed."""
+    preset = PROVIDERS[provider]
+    url = (base_url or preset.base_url or "").rstrip("/")
+    if preset.protocol == "ollama":
+        # Accept the OpenAI-style address people copy from other tools too.
+        for suffix in ("/v1", "/api"):
+            url = url.removesuffix(suffix)
+    return VisionLLMSettings(
+        provider=provider,
+        base_url=url,
+        model=model,
+        api_key=api_key or None,
+        temperature=temperature if temperature is not None else preset.default_temperature,
+        **kwargs,
+    )
+
+
+def encode_image(image: Image.Image, max_dimension: int) -> bytes:
+    """Return the page as JPEG bytes, scaled so its long edge is <= ``max_dimension``.
+
+    Vision models downscale large inputs themselves, so sending more only
+    costs upload time and tokens. ``max_dimension <= 0`` disables scaling.
+    """
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+    longest = max(image.size)
+    if max_dimension > 0 and longest > max_dimension:
+        scale = max_dimension / longest
+        size = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
+        image = image.resize(size, Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    image.save(buf, format="JPEG", quality=JPEG_QUALITY)
+    return buf.getvalue()
+
+
+_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_FENCE = re.compile(r"^```[\w-]*\n(.*?)\n?```$", re.DOTALL)
+_NO_VISION = re.compile(
+    r"(not support|unsupported|does ?n[o']t support|missing data required|no endpoints found|cannot read)"
+    r".{0,60}(image|vision|multimodal)|(image|vision|multimodal).{0,60}(not supported|unsupported)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def clean_transcription(text: str) -> str:
+    """Strip what chat models wrap around a transcription.
+
+    Reasoning models emit ``<think>`` blocks, many models fence their output
+    despite being told not to, and the prompt's sentinel means "blank page".
+    """
+    text = _THINK_BLOCK.sub("", text).strip()
+    fenced = _FENCE.match(text)
+    if fenced:
+        text = fenced.group(1).strip()
+    if text == NO_TEXT_SENTINEL:
+        return ""
+    return text
+
+
+def _error_text(resp: requests.Response) -> str:
+    """The provider's error message (truncated), never the request."""
+    try:
+        data = resp.json()
+    except ValueError:
+        return resp.text[:ERROR_BODY_CHARS].strip()
+    err = data.get("error") if isinstance(data, dict) else None
+    if isinstance(err, dict):
+        err = err.get("message") or err
+    return str(err if err else data)[:ERROR_BODY_CHARS]
+
+
+class VisionLLMClient:
+    def __init__(
+        self,
+        settings: VisionLLMSettings,
+        session: requests.Session | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.settings = settings
+        self._session = session or requests.Session()
+        self._session.verify = settings.verify_ssl
+        self._sleep = sleep
+
+    # -- public ---------------------------------------------------------
+    def transcribe(self, image: Image.Image) -> str:
+        """Transcribe one page image; returns "" for a page with no text."""
+        payload = base64.b64encode(encode_image(image, self.settings.max_dimension)).decode("ascii")
+        url, headers, body = self._build_request(payload)
+        data = self._post(url, headers, body)
+        return clean_transcription(self._extract_text(data))
+
+    # -- request building -------------------------------------------------
+    def _build_request(self, b64_jpeg: str) -> tuple[str, dict[str, str], dict[str, Any]]:
+        s = self.settings
+        if s.protocol == "anthropic":
+            base = s.base_url
+            url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
+            headers = {"content-type": "application/json", "anthropic-version": ANTHROPIC_VERSION}
+            if s.api_key:
+                headers["x-api-key"] = s.api_key
+            body: dict[str, Any] = {
+                "model": s.model,
+                "max_tokens": s.max_tokens,
+                "system": s.prompt,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {"type": "base64", "media_type": "image/jpeg", "data": b64_jpeg},
+                            },
+                            {"type": "text", "text": USER_TURN},
+                        ],
+                    }
+                ],
+            }
+        elif s.protocol == "ollama":
+            url = f"{s.base_url}/api/chat"
+            headers = {"content-type": "application/json"}
+            if s.api_key:  # a reverse proxy in front of Ollama
+                headers["authorization"] = f"Bearer {s.api_key}"
+            options: dict[str, Any] = {"num_predict": s.max_tokens}
+            if s.num_ctx:
+                options["num_ctx"] = s.num_ctx
+            if s.temperature is not None:
+                options["temperature"] = s.temperature
+            return (
+                url,
+                headers,
+                {
+                    "model": s.model,
+                    "stream": False,
+                    "options": options,
+                    "messages": [
+                        {"role": "system", "content": s.prompt},
+                        {"role": "user", "content": USER_TURN, "images": [b64_jpeg]},
+                    ],
+                },
+            )
+        else:  # "openai" and "azure" share the body; only the address and auth differ
+            headers = {"content-type": "application/json"}
+            if s.protocol == "azure":
+                url = (
+                    f"{s.base_url}/openai/deployments/{quote(s.model, safe='')}/chat/completions"
+                    f"?api-version={quote(s.api_version, safe='')}"
+                )
+                if s.api_key:
+                    headers["api-key"] = s.api_key
+            else:
+                url = f"{s.base_url}/chat/completions"
+                if s.api_key:
+                    headers["authorization"] = f"Bearer {s.api_key}"
+            body = {
+                s.preset.max_tokens_field: s.max_tokens,
+                "messages": [
+                    {"role": "system", "content": s.prompt},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": USER_TURN},
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_jpeg}"}},
+                        ],
+                    },
+                ],
+            }
+            if s.protocol != "azure":  # Azure picks the model by deployment in the URL
+                body["model"] = s.model
+        if s.temperature is not None:
+            body["temperature"] = s.temperature
+        return url, headers, body
+
+    # -- transport --------------------------------------------------------
+    def _post(self, url: str, headers: dict[str, str], body: dict[str, Any]) -> dict[str, Any]:
+        s = self.settings
+        for attempt in range(s.retries + 1):
+            last = attempt == s.retries
+            try:
+                resp = self._session.post(url, headers=headers, json=body, timeout=(10.0, s.timeout))
+            except requests.exceptions.ReadTimeout as exc:
+                # Retrying a request that already ran for the full timeout
+                # would only repeat it; slow models need a bigger timeout.
+                raise LLMRequestError(
+                    f"{s.host} didn't answer within {s.timeout:.0f}s; raise AI_OCR_TIMEOUT for slow models"
+                ) from exc
+            except requests.exceptions.SSLError as exc:
+                raise LLMUnavailableError(f"TLS error talking to {s.host}: {exc}") from exc
+            except requests.exceptions.ConnectionError as exc:
+                if last:
+                    raise LLMUnavailableError(f"can't connect to {s.host}: {exc}") from exc
+                self._backoff(attempt, None, f"can't connect to {s.host}")
+                continue
+            except requests.exceptions.RequestException as exc:
+                raise LLMUnavailableError(f"request to {s.host} failed: {exc}") from exc
+
+            status = resp.status_code
+            if status in RETRY_STATUSES:
+                if last:
+                    raise LLMUnavailableError(
+                        f"{s.host} still answering HTTP {status} after retries: {_error_text(resp)}"
+                    )
+                self._backoff(attempt, resp.headers.get("Retry-After"), f"{s.host} answered HTTP {status}")
+                continue
+            if status in UNAVAILABLE_STATUSES:
+                raise LLMUnavailableError(
+                    f"{s.host} refused the request (HTTP {status}): {_error_text(resp)}"
+                )
+            if status >= 400:
+                message = _error_text(resp)
+                if _NO_VISION.search(message):
+                    raise LLMUnavailableError(
+                        f"model {s.model!r} doesn't accept images (HTTP {status}): {message}"
+                    )
+                raise LLMRequestError(f"{s.host} rejected the page (HTTP {status}): {message}")
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise LLMUnavailableError(
+                    f"{s.host} answered HTTP {status} with something that isn't JSON "
+                    f"(wrong AI_OCR_BASE_URL, or a proxy/login page in front?): {resp.text[:100]!r}"
+                ) from exc
+            if not isinstance(data, dict):
+                raise LLMUnavailableError(f"{s.host} answered with unexpected JSON ({type(data).__name__})")
+            return data
+        raise AssertionError("unreachable")  # pragma: no cover - the loop returns or raises
+
+    def _backoff(self, attempt: int, retry_after: str | None, why: str) -> None:
+        delay = min(MAX_BACKOFF_SECONDS, 2.0 * 2**attempt)
+        if retry_after:
+            with contextlib.suppress(ValueError):  # an HTTP-date: keep the computed backoff
+                delay = min(MAX_RETRY_AFTER_SECONDS, max(0.0, float(retry_after)))
+        logger.warning(
+            "%s; retrying in %.0fs (attempt %d/%d)", why, delay, attempt + 1, self.settings.retries
+        )
+        self._sleep(delay)
+
+    # -- response parsing ---------------------------------------------------
+    def _extract_text(self, data: dict[str, Any]) -> str:
+        parsers = {"anthropic": self._parse_anthropic, "ollama": self._parse_ollama}
+        return parsers.get(self.settings.protocol, self._parse_openai)(data)
+
+    def _parse_openai(self, data: dict[str, Any]) -> str:
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            # Some gateways (OpenRouter) report upstream errors inside a 200.
+            err = data.get("error")
+            detail = (err.get("message") if isinstance(err, dict) else err) or "no choices in the response"
+            raise LLMRequestError(f"{self.settings.host}: {str(detail)[:ERROR_BODY_CHARS]}")
+        choice = choices[0]
+        finish = choice.get("finish_reason")
+        if finish == "length":
+            raise LLMRequestError(self._truncated())
+        if finish == "content_filter":
+            raise LLMRequestError(f"{self.settings.host} filtered the response (content_filter)")
+        message = choice.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):  # multi-part content
+            content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+        if content is None:
+            refusal = message.get("refusal") if isinstance(message, dict) else None
+            if refusal:
+                raise LLMRequestError(f"model refused: {str(refusal)[:ERROR_BODY_CHARS]}")
+            return ""
+        if not isinstance(content, str):
+            raise LLMRequestError("unexpected response content type")
+        return content
+
+    def _parse_ollama(self, data: dict[str, Any]) -> str:
+        if data.get("error"):
+            raise LLMRequestError(f"{self.settings.host}: {str(data['error'])[:ERROR_BODY_CHARS]}")
+        if data.get("done_reason") == "length":
+            raise LLMRequestError(self._truncated())
+        message = data.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if content is None:
+            raise LLMRequestError(f"{self.settings.host}: no message in the response")
+        if not isinstance(content, str):
+            raise LLMRequestError("unexpected response content type")
+        return content
+
+    def _parse_anthropic(self, data: dict[str, Any]) -> str:
+        stop = data.get("stop_reason")
+        if stop == "max_tokens":
+            raise LLMRequestError(self._truncated())
+        if stop == "refusal":
+            raise LLMRequestError("model refused to transcribe the page (stop_reason=refusal)")
+        blocks = data.get("content")
+        if not isinstance(blocks, list):
+            err = data.get("error")
+            detail = (err.get("message") if isinstance(err, dict) else err) or "no content in the response"
+            raise LLMRequestError(f"{self.settings.host}: {str(detail)[:ERROR_BODY_CHARS]}")
+        return "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+
+    def _truncated(self) -> str:
+        return (
+            f"the model's answer was cut off at AI_OCR_MAX_TOKENS={self.settings.max_tokens}; "
+            "raise it (a dense page needs more) rather than keep a partial transcription"
+        )

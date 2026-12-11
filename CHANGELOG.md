@@ -8,6 +8,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- AI OCR outage handling: an unreachable LLM never crashes or stops the worker; AI-tagged documents are held and retried every run (blank test page) while `to_ocr` documents carry on, and one note is posted on a held document after `AI_OCR_NOTIFY_AFTER` seconds (default 120) telling you to check the server.
 - AI OCR startup: logs every AI setting, then probes the LLM in the background with a test page and logs connected / NOT connected, retrying until it answers (`AI_OCR_STARTUP_CHECK`).
 - **AI OCR through a vision LLM.** Tag a document `to_ocr_ai`
   (`PAPERLESS_AI_INPUT_TAG`) and its pages are transcribed by a vision model
@@ -18,7 +19,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
   `huggingface`, `gemini`, `azure` (deployments) and `anthropic`, over four wire
   formats; `ollama` uses Ollama's native API so the context window
   (`AI_OCR_NUM_CTX`) can be set per page. A dead or
-  misconfigured backend stops the run and leaves documents queued instead of
+  misconfigured backend holds the AI documents (others keep processing) instead of
   error-tagging them; truncated answers fail rather than saving half a page;
   `AI_OCR_MAX_PAGES` guards against tagging a huge PDF by mistake. The AI tag
   also re-OCRs documents already marked done. See

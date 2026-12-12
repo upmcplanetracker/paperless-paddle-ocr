@@ -126,3 +126,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, tests, dependency lockfile
 [MIT](LICENSE). This project talks to paperless-ngx over its HTTP API only.
 It doesn't bundle or link against paperless-ngx or PaddleOCR source code, so
 their licenses (GPL-3.0 and Apache-2.0) don't apply to this repository.
+
+## Hobby project
+
+I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this fork.

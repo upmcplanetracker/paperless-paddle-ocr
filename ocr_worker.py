@@ -208,6 +208,9 @@ AI_OCR_NOTIFY_AFTER Seconds the LLM must stay unreachable before ONE note is pos
                     held AI document in Paperless (default: 120; 0 = never)
 AI_OCR_STARTUP_CHECK Probe the LLM in the background at startup and log
                     "connected" / "NOT connected" until it answers (default: true)
+AI_OCR_STARTUP_WAIT Seconds to hold the first scan so the startup check can answer first
+                    (default: 60; 0 = don't wait). On timeout the scan runs anyway and
+                    AI-tagged documents are held until the LLM answers
 AI_OCR_NUM_CTX      Ollama only: context window per request, images need a
                      lot (default: 8192; 0 = the server's default)
 AI_OCR_AZURE_API_VERSION
@@ -404,6 +407,7 @@ class Config:
     AI_OCR_VERIFY_SSL = _env_bool("AI_OCR_VERIFY_SSL", True)
     AI_OCR_STARTUP_CHECK = _env_bool("AI_OCR_STARTUP_CHECK", True)
     AI_OCR_NOTIFY_AFTER = _env_int("AI_OCR_NOTIFY_AFTER", 120)
+    AI_OCR_STARTUP_WAIT = _env_int("AI_OCR_STARTUP_WAIT", 60)
     AI_OCR_NUM_CTX = _env_int("AI_OCR_NUM_CTX", vision_llm.DEFAULT_OLLAMA_NUM_CTX)
     AI_OCR_AZURE_API_VERSION = _env_str("AI_OCR_AZURE_API_VERSION", vision_llm.DEFAULT_AZURE_API_VERSION)
 
@@ -1335,6 +1339,33 @@ def start_ai_probe(users: list[PaperlessUser] | None = None) -> list[threading.T
         thread.start()
         threads.append(thread)
     return threads
+
+
+def wait_for_ai_probe(threads: list[threading.Thread], timeout: float | None = None) -> bool:
+    """Hold the first scan until the startup probes finish or ``timeout`` runs out.
+
+    ``timeout`` defaults to AI_OCR_STARTUP_WAIT. Returns True when every probe
+    connected (or none was started), False on timeout or shutdown. A timeout is
+    not an error: the scan proceeds, AI-tagged documents are held while the
+    backend is down, and plain OCR documents are processed as usual.
+    """
+    wait = Config.AI_OCR_STARTUP_WAIT if timeout is None else timeout
+    if not threads or wait <= 0:
+        return True
+    logger.info("AI OCR: waiting up to %gs for the LLM before the first scan...", wait)
+    deadline = time.monotonic() + wait
+    for thread in threads:
+        while thread.is_alive() and not SHUTDOWN.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                logger.warning(
+                    "AI OCR: LLM did not answer within %gs; starting the first scan anyway "
+                    "(AI-tagged documents are held until it does).",
+                    wait,
+                )
+                return False
+            thread.join(min(left, 0.5))
+    return not SHUTDOWN.is_set()
 
 
 def ai_recognizer():
@@ -3446,6 +3477,13 @@ def main() -> None:
             "AI_OCR STARTUP_CHECK   : %s",
             "on (test page sent in background)" if Config.AI_OCR_STARTUP_CHECK else "off",
         )
+        if Config.AI_OCR_STARTUP_CHECK:
+            logger.info(
+                "AI_OCR STARTUP_WAIT    : %s",
+                f"first scan waits up to {Config.AI_OCR_STARTUP_WAIT}s for the LLM"
+                if Config.AI_OCR_STARTUP_WAIT > 0
+                else "off (first scan does not wait)",
+            )
     else:
         logger.info("AI OCR                 : off (set AI_OCR_PROVIDER to enable)")
     logger.info("OCR_DPI / THREADS      : %s / %s", Config.OCR_DPI, Config.OCR_THREADS)
@@ -3468,8 +3506,9 @@ def main() -> None:
         start_health_server()
         prune_results_cache()
         preload_custom_ocr_engine()
-        start_ai_probe(USERS)
+        probes = start_ai_probe(USERS)
         connect_users(USERS)
+        wait_for_ai_probe(probes)
 
         while True:
             # A stop requested during the slow startup steps (model

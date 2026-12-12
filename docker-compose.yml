@@ -73,6 +73,7 @@ services:
       # AI_OCR_MAX_PAGES: "100"      # longer documents fail before any page is sent
       # AI_OCR_NOTIFY_AFTER: "120"    # seconds down before one note is posted in paperless; 0 = never
       # AI_OCR_STARTUP_CHECK: "true"  # background test call at startup; logs connected / NOT connected
+      # AI_OCR_STARTUP_WAIT: "60"  # seconds the first scan waits for the LLM to answer; 0 = no wait
       # AI_OCR_API_KEY goes in .env (hosted providers)
       # PAPERLESS_AI_INPUT_TAG: "to_ocr_ai"
 

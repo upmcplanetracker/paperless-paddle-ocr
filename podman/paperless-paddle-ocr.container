@@ -85,6 +85,7 @@ Environment=OCR_CACHE_DIR=/app/.paddle_cache
 # Environment=AI_OCR_MAX_PAGES=100
 # Environment=AI_OCR_NOTIFY_AFTER=120
 # Environment=AI_OCR_STARTUP_CHECK=true
+# Environment=AI_OCR_STARTUP_WAIT=60
 # Environment=PAPERLESS_AI_INPUT_TAG=to_ocr_ai
 
 # --- Optional: several paperless users -----------------------------------------

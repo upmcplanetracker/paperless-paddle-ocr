@@ -188,6 +188,12 @@ PAPERLESS_AI_INPUT_TAG
                      wins over the input tag and also re-OCRs documents
                      already marked processed
 AI_OCR_MODEL        Model name, must accept images (required)
+AI_OCR_TAG_MODELS   Extra AI tags that pick a different model on the same
+                     backend: "tag=model, tag=model" (default: none), e.g.
+                     to_ocr_ai_fast=qwen-3b,to_ocr_ai_hq=qwen-7b. Plain
+                     PAPERLESS_AI_INPUT_TAG documents use AI_OCR_MODEL
+AI_OCR_FALLBACK     Retry a page the LLM returned empty with PaddleOCR
+                     (default: true)
 AI_OCR_BASE_URL     Required for ollama/litellm/openai-compatible; overrides
                      the default URL of the others
 AI_OCR_API_KEY      Required for the hosted providers
@@ -392,6 +398,8 @@ class Config:
     AI_OCR_PROVIDER = _env_str("AI_OCR_PROVIDER").lower()
     AI_OCR_BASE_URL = _env_str("AI_OCR_BASE_URL").rstrip("/")
     AI_OCR_MODEL = _env_str("AI_OCR_MODEL")
+    AI_OCR_TAG_MODELS = _env_str("AI_OCR_TAG_MODELS")
+    AI_OCR_FALLBACK = _env_bool("AI_OCR_FALLBACK", True)
     AI_OCR_API_KEY = _env_str("AI_OCR_API_KEY") or None
     AI_OCR_PROMPT = _env_str("AI_OCR_PROMPT") or vision_llm.DEFAULT_PROMPT
     AI_OCR_TIMEOUT = _env_float("AI_OCR_TIMEOUT", 120)
@@ -974,10 +982,73 @@ def resolve_ai_tag_id() -> int | None:
     return get_or_create_tag_id(ai_tag) if ai_tag else None
 
 
+def parse_ai_tag_models(raw: str) -> dict[str, str]:
+    """Parse AI_OCR_TAG_MODELS ("tag=model, tag=model") into {tag name: model}.
+
+    Tag names must be unique case-insensitively (paperless matches names with
+    ``name__iexact``). Raises ValueError describing the bad entry.
+    """
+    mapping: dict[str, str] = {}
+    seen: set[str] = set()
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        tag, sep, model = entry.partition("=")
+        tag, model = tag.strip(), model.strip()
+        if not sep or not tag or not model:
+            raise ValueError(f"AI_OCR_TAG_MODELS entry {entry!r} must look like 'tag=model'.")
+        if tag.lower() in seen:
+            raise ValueError(f"AI_OCR_TAG_MODELS lists tag {tag!r} more than once.")
+        seen.add(tag.lower())
+        mapping[tag] = model
+    return mapping
+
+
+def ai_tag_models() -> dict[str, str]:
+    """Routed AI tag -> model name (empty when AI OCR is off or none are set)."""
+    return parse_ai_tag_models(Config.AI_OCR_TAG_MODELS) if ai_enabled() else {}
+
+
+def ai_tag_names() -> list[str]:
+    """Every tag that sends a document to the LLM: the AI tag, then the routed ones."""
+    base = ai_tag_name()
+    return [base, *ai_tag_models()] if base else []
+
+
+def resolve_ai_tag_ids() -> set[int]:
+    """Paperless IDs of every AI tag (created if missing); empty when AI OCR is off."""
+    return {i for i in (get_or_create_tag_id(name) for name in ai_tag_names()) if i}
+
+
+class AITagConflictError(ValueError):
+    """A document carries AI tags that pick different models."""
+
+    def __init__(self, tags: list[str]) -> None:
+        super().__init__(f"AI tags pick different models: {', '.join(tags)}")
+        self.tags = tags
+
+
+def select_ai_model_for_doc(tag_ids: list[int]) -> tuple[str | None, list[str]]:
+    """Pick the LLM model for a document from its routed AI tags.
+
+    Returns ``(model, matched_tag_names)``; ``model`` is None when only the
+    plain AI tag matched (use AI_OCR_MODEL). Routed tags that name different
+    models raise AITagConflictError rather than guessing.
+    """
+    routed = ai_tag_models()
+    doc_tags = set(tag_ids)
+    matched = [name for name in routed if get_or_create_tag_id(name) in doc_tags]
+    if not matched:
+        return None, []
+    if len({routed[name] for name in matched}) > 1:
+        raise AITagConflictError(matched)
+    return routed[matched[0]], matched
+
+
 def input_tag_names() -> list[str | None]:
-    """Tags that queue a document: the input tag, plus the AI tag when AI OCR is on."""
-    ai_tag = ai_tag_name()
-    return [Config.PAPERLESS_INPUT_TAG, *([ai_tag] if ai_tag else [])]
+    """Tags that queue a document: the input tag, plus the AI tags when AI OCR is on."""
+    return [Config.PAPERLESS_INPUT_TAG, *ai_tag_names()]
 
 
 def ai_api_key(user: PaperlessUser | None = None) -> str | None:
@@ -986,12 +1057,15 @@ def ai_api_key(user: PaperlessUser | None = None) -> str | None:
     return (user.ai_key if user else None) or Config.AI_OCR_API_KEY
 
 
-def ai_settings(user: PaperlessUser | None = None) -> vision_llm.VisionLLMSettings:
-    """Vision-LLM settings from the environment (validated at startup)."""
+def ai_settings(user: PaperlessUser | None = None, model: str | None = None) -> vision_llm.VisionLLMSettings:
+    """Vision-LLM settings from the environment (validated at startup).
+
+    ``model`` overrides AI_OCR_MODEL for a document routed by AI_OCR_TAG_MODELS.
+    """
     return vision_llm.build_settings(
         Config.AI_OCR_PROVIDER,
         Config.AI_OCR_BASE_URL,
-        Config.AI_OCR_MODEL,
+        model or Config.AI_OCR_MODEL,
         ai_api_key(user),
         temperature=Config.AI_OCR_TEMPERATURE,
         prompt=Config.AI_OCR_PROMPT,
@@ -1006,20 +1080,29 @@ def ai_settings(user: PaperlessUser | None = None) -> vision_llm.VisionLLMSettin
 
 
 _AI_CLIENT: vision_llm.VisionLLMClient | None = None
+_AI_MODEL_CLIENTS: dict[str, vision_llm.VisionLLMClient] = {}
 
 
-def get_ai_client() -> vision_llm.VisionLLMClient:
-    """The shared vision-LLM client. Its session is separate from SESSION on
-    purpose: SESSION carries the paperless API token, which must never be
-    sent to an LLM provider."""
+def get_ai_client(model: str | None = None) -> vision_llm.VisionLLMClient:
+    """The shared vision-LLM client for ``model`` (default: AI_OCR_MODEL).
+
+    Its session is separate from SESSION on purpose: SESSION carries the
+    paperless API token, which must never be sent to an LLM provider.
+    """
     global _AI_CLIENT
+    if model and model != Config.AI_OCR_MODEL:
+        if model not in _AI_MODEL_CLIENTS:
+            _AI_MODEL_CLIENTS[model] = vision_llm.VisionLLMClient(
+                ai_settings(model=model), sleep=_interruptible_sleep
+            )
+        return _AI_MODEL_CLIENTS[model]
     if _AI_CLIENT is None:
         _AI_CLIENT = vision_llm.VisionLLMClient(ai_settings(), sleep=_interruptible_sleep)
     return _AI_CLIENT
 
 
-def describe_ai_backend() -> str:
-    settings = ai_settings()
+def describe_ai_backend(model: str | None = None) -> str:
+    settings = ai_settings(model=model)
     return f"{settings.provider} / {settings.model} @ {settings.host}"
 
 
@@ -1211,6 +1294,7 @@ def use_user(user: PaperlessUser) -> None:
     LOG_USER.set(user.name)
     AI_HEALTH = user.health
     _AI_CLIENT = None
+    _AI_MODEL_CLIENTS.clear()
     SESSION.headers["Authorization"] = f"Token {user.token}"
     _TAG_ID_CACHE.clear()
 
@@ -1227,7 +1311,7 @@ def notify_ai_down(doc_id: int) -> None:
         f"paperless-paddle-ocr: cannot reach the AI OCR backend ({describe_ai_backend()}"
         f"{f', user {CURRENT_USER.name}' if CURRENT_USER and CURRENT_USER.name else ''}) "
         f"for {max(1, round(AI_HEALTH.outage_seconds() / 60))}+ minute(s). Documents tagged "
-        f"'{ai_tag_name()}' are on hold and stay tagged; {regular} documents are processed normally. "
+        f"{', '.join(repr(n) for n in ai_tag_names())} are on hold and stay tagged; {regular} documents are processed normally. "
         "The worker tests the backend again at the start of every run, but please check the AI "
         "server manually. This note is posted once per outage."
     )
@@ -1337,16 +1421,186 @@ def start_ai_probe(users: list[PaperlessUser] | None = None) -> list[threading.T
     return threads
 
 
-def ai_recognizer():
-    """Page recognizer for _ocr_pages that transcribes with the vision LLM."""
-    client = get_ai_client()
+@dataclass
+class AIDocStats:
+    """What one document cost on the LLM during this run (resumed pages excluded)."""
 
-    def recognize(image: Image.Image) -> tuple[str, float | None]:
+    model: str = ""
+    pages: int = 0  # pages sent to the LLM
+    seconds: float = 0.0  # time spent waiting on the LLM
+    tokens_in: int = 0
+    tokens_out: int = 0
+    tokens_reported: bool = False  # the backend sent usage numbers at least once
+    fallback_pages: int = 0  # empty LLM pages retried with PaddleOCR
+    fallback_found: int = 0  # ...of which PaddleOCR found text
+    fallback_seconds: float = 0.0
+
+    def describe(self) -> str:
+        """One log line: pages, time, tokens and fallbacks."""
+        per_page = f" ({self.seconds / self.pages:.1f}s/page)" if self.pages else ""
+        tokens = f"{self.tokens_in:,}/{self.tokens_out:,}" if self.tokens_reported else "not reported"
+        line = (
+            f"{self.pages} page(s) via {self.model} in {self.seconds:.1f}s{per_page}, tokens in/out {tokens}"
+        )
+        if self.fallback_pages:
+            line += (
+                f"; {self.fallback_pages} empty page(s) retried with PaddleOCR "
+                f"({self.fallback_found} had text)"
+            )
+        return line
+
+
+@dataclass
+class RunStats:
+    """Counters for one polling run, logged by ``log_run_summary``."""
+
+    started: float = field(default_factory=time.monotonic)
+    docs_paddle: int = 0
+    docs_ai: int = 0
+    docs_cached: int = 0  # finished from a cached result of an earlier failed update
+    docs_failed: int = 0
+    docs_held: int = 0  # AI documents left queued because the LLM was unreachable
+    paddle_seconds: float = 0.0
+    ai_pages: int = 0
+    ai_seconds: float = 0.0
+    ai_tokens_in: int = 0
+    ai_tokens_out: int = 0
+    ai_tokens_reported: bool = False
+    ai_fallback_pages: int = 0
+    ai_errors: int = 0  # LLM requests that failed (unreachable or rejected)
+
+    def add_ai(self, ai: AIDocStats) -> None:
+        self.ai_pages += ai.pages
+        self.ai_seconds += ai.seconds
+        self.ai_tokens_in += ai.tokens_in
+        self.ai_tokens_out += ai.tokens_out
+        self.ai_tokens_reported = self.ai_tokens_reported or ai.tokens_reported
+        self.ai_fallback_pages += ai.fallback_pages
+        self.paddle_seconds += ai.fallback_seconds
+
+    def idle(self) -> bool:
+        return not (
+            self.docs_paddle or self.docs_ai or self.docs_cached or self.docs_failed or self.docs_held
+        )
+
+
+RUN_STATS = RunStats()
+
+
+def log_run_summary(stats: RunStats | None = None) -> None:
+    """Log what the run did: documents by engine, failures, held, time and AI usage."""
+    stats = stats or RUN_STATS
+    took = time.monotonic() - stats.started
+    if stats.idle():
+        logger.info("Run summary: nothing processed (%.1fs)", took)
+        return
+    extras = [
+        f"{n} {label}"
+        for n, label in (
+            (stats.docs_cached, "from cache"),
+            (stats.docs_failed, "failed"),
+            (stats.docs_held, "held (AI unreachable)"),
+        )
+        if n
+    ]
+    done = stats.docs_paddle + stats.docs_ai
+    logger.info(
+        "Run summary (%.1fs): %d OCR'd (%d PaddleOCR, %d AI)%s",
+        took,
+        done,
+        stats.docs_paddle,
+        stats.docs_ai,
+        "; " + ", ".join(extras) if extras else "",
+    )
+    if stats.paddle_seconds:
+        logger.info("Run summary: PaddleOCR time %.1fs", stats.paddle_seconds)
+    if ai_enabled() and (stats.docs_ai or stats.ai_errors or stats.ai_pages):
+        tokens = (
+            f"{stats.ai_tokens_in:,}/{stats.ai_tokens_out:,}" if stats.ai_tokens_reported else "not reported"
+        )
+        per_page = f" ({stats.ai_seconds / stats.ai_pages:.1f}s/page)" if stats.ai_pages else ""
+        logger.info(
+            "Run summary: AI %d page(s) in %.1fs%s, tokens in/out %s, %d empty page(s) retried with "
+            "PaddleOCR, %d LLM error(s)",
+            stats.ai_pages,
+            stats.ai_seconds,
+            per_page,
+            tokens,
+            stats.ai_fallback_pages,
+            stats.ai_errors,
+        )
+
+
+class AIPageRecognizer:
+    """Page recognizer for _ocr_pages that transcribes with the vision LLM.
+
+    A page the LLM answers with nothing (empty, or the prompt's no-text
+    sentinel) is retried with PaddleOCR when AI_OCR_FALLBACK is on, because
+    a blank answer is the usual way a weak model fails on a page that does
+    have text. A request the LLM rejects is not retried this way: it raises,
+    so a wrong model name can't quietly turn every page into PaddleOCR.
+    """
+
+    def __init__(self, client: vision_llm.VisionLLMClient, stats: AIDocStats, doc_id: int | None = None):
+        self.client = client
+        self.stats = stats
+        self.doc_id = doc_id
+        self.page = 0  # pages already done; extract_text sets it when resuming a checkpoint
+        self._engine_failed = False
+
+    def __call__(self, image: Image.Image) -> tuple[str, float | None]:
+        self.page += 1
         # to_bgr_array flattens transparency, 16-bit and CMYK images; flip it back to RGB.
         rgb = Image.fromarray(np.ascontiguousarray(to_bgr_array(image)[:, :, ::-1]))
-        return client.transcribe(rgb), None
+        started = time.monotonic()
+        try:
+            text, usage = self.client.transcribe_with_usage(rgb)
+        finally:
+            self.stats.seconds += time.monotonic() - started
+        self.stats.pages += 1
+        if usage.tokens_in is not None or usage.tokens_out is not None:
+            self.stats.tokens_reported = True
+            self.stats.tokens_in += usage.tokens_in or 0
+            self.stats.tokens_out += usage.tokens_out or 0
+        if text.strip() or not Config.AI_OCR_FALLBACK or self._engine_failed:
+            return text, None
+        return self._fallback(image)
 
-    return recognize
+    def _fallback(self, image: Image.Image) -> tuple[str, float | None]:
+        """Retry an empty page with PaddleOCR; an empty result stays empty."""
+        logger.info(
+            "[DOC:%s] Page %d: the LLM returned no text; retrying it with PaddleOCR", self.doc_id, self.page
+        )
+        started = time.monotonic()
+        try:
+            text, conf = ocr_image(get_ocr_engine(None), image)
+        except Exception as exc:  # noqa: BLE001 - the fallback must never fail a document
+            self._engine_failed = True
+            logger.warning(
+                "[DOC:%s] PaddleOCR fallback unavailable, keeping the LLM's empty page: %s", self.doc_id, exc
+            )
+            return "", None
+        finally:
+            self.stats.fallback_seconds += time.monotonic() - started
+        self.stats.fallback_pages += 1
+        if text.strip():
+            self.stats.fallback_found += 1
+            logger.info(
+                "[DOC:%s] Page %d: PaddleOCR found %d word(s)", self.doc_id, self.page, len(text.split())
+            )
+        else:
+            logger.info(
+                "[DOC:%s] Page %d: PaddleOCR also found no text (blank page?)", self.doc_id, self.page
+            )
+        return text, conf
+
+
+def ai_recognizer(
+    stats: AIDocStats | None = None, model: str | None = None, doc_id: int | None = None
+) -> AIPageRecognizer:
+    """Page recognizer for _ocr_pages that transcribes with the vision LLM."""
+    client = get_ai_client(model)
+    return AIPageRecognizer(client, stats or AIDocStats(model=client.settings.model), doc_id)
 
 
 _HIGH_BIT_DEPTH_MODES = frozenset({"I", "I;16", "I;16B", "I;16L", "I;16N", "F"})
@@ -1587,6 +1841,8 @@ def extract_text(
     model_kwargs: ModelKwargs | None = None,
     checkpoint: PageCheckpoint | None = None,
     ai: bool = False,
+    ai_stats: AIDocStats | None = None,
+    ai_model: str | None = None,
 ) -> str:
     """Extract text from a PDF or image using PaddleOCR, or a vision LLM with ``ai``.
 
@@ -1600,10 +1856,11 @@ def extract_text(
 
     With ``ai`` the pages go to the vision LLM at AI_OCR_DPI instead (see
     vision_llm.py); a document over AI_OCR_MAX_PAGES raises AIPageLimitError
-    before any page is sent.
+    before any page is sent. ``ai_model`` overrides AI_OCR_MODEL (tag routing)
+    and ``ai_stats`` collects the document's LLM usage for the log.
     """
     if ai:
-        ocr, recognize, dpi = None, ai_recognizer(), Config.AI_OCR_DPI
+        ocr, recognize, dpi = None, ai_recognizer(ai_stats, ai_model, doc_id), Config.AI_OCR_DPI
     else:
         ocr, recognize, dpi = get_ocr_engine(model_kwargs), None, Config.OCR_DPI
 
@@ -1619,6 +1876,8 @@ def extract_text(
         total_pages = pdf_page_count(file_content, doc_id)
         check_page_limit(total_pages)
         done, on_page = _resume_from_checkpoint(checkpoint, total_pages, doc_id)
+        if recognize is not None:
+            recognize.page = len(done)
         logger.info("[DOC:%s] OCR'ing %d page(s) at %d DPI", doc_id, total_pages, dpi)
         pages = iter_pdf_page_images(file_content, dpi, doc_id, start_page=len(done) + 1)
         parts = _ocr_pages(ocr, pages, total_pages, doc_id, done, on_page, recognize)
@@ -1636,6 +1895,8 @@ def extract_text(
             total_pages = image_frame_count(image, mime_type)
             check_page_limit(total_pages)
             done, on_page = _resume_from_checkpoint(checkpoint, total_pages, doc_id)
+            if recognize is not None:
+                recognize.page = len(done)
             if total_pages > 1:
                 logger.info("[DOC:%s] OCR'ing %d image page(s)", doc_id, total_pages)
             frames = iter_image_frames(image, mime_type, doc_id, start_page=len(done) + 1)
@@ -1967,17 +2228,19 @@ def fetch_candidate_documents() -> list[dict]:
     # The AI tag is an explicit request for the vision LLM, so unlike the
     # regular input tag it also picks up documents already marked processed
     # (e.g. one PaddleOCR read badly); the tag is removed once it's done.
-    ai_tag_id = resolve_ai_tag_id()
-    if ai_tag_id:
-        ai_params: dict = {"page_size": 100, "fields": "id,title,tags", "tags__id": ai_tag_id}
-        if processing_tag_id:
-            ai_params["tags__id__none"] = str(processing_tag_id)
+    ai_tag_ids = sorted(resolve_ai_tag_ids())
+    if ai_tag_ids:
         listed = {d.get("id") for d in docs}
-        ai_docs = [
-            d
-            for d in _paginate_documents(ai_params)
-            if ai_tag_id in get_tag_ids_from_doc(d) and d.get("id") not in listed
-        ]
+        ai_docs = []
+        for ai_tag_id in ai_tag_ids:
+            ai_params: dict = {"page_size": 100, "fields": "id,title,tags", "tags__id": ai_tag_id}
+            if processing_tag_id:
+                ai_params["tags__id__none"] = str(processing_tag_id)
+            for d in _paginate_documents(ai_params):
+                # A document with two AI tags is listed under both; keep it once.
+                if ai_tag_id in get_tag_ids_from_doc(d) and d.get("id") not in listed:
+                    listed.add(d.get("id"))
+                    ai_docs.append(d)
         docs = sorted(docs + ai_docs, key=lambda d: d.get("id") or 0)
 
     return docs
@@ -2373,11 +2636,11 @@ def recover_stale_claims() -> None:
     if not processing_tag_id:
         return
     input_tag_id = get_or_create_tag_id(Config.PAPERLESS_INPUT_TAG)
-    ai_tag_id = resolve_ai_tag_id()
+    ai_tag_ids = resolve_ai_tag_ids()
     # A claimed document carries the processing tag plus whichever tag queued
     # it. With AI OCR on that may be either, so the input tag can't be required.
-    queue_ids = {i for i in (input_tag_id, ai_tag_id) if i}
-    required = [processing_tag_id] + ([input_tag_id] if input_tag_id and not ai_tag_id else [])
+    queue_ids = {i for i in (input_tag_id, *ai_tag_ids) if i}
+    required = [processing_tag_id] + ([input_tag_id] if input_tag_id and not ai_tag_ids else [])
 
     params = {"page_size": 100, "fields": "id,title,tags", "tags__id__all": ",".join(map(str, required))}
     stale = [
@@ -2472,9 +2735,7 @@ def reject_model_tag_conflict(doc_id: int, model_tags: list[str]) -> None:
     if Config.PAPERLESS_DRY_RUN:
         return
     try:
-        new_tags = update_document(
-            doc_id, add=[Config.PAPERLESS_ERROR_TAG], remove=[Config.PAPERLESS_INPUT_TAG]
-        )
+        new_tags = update_document(doc_id, add=[Config.PAPERLESS_ERROR_TAG], remove=input_tag_names())
         logger.info("[DOC:%s] Updated tags after model tag conflict -> %s", doc_id, new_tags)
     except (requests.RequestException, DocumentGoneError) as exc:
         logger.error("[DOC:%s] Failed to update tags after model tag conflict: %s", doc_id, exc)
@@ -2506,8 +2767,7 @@ def process_document(doc: dict) -> None:
     input_tag_id = get_or_create_tag_id(Config.PAPERLESS_INPUT_TAG)
     # The AI tag wins over the input tag and any model tag: someone applied it
     # on purpose to get the vision LLM instead of PaddleOCR.
-    ai_tag_id = resolve_ai_tag_id()
-    use_ai = bool(ai_tag_id and ai_tag_id in doc_tags)
+    use_ai = bool(resolve_ai_tag_ids() & set(doc_tags))
     if input_tag_id and input_tag_id not in doc_tags and not use_ai:
         logger.info("[DOC:%s] Skipping %s: input tag removed since this run started", doc_id, title)
         return
@@ -2523,12 +2783,18 @@ def process_document(doc: dict) -> None:
     # Pick the model before downloading: a conflict is decided by tags alone.
     model_kwargs: ModelKwargs | None = None
     model_tags: list[str] = []
+    ai_model: str | None = None
     if use_ai:
+        try:
+            ai_model, routed_tags = select_ai_model_for_doc(doc_tags)
+        except AITagConflictError as exc:
+            reject_model_tag_conflict(doc_id, exc.tags)
+            return
         logger.info(
             "[DOC:%s] Using AI OCR via %s (tag %s); page images are sent to that server",
             doc_id,
-            describe_ai_backend(),
-            ai_tag_name(),
+            describe_ai_backend(ai_model),
+            ", ".join(routed_tags) or ai_tag_name(),
         )
     else:
         try:
@@ -2569,7 +2835,7 @@ def process_document(doc: dict) -> None:
     cache_key = _result_cache_key(
         checksum,
         {} if use_ai else (model_kwargs or resolve_ocr_model_kwargs()),
-        ai_signature=ai_settings().signature() if use_ai else None,
+        ai_signature=ai_settings(model=ai_model).signature() if use_ai else None,
     )
     cached_text = _load_cached_text(doc_id, cache_key)
 
@@ -2625,8 +2891,11 @@ def process_document(doc: dict) -> None:
             len(cached_text),
         )
         extracted_text = cached_text
+        RUN_STATS.docs_cached += 1
     else:
         checkpoint = PageCheckpoint(_checkpoint_path(doc_id, cache_key), doc_id)
+        ai_stats = AIDocStats(model=ai_model or Config.AI_OCR_MODEL)
+        ocr_started = time.monotonic()
         try:
             extracted_text = extract_text(
                 file_content,
@@ -2635,6 +2904,7 @@ def process_document(doc: dict) -> None:
                 model_kwargs=model_kwargs,
                 checkpoint=checkpoint,
                 ai=use_ai,
+                **({"ai_stats": ai_stats, "ai_model": ai_model} if use_ai else {}),
             )
         except ShutdownRequested:
             release_claim_for_shutdown(doc_id, claimed)
@@ -2643,10 +2913,17 @@ def process_document(doc: dict) -> None:
             # Not this document's fault, and the next AI document would fail
             # the same way: leave it queued; run_once holds the rest.
             logger.error("[DOC:%s] AI OCR backend unavailable: %s", doc_id, exc)
+            RUN_STATS.ai_errors += 1
+            RUN_STATS.docs_held += 1
+            RUN_STATS.add_ai(ai_stats)
             release_claim_backend_unavailable(doc_id, claimed)
             AI_HEALTH.mark_down()
             raise AIBackendUnavailableError(f"AI OCR backend unavailable: {exc}") from exc
         except Exception as exc:  # noqa: BLE001 - one bad doc shouldn't kill the run
+            RUN_STATS.docs_failed += 1
+            if isinstance(exc, vision_llm.LLMRequestError):
+                RUN_STATS.ai_errors += 1
+            RUN_STATS.add_ai(ai_stats)
             # A known, explained failure doesn't need a traceback.
             logger.error(
                 "[DOC:%s] OCR failed: %s",
@@ -2676,6 +2953,12 @@ def process_document(doc: dict) -> None:
             # A real document went through, so the backend works: end any
             # outage (and its on-disk note marker) a test page reported.
             AI_HEALTH.mark_up()
+            RUN_STATS.docs_ai += 1
+            RUN_STATS.add_ai(ai_stats)
+            logger.info("[DOC:%s] AI OCR: %s", doc_id, ai_stats.describe())
+        else:
+            RUN_STATS.docs_paddle += 1
+            RUN_STATS.paddle_seconds += time.monotonic() - ocr_started
         # Keep the page checkpoint if the full result couldn't be cached: it
         # still holds every page, so a retry needs no OCR either way.
         if _save_cached_text(doc_id, cache_key, extracted_text):
@@ -3045,7 +3328,9 @@ def validate_ai_config() -> list[str]:
     """
     if not ai_enabled():
         stray = [
-            name for name in ("AI_OCR_MODEL", "AI_OCR_BASE_URL", "AI_OCR_API_KEY") if getattr(Config, name)
+            name
+            for name in ("AI_OCR_MODEL", "AI_OCR_BASE_URL", "AI_OCR_API_KEY", "AI_OCR_TAG_MODELS")
+            if getattr(Config, name)
         ]
         stray += [f"AI_OCR_API_KEY_{u.name.upper()}" for u in USERS if u.ai_key]
         if stray:
@@ -3061,6 +3346,34 @@ def validate_ai_config() -> list[str]:
                 errors.append(problem)
     if not Config.PAPERLESS_AI_INPUT_TAG:
         errors.append("PAPERLESS_AI_INPUT_TAG must not be empty when AI OCR is enabled.")
+    try:
+        routed = parse_ai_tag_models(Config.AI_OCR_TAG_MODELS)
+    except ValueError as exc:
+        errors.append(str(exc))
+        routed = {}
+    if routed:
+        try:
+            paddle_tags = list(get_tag_models())
+        except ValueError:  # reported by validate_ocr_model_config
+            paddle_tags = []
+        taken = {
+            name.lower(): var
+            for var, name in (
+                ("PAPERLESS_INPUT_TAG", Config.PAPERLESS_INPUT_TAG),
+                ("PAPERLESS_OUTPUT_TAG", Config.PAPERLESS_OUTPUT_TAG),
+                ("PAPERLESS_ERROR_TAG", Config.PAPERLESS_ERROR_TAG),
+                ("PAPERLESS_PROCESSING_TAG", Config.PAPERLESS_PROCESSING_TAG),
+                ("PAPERLESS_PROCESSED_TAG", Config.PAPERLESS_PROCESSED_TAG),
+                ("PAPERLESS_AI_INPUT_TAG", Config.PAPERLESS_AI_INPUT_TAG),
+                *(("OCR_TAG_MODELS", tag) for tag in paddle_tags),
+            )
+            if name
+        }
+        for tag in routed:
+            if tag.lower() in taken:
+                errors.append(
+                    f"AI_OCR_TAG_MODELS tag {tag!r} is also {taken[tag.lower()]}; use a separate tag."
+                )
     if not Config.PAPERLESS_INPUT_TAG:
         errors.append("AI OCR needs PAPERLESS_INPUT_TAG so documents can be told apart from the AI queue.")
     for name, value in (
@@ -3183,7 +3496,7 @@ def ensure_model_tags_exist() -> None:
     """
     for tag in get_tag_models():
         get_or_create_tag_id(tag)
-    resolve_ai_tag_id()
+    resolve_ai_tag_ids()
 
 
 def required_tag_names() -> list[str]:
@@ -3273,26 +3586,31 @@ def run_users(users: list[PaperlessUser] | None = None) -> None:
     about the shared engine or the process, not one account.
     """
     users = users or USERS
-    if len(users) <= 1:
-        if users:
-            use_user(users[0])
-        run_once()
-        return
-    failed: list[str] = []
-    for user in users:
-        if SHUTDOWN.is_set():
-            raise ShutdownRequested
-        logger.info("--- User %s ---", user.label)
-        use_user(user)
-        try:
+    global RUN_STATS
+    RUN_STATS = RunStats()
+    try:
+        if len(users) <= 1:
+            if users:
+                use_user(users[0])
             run_once()
-        except (OCREngineUnavailableError, ShutdownRequested):
-            raise
-        except Exception as exc:  # noqa: BLE001 - one user's failure must not starve the others
-            logger.error("Run failed for user %s: %s", user.label, exc, exc_info=True)
-            failed.append(user.label)
-    if failed:
-        raise RuntimeError(f"Run failed for user(s): {', '.join(failed)}")
+            return
+        failed: list[str] = []
+        for user in users:
+            if SHUTDOWN.is_set():
+                raise ShutdownRequested
+            logger.info("--- User %s ---", user.label)
+            use_user(user)
+            try:
+                run_once()
+            except (OCREngineUnavailableError, ShutdownRequested):
+                raise
+            except Exception as exc:  # noqa: BLE001 - one user's failure must not starve the others
+                logger.error("Run failed for user %s: %s", user.label, exc, exc_info=True)
+                failed.append(user.label)
+        if failed:
+            raise RuntimeError(f"Run failed for user(s): {', '.join(failed)}")
+    finally:
+        log_run_summary()
 
 
 def run_once() -> None:
@@ -3313,10 +3631,10 @@ def run_once() -> None:
     docs = fetch_candidate_documents()
     logger.info("Found %d document(s) to process", len(docs))
 
-    ai_tag_id = resolve_ai_tag_id()
+    ai_tag_ids = resolve_ai_tag_ids()
 
     def is_ai_doc(doc: dict) -> bool:
-        return bool(ai_tag_id) and ai_tag_id in get_tag_ids_from_doc(doc)
+        return bool(ai_tag_ids & set(get_tag_ids_from_doc(doc)))
 
     ai_docs = [d for d in docs if is_ai_doc(d)]
     hold_ai = bool(ai_docs) and not ai_gate(ai_docs)
@@ -3326,6 +3644,7 @@ def run_once() -> None:
             raise ShutdownRequested
         if hold_ai and is_ai_doc(doc):
             logger.info("[DOC:%s] Held: AI OCR backend is unreachable", doc.get("id"))
+            RUN_STATS.docs_held += 1
             continue
         try:
             process_document(doc)
@@ -3415,6 +3734,12 @@ def main() -> None:
     if ai_enabled():
         ai = ai_settings()
         logger.info("AI OCR                 : on, tag %s (pages are sent to that server)", ai_tag_name())
+        for tag, model in ai_tag_models().items():
+            logger.info("AI_OCR TAG MODEL       : %s -> %s", tag, model)
+        logger.info(
+            "AI_OCR FALLBACK        : %s",
+            "on (a page the LLM leaves empty is retried with PaddleOCR)" if Config.AI_OCR_FALLBACK else "off",
+        )
         logger.info("AI_OCR PROVIDER/MODEL  : %s (%s) / %s", ai.provider, ai.protocol, ai.model)
         logger.info("AI_OCR BASE_URL        : %s", ai.base_url)
         logger.info("AI_OCR API_KEY         : %s", "set" if ai.api_key else "(none)")

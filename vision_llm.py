@@ -76,6 +76,14 @@ MAX_RETRY_AFTER_SECONDS = 60.0
 ERROR_BODY_CHARS = 300
 
 
+@dataclass(frozen=True)
+class Usage:
+    """Token counts a backend reported for one request (None = not reported)."""
+
+    tokens_in: int | None = None
+    tokens_out: int | None = None
+
+
 class LLMError(Exception):
     """Base class for vision-LLM failures."""
 
@@ -275,10 +283,14 @@ class VisionLLMClient:
     # -- public ---------------------------------------------------------
     def transcribe(self, image: Image.Image) -> str:
         """Transcribe one page image; returns "" for a page with no text."""
+        return self.transcribe_with_usage(image)[0]
+
+    def transcribe_with_usage(self, image: Image.Image) -> tuple[str, Usage]:
+        """Like ``transcribe``, plus the token counts the backend reported."""
         payload = base64.b64encode(encode_image(image, self.settings.max_dimension)).decode("ascii")
         url, headers, body = self._build_request(payload)
         data = self._post(url, headers, body)
-        return clean_transcription(self._extract_text(data))
+        return clean_transcription(self._extract_text(data)), self._extract_usage(data)
 
     def probe(self) -> float:
         """Send a blank 224x224 page through the normal request path; returns seconds taken.
@@ -452,6 +464,22 @@ class VisionLLMClient:
     def _extract_text(self, data: dict[str, Any]) -> str:
         parsers = {"anthropic": self._parse_anthropic, "ollama": self._parse_ollama}
         return parsers.get(self.settings.protocol, self._parse_openai)(data)
+
+    def _extract_usage(self, data: dict[str, Any]) -> Usage:
+        """Token counts from the response; fields a backend omits stay None."""
+
+        def count(value: Any) -> int | None:
+            return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+        protocol = self.settings.protocol
+        if protocol == "ollama":
+            return Usage(count(data.get("prompt_eval_count")), count(data.get("eval_count")))
+        usage = data.get("usage")
+        if not isinstance(usage, dict):
+            return Usage()
+        if protocol == "anthropic":
+            return Usage(count(usage.get("input_tokens")), count(usage.get("output_tokens")))
+        return Usage(count(usage.get("prompt_tokens")), count(usage.get("completion_tokens")))
 
     def _parse_openai(self, data: dict[str, Any]) -> str:
         choices = data.get("choices")

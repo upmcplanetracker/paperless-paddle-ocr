@@ -545,10 +545,13 @@ PaddleOCR found.
 Each AI document logs one line when it is done:
 
 ```
-[DOC:57] AI OCR: 4 page(s) via ppocr-vl-7b in 41.2s (10.3s/page), tokens in/out 4,210/980; 1 empty page(s) retried with PaddleOCR (1 had text)
+[DOC:57] AI OCR: 4 page(s) via ppocr-vl-7b, scan 43.0s (LLM 41.2s, 10.3s/page), tokens in/out 4,210/980; 1 empty page(s) retried with PaddleOCR (1 had text)
 ```
 
-Numbers cover this run only: pages resumed from a checkpoint aren't
+`scan` is the whole OCR step (page rendering, the LLM, any fallback); `LLM`
+is the time spent waiting on the model. Multi-page documents also get the
+usual progress lines (`OCR_PROGRESS_PERCENT`), with the model and tokens so
+far added for AI documents. Numbers cover this run only: pages resumed from a checkpoint aren't
 included. `tokens in/out not reported` means the backend sent no usage (some
 gateways don't). Compare models by tagging the same document with each
 routed tag and reading these lines.

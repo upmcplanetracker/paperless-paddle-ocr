@@ -241,7 +241,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -695,7 +695,9 @@ class ProgressTracker:
         percent: int,
         clock=time.monotonic,
         resumed_pages: int = 0,
+        detail: Callable[[], str] | None = None,
     ) -> None:
+        self.detail = detail  # extra text for each line, e.g. the AI model and tokens so far
         self.doc_id = doc_id
         self.total_pages = total_pages
         self.percent = min(percent, 100)
@@ -726,13 +728,14 @@ class ProgressTracker:
         done_this_run = pages_done - self.resumed_pages
         remaining = elapsed / done_this_run * (self.total_pages - pages_done) if done_this_run > 0 else 0.0
         logger.info(
-            "[DOC:%s] OCR progress: %d/%d pages (%d%%), elapsed %s, ETA %s",
+            "[DOC:%s] OCR progress: %d/%d pages (%d%%), elapsed %s, ETA %s%s",
             self.doc_id,
             pages_done,
             self.total_pages,
             int(done_pct),
             _format_duration(elapsed),
             _format_duration(remaining),
+            self.detail() if self.detail else "",
         )
 
 
@@ -1428,6 +1431,7 @@ class AIDocStats:
     model: str = ""
     pages: int = 0  # pages sent to the LLM
     seconds: float = 0.0  # time spent waiting on the LLM
+    scan_seconds: float = 0.0  # the whole scan: rendering pages plus the LLM and any fallback
     tokens_in: int = 0
     tokens_out: int = 0
     tokens_reported: bool = False  # the backend sent usage numbers at least once
@@ -1437,11 +1441,10 @@ class AIDocStats:
 
     def describe(self) -> str:
         """One log line: pages, time, tokens and fallbacks."""
-        per_page = f" ({self.seconds / self.pages:.1f}s/page)" if self.pages else ""
+        per_page = f", {self.seconds / self.pages:.1f}s/page" if self.pages else ""
         tokens = f"{self.tokens_in:,}/{self.tokens_out:,}" if self.tokens_reported else "not reported"
-        line = (
-            f"{self.pages} page(s) via {self.model} in {self.seconds:.1f}s{per_page}, tokens in/out {tokens}"
-        )
+        scan = f"scan {self.scan_seconds:.1f}s (LLM {self.seconds:.1f}s{per_page})"
+        line = f"{self.pages} page(s) via {self.model}, {scan}, tokens in/out {tokens}"
         if self.fallback_pages:
             line += (
                 f"; {self.fallback_pages} empty page(s) retried with PaddleOCR "
@@ -1547,6 +1550,12 @@ class AIPageRecognizer:
         self.doc_id = doc_id
         self.page = 0  # pages already done; extract_text sets it when resuming a checkpoint
         self._engine_failed = False
+
+    def progress_detail(self) -> str:
+        """Model and token totals so far, appended to the OCR progress lines."""
+        s = self.stats
+        tokens = f"{s.tokens_in:,}/{s.tokens_out:,}" if s.tokens_reported else "not reported"
+        return f", model {s.model}, tokens in/out so far {tokens}"
 
     def __call__(self, image: Image.Image) -> tuple[str, float | None]:
         self.page += 1
@@ -1787,7 +1796,13 @@ def _ocr_pages(
     milestones for multi-page documents.
     """
     parts: list[str] = list(done or [])
-    progress = ProgressTracker(doc_id, total_pages, Config.OCR_PROGRESS_PERCENT, resumed_pages=len(parts))
+    progress = ProgressTracker(
+        doc_id,
+        total_pages,
+        Config.OCR_PROGRESS_PERCENT,
+        resumed_pages=len(parts),
+        detail=getattr(recognize, "progress_detail", None),
+    )
     for page_num, image in pages:
         try:
             if SHUTDOWN.is_set():
@@ -2954,6 +2969,7 @@ def process_document(doc: dict) -> None:
             # outage (and its on-disk note marker) a test page reported.
             AI_HEALTH.mark_up()
             RUN_STATS.docs_ai += 1
+            ai_stats.scan_seconds = time.monotonic() - ocr_started
             RUN_STATS.add_ai(ai_stats)
             logger.info("[DOC:%s] AI OCR: %s", doc_id, ai_stats.describe())
         else:

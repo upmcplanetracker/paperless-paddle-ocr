@@ -1022,3 +1022,33 @@ def test_routed_tag_is_named_in_the_document_line(routed, doc_env, caplog):
     caplog.set_level("INFO", logger=ocr_worker.logger.name)
     ocr_worker.process_document({"id": 1, "title": "x", "tags": [HQ]})
     assert "via qwen-7b (tag to_ocr_ai_hq), scan " in caplog.text
+
+
+def _thread_running_for(seconds):
+    """Started daemon thread that sleeps ``seconds``."""
+    import threading
+    import time as _time
+
+    t = threading.Thread(target=_time.sleep, args=(seconds,), daemon=True)
+    t.start()
+    return t
+
+
+def test_startup_wait_returns_true_once_probe_finishes(ai_on):
+    assert ocr_worker.wait_for_ai_probe([_thread_running_for(0.05)], timeout=2) is True
+
+
+def test_startup_wait_times_out_and_lets_the_scan_run(ai_on, caplog):
+    caplog.set_level("INFO", logger=ocr_worker.logger.name)
+    assert ocr_worker.wait_for_ai_probe([_thread_running_for(5)], timeout=0.2) is False
+    assert "starting the first scan anyway" in caplog.text
+
+
+def test_startup_wait_zero_or_no_probe_does_not_wait(ai_on):
+    assert ocr_worker.wait_for_ai_probe([_thread_running_for(5)], timeout=0) is True
+    assert ocr_worker.wait_for_ai_probe([], timeout=30) is True
+
+
+def test_startup_wait_defaults_to_config(monkeypatch, ai_on):
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_STARTUP_WAIT", 0.2)
+    assert ocr_worker.wait_for_ai_probe([_thread_running_for(5)]) is False

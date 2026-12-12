@@ -432,7 +432,8 @@ nothing and the worker behaves as before.
 | `AI_OCR_AZURE_API_VERSION` | `2024-10-21` | `azure` only: the `api-version` query parameter |
 | `AI_OCR_VERIFY_SSL` | `true` | `false` for a self-signed certificate on your own server |
 | `AI_OCR_NOTIFY_AFTER` | `120` | Seconds the LLM must stay unreachable before ONE note is posted on a held AI document in paperless; `0` = never. Not repeated after a container restart during the same outage |
-| `AI_OCR_STARTUP_CHECK` | `true` | At startup, a background thread sends a blank test page to the LLM and logs `AI OCR: connected to …` or `NOT connected … Retrying in Ns` (5s doubling to 60s) until it answers. Never blocks the worker; AI-tagged documents wait while it is down. With several users, one test page per distinct API key (users on the shared key share one). `false` skips the call (e.g. to avoid a paid request on every restart) |
+| `AI_OCR_STARTUP_CHECK` | `true` | At startup, a background thread sends a blank test page to the LLM and logs `AI OCR: connected to …` or `NOT connected … Retrying in Ns` (5s doubling to 60s) until it answers. Never fails the worker; AI-tagged documents wait while it is down (see `AI_OCR_STARTUP_WAIT`). With several users, one test page per distinct API key (users on the shared key share one). `false` skips the call (e.g. to avoid a paid request on every restart) |
+| `AI_OCR_STARTUP_WAIT` | `60` | Seconds the first scan waits for the startup check to answer (the wait overlaps the paperless connection wait). Connected: scan starts at once. Timeout: logs a warning and scans anyway; `to_ocr_ai` documents are held and retried every run, `to_ocr` documents process normally. Set above your model's cold-load time. `0` = don't wait. Ignored when `AI_OCR_STARTUP_CHECK=false` |
 
 ### Providers
 

@@ -75,6 +75,7 @@ services:
       # AI_OCR_TAG_MODELS: "to_ocr_ai_fast=model-a,to_ocr_ai_hq=model-b"  # extra AI tags, one model each
       # AI_OCR_FALLBACK: "true"  # retry a page the LLM left empty with PaddleOCR
       # AI_OCR_STARTUP_CHECK: "true"  # background test call at startup; logs connected / NOT connected
+      # AI_OCR_STARTUP_WAIT: "60"  # seconds the first scan waits for the LLM to answer; 0 = no wait
       # AI_OCR_API_KEY goes in .env (hosted providers)
       # PAPERLESS_AI_INPUT_TAG: "to_ocr_ai"
 

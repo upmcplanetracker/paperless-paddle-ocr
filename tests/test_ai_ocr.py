@@ -800,6 +800,7 @@ def test_resumed_pages_keep_the_page_numbers_right(monkeypatch, ai_on, caplog):
 def test_doc_stats_line_reports_pages_time_tokens_and_fallbacks():
     stats = ocr_worker.AIDocStats(
         model="qwen-7b",
+        tag="to_ocr_ai_hq",
         pages=4,
         seconds=40.0,
         scan_seconds=43.5,
@@ -809,7 +810,7 @@ def test_doc_stats_line_reports_pages_time_tokens_and_fallbacks():
     )
     stats.fallback_pages, stats.fallback_found = 1, 1
     line = stats.describe()
-    assert "4 page(s) via qwen-7b, scan 43.5s (LLM 40.0s, 10.0s/page)" in line
+    assert "4 page(s) via qwen-7b (tag to_ocr_ai_hq), scan 43.5s (LLM 40.0s, 10.0s/page)" in line
     assert "tokens in/out 4,200/980" in line
     assert "1 empty page(s) retried with PaddleOCR (1 had text)" in line
 
@@ -1005,13 +1006,19 @@ def test_progress_lines_name_the_model_and_tokens_so_far(monkeypatch, ai_on, cap
     caplog.set_level("INFO", logger=ocr_worker.logger.name)
     monkeypatch.setattr(ocr_worker.Config, "OCR_PROGRESS_PERCENT", 50)
     rec, stats, *_ = _recognizer(monkeypatch, ["a", "b"])
-    stats.model = "qwen-7b"
+    stats.model, stats.tag = "qwen-7b", "to_ocr_ai_hq"
     pages = iter([(1, Image.new("RGB", (20, 20))), (2, Image.new("RGB", (20, 20)))])
     ocr_worker._ocr_pages(None, pages, 2, 9, recognize=rec)
-    assert "model qwen-7b, tokens in/out so far 200/20" in caplog.text
+    assert "model qwen-7b, tag to_ocr_ai_hq, tokens in/out so far 200/20" in caplog.text
 
 
 def test_document_line_includes_scan_time_and_model(doc_env, caplog):
     caplog.set_level("INFO", logger=ocr_worker.logger.name)
     ocr_worker.process_document({"id": 1, "title": "x", "tags": [AI]})
-    assert "AI OCR: 0 page(s) via qwen2.5vl, scan " in caplog.text
+    assert "AI OCR: 0 page(s) via qwen2.5vl (tag to_ocr_ai), scan " in caplog.text
+
+
+def test_routed_tag_is_named_in_the_document_line(routed, doc_env, caplog):
+    caplog.set_level("INFO", logger=ocr_worker.logger.name)
+    ocr_worker.process_document({"id": 1, "title": "x", "tags": [HQ]})
+    assert "via qwen-7b (tag to_ocr_ai_hq), scan " in caplog.text

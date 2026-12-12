@@ -1429,6 +1429,7 @@ class AIDocStats:
     """What one document cost on the LLM during this run (resumed pages excluded)."""
 
     model: str = ""
+    tag: str = ""  # the AI tag(s) that queued the document
     pages: int = 0  # pages sent to the LLM
     seconds: float = 0.0  # time spent waiting on the LLM
     scan_seconds: float = 0.0  # the whole scan: rendering pages plus the LLM and any fallback
@@ -1444,7 +1445,8 @@ class AIDocStats:
         per_page = f", {self.seconds / self.pages:.1f}s/page" if self.pages else ""
         tokens = f"{self.tokens_in:,}/{self.tokens_out:,}" if self.tokens_reported else "not reported"
         scan = f"scan {self.scan_seconds:.1f}s (LLM {self.seconds:.1f}s{per_page})"
-        line = f"{self.pages} page(s) via {self.model}, {scan}, tokens in/out {tokens}"
+        via = f"{self.model} (tag {self.tag})" if self.tag else self.model
+        line = f"{self.pages} page(s) via {via}, {scan}, tokens in/out {tokens}"
         if self.fallback_pages:
             line += (
                 f"; {self.fallback_pages} empty page(s) retried with PaddleOCR "
@@ -1555,7 +1557,8 @@ class AIPageRecognizer:
         """Model and token totals so far, appended to the OCR progress lines."""
         s = self.stats
         tokens = f"{s.tokens_in:,}/{s.tokens_out:,}" if s.tokens_reported else "not reported"
-        return f", model {s.model}, tokens in/out so far {tokens}"
+        tag = f", tag {s.tag}" if s.tag else ""
+        return f", model {s.model}{tag}, tokens in/out so far {tokens}"
 
     def __call__(self, image: Image.Image) -> tuple[str, float | None]:
         self.page += 1
@@ -2799,6 +2802,7 @@ def process_document(doc: dict) -> None:
     model_kwargs: ModelKwargs | None = None
     model_tags: list[str] = []
     ai_model: str | None = None
+    ai_tag_used = ""
     if use_ai:
         try:
             ai_model, routed_tags = select_ai_model_for_doc(doc_tags)
@@ -2811,6 +2815,7 @@ def process_document(doc: dict) -> None:
             describe_ai_backend(ai_model),
             ", ".join(routed_tags) or ai_tag_name(),
         )
+        ai_tag_used = ", ".join(routed_tags) or ai_tag_name() or ""
     else:
         try:
             model_kwargs, model_tags = select_model_for_doc(doc_tags)
@@ -2909,7 +2914,7 @@ def process_document(doc: dict) -> None:
         RUN_STATS.docs_cached += 1
     else:
         checkpoint = PageCheckpoint(_checkpoint_path(doc_id, cache_key), doc_id)
-        ai_stats = AIDocStats(model=ai_model or Config.AI_OCR_MODEL)
+        ai_stats = AIDocStats(model=ai_model or Config.AI_OCR_MODEL, tag=ai_tag_used)
         ocr_started = time.monotonic()
         try:
             extracted_text = extract_text(

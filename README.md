@@ -129,4 +129,4 @@ their licenses (GPL-3.0 and Apache-2.0) don't apply to this repository.
 
 ## Hobby project
 
-I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this fork.
+I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this fork. No thanks needed: I'm not doing this for attention.

@@ -510,3 +510,45 @@ def test_signature_changes_with_everything_that_changes_the_text():
         assert changed.signature() != base.signature()
     # The key and timeouts don't change what comes back.
     assert _settings(api_key="other", timeout=5).signature() == base.signature()
+
+
+# --- token usage -----------------------------------------------------------------
+
+
+def test_usage_is_read_from_an_openai_style_response():
+    body = _openai_ok("text") | {"usage": {"prompt_tokens": 1200, "completion_tokens": 85}}
+    client, _, _ = _client(_settings("openrouter"), _resp(body))
+    text, usage = client.transcribe_with_usage(_page())
+    assert text == "text"
+    assert usage == vision_llm.Usage(1200, 85)
+
+
+def test_usage_is_read_from_ollama_counts():
+    body = {"message": {"content": "hi"}, "done": True, "prompt_eval_count": 640, "eval_count": 12}
+    client, _, _ = _client(_settings("ollama", base_url="http://ollama:11434"), _resp(body))
+    assert client.transcribe_with_usage(_page())[1] == vision_llm.Usage(640, 12)
+
+
+def test_usage_is_read_from_anthropic_counts():
+    body = {
+        "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 900, "output_tokens": 40},
+    }
+    client, _, _ = _client(_settings("anthropic"), _resp(body))
+    assert client.transcribe_with_usage(_page())[1] == vision_llm.Usage(900, 40)
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [None, "lots", {}, {"prompt_tokens": "9", "completion_tokens": True}, {"prompt_tokens": -1}],
+)
+def test_unusable_usage_is_not_reported(usage):
+    body = _openai_ok("text") | ({"usage": usage} if usage is not None else {})
+    client, _, _ = _client(_settings("openrouter"), _resp(body))
+    assert client.transcribe_with_usage(_page())[1] == vision_llm.Usage(None, None)
+
+
+def test_transcribe_still_returns_just_the_text():
+    client, _, _ = _client(_settings("openrouter"), _resp(_openai_ok("only text")))
+    assert client.transcribe(_page()) == "only text"

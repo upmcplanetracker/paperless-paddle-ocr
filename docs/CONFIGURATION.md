@@ -418,6 +418,8 @@ nothing and the worker behaves as before.
 | `AI_OCR_BASE_URL` | provider default | Required for `ollama`, `litellm`, `openai-compatible` and `azure`. Overrides the default for the others (e.g. an enterprise gateway) |
 | `AI_OCR_API_KEY` | *(none)* | Required for the hosted providers. Put it in the env file, not in the compose file or the Quadlet |
 | `PAPERLESS_AI_INPUT_TAG` | `to_ocr_ai` | The tag that routes a document to the LLM. Created in paperless at startup. Needs `PAPERLESS_INPUT_TAG` to be set too, and must differ from every other tag setting |
+| `AI_OCR_TAG_MODELS` | *(none)* | Extra AI tags that use a different model on the same backend: `tag=model, tag=model`. See [A model per AI tag](#a-model-per-ai-tag) |
+| `AI_OCR_FALLBACK` | `true` | A page the LLM leaves empty is retried with PaddleOCR. See [Empty pages](#empty-pages-and-the-paddleocr-fallback) |
 | `AI_OCR_PROMPT` | built-in transcription prompt | System prompt, logged in full at startup. Changing it re-runs cached documents |
 | `AI_OCR_TIMEOUT` | `120` | Seconds to wait for one page. Local models on a CPU may need much more |
 | `AI_OCR_MAX_TOKENS` | `4096` | Cap on the answer length per page. A page that hits it **fails** instead of saving a half-transcription: raise it for dense pages |
@@ -494,6 +496,117 @@ re-trigger itself. To have the AI tag applied automatically, use a paperless
 workflow. With the [webhook trigger](#webhook-trigger), the workflow needs a
 trigger for `to_ocr_ai` as well as `to_ocr`, or AI-tagged documents wait for
 the fallback poll (polling needs nothing extra).
+
+### A model per AI tag
+
+`AI_OCR_TAG_MODELS` adds AI tags that pick a different model on the same
+provider, URL and key, so one tag can mean "fast and cheap" and another
+"best quality":
+
+```bash
+AI_OCR_MODEL=ppocr-vl                                  # plain to_ocr_ai
+AI_OCR_TAG_MODELS=to_ocr_ai_fast=ppocr-vl-3b,to_ocr_ai_hq=ppocr-vl-7b
+```
+
+- Routed tags behave exactly like `to_ocr_ai`: created at startup, queue the
+  document, win over the input tag, re-OCR finished documents, removed when
+  done.
+- A document with routed tags that name different models is not OCR'd: like
+  conflicting [model tags](#choosing-a-model-per-document) it gets the error
+  tag and its queue tags removed. Keep one and re-apply it.
+- The value is whatever `AI_OCR_MODEL` would take: a LiteLLM alias, an Ollama
+  tag, an Azure deployment name. Tag names must differ from every other tag
+  setting and from `OCR_TAG_MODELS` tags.
+- The startup test page only exercises `AI_OCR_MODEL`. A typo in a routed
+  model shows up on the first document with that tag. The log line names the
+  model used.
+- The result cache is keyed by model, so re-running a document with another
+  tag OCRs it again.
+
+### Empty pages and the PaddleOCR fallback
+
+A weak model often fails by answering nothing for a page that has text. With
+`AI_OCR_FALLBACK=true` (the default) such a page is retried with PaddleOCR
+(the default model) and the result is used instead. The log says
+`Page N: the LLM returned no text; retrying it with PaddleOCR` and what
+PaddleOCR found.
+
+- Only an **empty** answer triggers it. A page the server *rejects* (bad
+  model name, a refusal, cut off by `AI_OCR_MAX_TOKENS`) still fails the
+  document, so a wrong setting can't quietly turn every page into PaddleOCR.
+- Genuinely blank pages are retried too (cheap, and PaddleOCR confirms they
+  are blank).
+- PaddleOCR loads on first use, adding a few seconds and its memory. If it
+  can't load, the empty page stays empty and the document carries on.
+- The reverse (PaddleOCR page to the LLM when it is unsure) is not done:
+  pages are only ever sent to an AI server for documents you tagged for it.
+
+### What the log shows
+
+Each AI document logs one line when it is done:
+
+```
+[DOC:57] AI OCR: 4 page(s) via ppocr-vl-7b (tag to_ocr_ai_hq), scan 43.0s (LLM 41.2s, 10.3s/page), tokens in/out 4,210/980; 1 empty page(s) retried with PaddleOCR (1 had text)
+```
+
+`scan` is the whole OCR step (page rendering, the LLM, any fallback); `LLM`
+is the time spent waiting on the model. Multi-page documents also get the
+usual progress lines (`OCR_PROGRESS_PERCENT`), with the model, tag and tokens
+so far added for AI documents. Numbers cover this run only: pages resumed from a checkpoint aren't
+included. `tokens in/out not reported` means the backend sent no usage (some
+gateways don't). Compare models by tagging the same document with each
+routed tag and reading these lines.
+
+Every run ends with a summary (one short line when there was nothing to do):
+
+```
+Run summary (63.4s): 5 OCR'd (3 PaddleOCR, 2 AI); 1 from cache, 1 failed, 2 held (AI unreachable)
+Run summary: PaddleOCR time 41.0s
+Run summary: AI 7 page(s) in 52.3s (7.5s/page), tokens in/out 8,400/2,100, 1 empty page(s) retried with PaddleOCR, 0 LLM error(s)
+```
+
+`PaddleOCR time` includes fallback pages. With several users the summary
+covers all of them.
+
+### Tips for Ollama and LiteLLM
+
+Suggestions for a self-hosted setup; nothing here is required.
+
+**Ollama**
+
+- `OLLAMA_KEEP_ALIVE=30m` (default `5m`; `-1` = forever) keeps the model in
+  memory between runs, so the cold load (about 18s for a 7B model) happens
+  once instead of again after every idle period.
+- `OLLAMA_MAX_LOADED_MODELS=1` makes models take turns when VRAM is tight and
+  the GPU is shared with other tools. The worker's requests then queue behind
+  whichever model is loaded; raise `AI_OCR_TIMEOUT` if pages time out.
+- Check `ollama ps`: `100% GPU` is what you want. A larger context or a
+  second model that spills to CPU is the usual cause of slow pages.
+
+**LiteLLM**
+
+- Give the worker its own [virtual key](https://docs.litellm.ai/docs/proxy/virtual_keys)
+  instead of the master key, limited to its model and rate, so a runaway job
+  can't starve other tools sharing the GPU:
+
+  ```bash
+  curl -X POST http://litellm:4000/key/generate \
+    -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" \
+    -d '{"key_alias":"paperless-ppocr","models":["ppocr-vl"],"rpm_limit":30,"max_parallel_requests":2}'
+  ```
+
+  Put the returned key in `AI_OCR_API_KEY`. `max_budget` and `budget_duration`
+  only matter for a paid upstream; a local model costs nothing to LiteLLM.
+- Add a fallback model so a down or overloaded primary doesn't hold documents
+  (LiteLLM `config.yaml`):
+
+  ```yaml
+  router_settings:
+    fallbacks: [{"ppocr-vl": ["ppocr-vl-backup"]}]
+  ```
+
+  The worker can't tell which model answered, so a fallback changes the
+  transcription quietly. Check field names against your LiteLLM version.
 
 ### Re-running a document the other way
 

@@ -33,6 +33,27 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - A run summary at the end of every run: documents by engine, from cache, failed and held, PaddleOCR time and AI usage.
 - `AI_OCR_STARTUP_WAIT` (default 60s): the first scan waits for the startup LLM check, so AI documents aren't held just because the model was still loading.
 - README: hobby-project note (not for sale, no thanks needed).
+- **Intel GPU OCR: the `:latest-openvino` image.** `OCR_ENGINE=openvino` runs
+  PaddleOCR's official ONNX models (every PP-OCRv6 tier, the PP-OCRv5 script
+  models, rotation/unwarping) through ONNX Runtime's OpenVINO provider on an
+  Intel iGPU/Arc (`OCR_OPENVINO_DEVICE=GPU`, default) or CPU. The image adds
+  Intel's GPU compute runtime, pinned by SHA-256; startup checks the runtime
+  and that the device is visible, and loads every model so problems stop it
+  at once. Compiled models are cached in `OCR_CACHE_DIR/openvino`. Built by
+  the same workflow (`VARIANT=openvino`, `requirements-openvino.txt`).
+- **`PAPERLESS_MAX_CONTENT_BYTES`** (default off): text over paperless'
+  request limit (issue #25) is cut at a line break with a note, the document
+  finishes, and the full text is kept in `OCR_CACHE_DIR/truncated/`;
+  optional `PAPERLESS_TRUNCATED_TAG` marks it.
+- **`GET /status`**: JSON with the worker's state, the document and page in
+  progress, the last run's counts and the AI state, for dashboards (Homepage
+  `customapi` example in the docs).
+- **`AI_OCR_LOW_CONFIDENCE`** (default off): PaddleOCR pages below the
+  threshold are re-read by the LLM; any LLM problem keeps PaddleOCR's text.
+- **Atomic tag writes** (`PAPERLESS_ATOMIC_TAGS`, default on): tags change
+  through `bulk_edit` `modify_tags`, so a tag edit made at the same moment as
+  the worker's write is no longer lost. Falls back to whole-list PATCH where
+  `bulk_edit` isn't available.
 - `podman/`: a rootless Podman Quadlet (`.container`, `.volume` and an
   env-file example) equivalent to `docker-compose.yml`.
 - `OCR_MAX_PAGE_PIXELS` (default 50 MP): oversized PDF pages are rendered at
@@ -151,6 +172,10 @@ stop/restart):
   `TZ=UTC`, so the worker's timestamps disagreed with journald's next to them.
   The Quadlet now uses `Timezone=local` (the host's zone); compose takes `TZ` from
   `.env` (default still UTC).
+- **`OCR_ENGINE=openvino` never worked**: it was passed to PaddleOCR as an
+  engine name, which PaddleOCR 3.8 rejects, so every run failed and documents
+  sat in the queue. It now uses PaddleOCR's `onnxruntime` engine with the
+  OpenVINO provider (see Added), and a missing runtime is a startup error.
 - `mypy ocr_worker.py` passes again.
 - Docs: blank = default, `TZ`, what `OCR_CACHE_DIR` holds, the AI cache key (no
   `AI_OCR_DPI`), the crash-loop rules, SECURITY.md's "never sends data anywhere

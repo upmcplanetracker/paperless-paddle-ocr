@@ -18,6 +18,9 @@ Description=paperless-ngx PaddleOCR worker
 
 [Container]
 Image=ghcr.io/upmcplanetracker/paperless-paddle-ocr:latest
+# Intel GPU (or faster Intel CPU) OCR through OpenVINO: use the -openvino image
+# and the block under "OCR engine" below.
+# Image=ghcr.io/upmcplanetracker/paperless-paddle-ocr:latest-openvino
 ContainerName=paperless-paddle-ocr
 
 # PAPERLESS_BASE_URL, the token(s) and any API keys live here (a relative path
@@ -30,6 +33,10 @@ Environment=PAPERLESS_HTTP_TIMEOUT=300
 Environment=PAPERLESS_INPUT_TAG=to_ocr
 Environment=PAPERLESS_OUTPUT_TAG=ocr_done
 Environment=PAPERLESS_ERROR_TAG=ocr_failed
+# Cut text over paperless' 2.5 MB request limit instead of failing every retry;
+# the full text stays in the cache volume under truncated/.
+# Environment=PAPERLESS_MAX_CONTENT_BYTES=2500000
+# Environment=PAPERLESS_TRUNCATED_TAG=ocr_truncated
 Environment=PAPERLESS_PROCESSING_TAG=paddle_processing
 Environment=PAPERLESS_PROCESSED_TAG=paddle_processed
 Environment=PAPERLESS_REPROCESS=false
@@ -62,8 +69,14 @@ Environment=OCR_TIER=small
 # Environment=OCR_REC_MODEL=arabic_PP-OCRv5_mobile_rec
 # Per-document model: a doc tagged to_ocr + ppocr_ar uses the Arabic model.
 # Environment="OCR_TAG_MODELS=ppocr_ar=ar, ppocr_ru=ru"
-# paddle | onnxruntime | openvino
+# paddle | onnxruntime | openvino (the last two need the :latest-openvino image)
 Environment=OCR_ENGINE=paddle
+# OpenVINO on the Intel iGPU/Arc: your user must be in the host's render group
+# (`getent group render`; log out and back in after `sudo usermod -aG render $USER`).
+# Environment=OCR_ENGINE=openvino
+# Environment=OCR_OPENVINO_DEVICE=GPU
+# AddDevice=/dev/dri
+# GroupAdd=keep-groups
 Environment=OCR_ENABLE_MKLDNN=false
 Environment=OCR_THREADS=4
 Environment=OCR_DOC_ORIENTATION=true
@@ -86,6 +99,8 @@ Environment=OCR_CACHE_DIR=/app/.paddle_cache
 # Environment=AI_OCR_NOTIFY_AFTER=120
 # Environment=AI_OCR_TAG_MODELS=to_ocr_ai_fast=model-a,to_ocr_ai_hq=model-b
 # Environment=AI_OCR_FALLBACK=true
+# Re-read PaddleOCR pages below this confidence with the LLM (sends them to it):
+# Environment=AI_OCR_LOW_CONFIDENCE=0.8
 # Environment=AI_OCR_STARTUP_CHECK=true
 # Environment=AI_OCR_STARTUP_WAIT=60
 # Environment=PAPERLESS_AI_INPUT_TAG=to_ocr_ai

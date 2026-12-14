@@ -128,21 +128,54 @@ distinct LLM key (`HealthGroup` fans the result out).
 
 The candidate list is read once per run, but a run can last hours. Every
 tag change therefore goes through `update_document()`, which re-reads the
-document's current tags (`fetch_document_tags()`), applies only the
-worker's own additions/removals, and PATCHes the result. Tags are passed by
-name so a 400 caused by a tag recreated in paperless mid-run can be retried
-with freshly resolved IDs. `recover_stale_claims()` goes through it too.
+document's current tags (`fetch_document_tags()`), works out the worker's
+own additions/removals, and hands them to `_write_document()`. Tags are
+passed by name so a 400 caused by a tag recreated in paperless mid-run can
+be retried with freshly resolved IDs. `recover_stale_claims()` goes through
+it too.
 
-`PATCH` replaces the whole tag list, so the re-read must be exact:
+`_write_document()` (with `PAPERLESS_ATOMIC_TAGS`, the default) PATCHes
+only `content`, then sends the tag delta to `bulk_edit` `modify_tags`, which
+adds and removes single tags server-side, so a concurrent user edit is never
+overwritten. Content goes first: a failed tag step leaves the document
+queued and the retry rewrites the same cached text, while tags first could
+mark it done without its text. `bulk_edit` answers 400 (not 404) for a
+deleted document, so a 400 re-reads the document to raise
+`DocumentGoneError`; a 404/405 from the endpoint itself (old paperless, a
+proxy) switches the process to whole-list PATCHes.
+
+In whole-list mode `PATCH` replaces the entire tag list, so the re-read must be exact:
 `fetch_document_tags()` uses `parse_tag_ids_strict()`, which raises
 `UnexpectedResponseError` (a `requests.RequestException`) for a missing
 `tags` key or an entry it can't read instead of skipping it. Every caller
 already treats a `RequestException` as "write nothing, retry later".
 
-The re-read and the PATCH are two requests, so a user edit that lands
-between them is still overwritten. paperless' `bulk_edit` (`modify_tags`)
-would add/remove individual tags atomically; it isn't used yet. See
+In that mode the re-read and the PATCH are two requests, so a user edit
+that lands between them is overwritten. See
 [Known limitations](CONFIGURATION.md#tag-edits-made-at-the-moment-the-worker-writes).
+
+## Status
+
+`WorkerStatus` (`STATUS`) holds what `GET /status` serves: the main loop
+sets `begin_run()` / `end_run()` (from `RunStats`), `process_document()`
+calls `start_document()`, `_ocr_pages()` reports each page, and
+`run_once()` clears it after every document. A lock guards it, since the
+HTTP thread reads it while the main thread writes.
+
+## OCR engines
+
+`ocr_engine_kwargs()` turns `OCR_ENGINE` into PaddleOCR arguments:
+nothing for `paddle`; `engine="onnxruntime"` with an `engine_config` for
+`onnxruntime` and `openvino` (the latter with `OpenVINOExecutionProvider`
+on `OCR_OPENVINO_DEVICE`). PaddleOCR 3.8 has no `openvino` engine of its
+own. `validate_ocr_engine_runtime()` checks the runtime and device at
+startup; `preload_custom_ocr_engine()` then builds every model so a
+non-ONNX model also fails there. The `:latest-openvino` image is the same
+Dockerfile with `VARIANT=openvino` and `requirements-openvino.txt`.
+
+`LowConfidenceRecognizer` (opt-in `AI_OCR_LOW_CONFIDENCE`) wraps PaddleOCR
+as the page recognizer in `_ocr_pages()` and asks the LLM for pages under
+the threshold; any LLM failure keeps PaddleOCR's text.
 
 ## Failure handling at the boundaries
 
@@ -159,6 +192,10 @@ would add/remove individual tags atomically; it isn't used yet. See
   Checkpoints are append-only JSON lines, fsync'd per page; `load()` keeps
   the valid prefix and truncates a torn last line. An undecodable cache
   file is deleted and treated as a miss.
+- **Oversized content.** With `PAPERLESS_MAX_CONTENT_BYTES`, `fit_content()`
+  cuts the text (measured JSON-encoded, as sent) at a line break and
+  `save_full_text()` writes the whole text to `OCR_CACHE_DIR/truncated/`
+  first; if that write fails nothing is cut.
 - **Crash-loop guard.** `recoveries.json` (`RecoveryLedger`) counts stale
   claims per document. A deliberate release whose PATCH failed
   (`_note_released_claim()`) isn't counted, and the count restarts when

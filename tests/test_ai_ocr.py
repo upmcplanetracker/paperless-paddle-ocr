@@ -292,7 +292,10 @@ def test_outage_note_is_not_reposted_after_a_restart(monkeypatch, doc_env, tmp_p
     first = ocr_worker.AIHealth(marker)
     first.mark_down()
     clock[0] += 200
-    assert first.claim_notice() is True and marker.exists()
+    assert first.claim_notice() is True
+    assert not marker.exists()  # only once the note is actually posted
+    first.confirm_notice()
+    assert marker.exists()
 
     restarted = ocr_worker.AIHealth(marker)  # same outage, new process
     restarted.mark_down()
@@ -314,6 +317,23 @@ def test_failed_note_clears_the_marker(monkeypatch, doc_env, tmp_path):
     assert health.claim_notice()
     health.release_notice()
     assert not marker.exists() and health.claim_notice()
+
+
+def test_restart_before_the_note_is_posted_still_posts_it(monkeypatch, doc_env, tmp_path):
+    """The marker used to be written before the POST: a restart in between
+    suppressed the note for the whole outage."""
+    marker = tmp_path / "ai-outage-noted"
+    clock = [1000.0]
+    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: clock[0])
+    first = ocr_worker.AIHealth(marker)
+    first.mark_down()
+    clock[0] += 200
+    assert first.claim_notice() is True  # ...and the process dies before posting
+
+    restarted = ocr_worker.AIHealth(marker)
+    restarted.mark_down()
+    clock[0] += 200
+    assert restarted.claim_notice() is True
 
 
 def test_note_goes_on_the_document_that_was_held(monkeypatch, doc_env):
@@ -1052,3 +1072,91 @@ def test_startup_wait_zero_or_no_probe_does_not_wait(ai_on):
 def test_startup_wait_defaults_to_config(monkeypatch, ai_on):
     monkeypatch.setattr(ocr_worker.Config, "AI_OCR_STARTUP_WAIT", 0.2)
     assert ocr_worker.wait_for_ai_probe([_thread_running_for(5)]) is False
+
+
+# --- an unusable routed model holds only its own documents ----------------------
+
+
+def _routed_run(monkeypatch, docs, bad_model="qwen-3b"):
+    """run_once where ``bad_model`` is unknown to the server (404) and every other model works."""
+
+    def extract(*_a, ai=False, ai_model=None, **_k):
+        if ai and ai_model == bad_model:
+            raise vision_llm.LLMUnavailableError(
+                "ollama:11434 refused (HTTP 404): model not found", model_specific=True
+            )
+        return "text"
+
+    monkeypatch.setattr(ocr_worker, "extract_text", extract)
+    monkeypatch.setattr(ocr_worker, "recover_stale_claims", lambda: None)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DELAY_SECONDS", 0)
+    monkeypatch.setattr(ocr_worker, "fetch_candidate_documents", lambda: docs)
+    monkeypatch.setattr(ocr_worker, "_MODEL_HEALTH", {})
+    seen = []
+    real = ocr_worker.process_document
+    monkeypatch.setattr(ocr_worker, "process_document", lambda d: seen.append(d["id"]) or real(d))
+    return seen
+
+
+def test_unknown_routed_model_does_not_hold_other_ai_documents(routed, monkeypatch, doc_env):
+    """A typo in AI_OCR_TAG_MODELS used to mark the whole backend down: every
+    AI document behind it in the run was held, the next run's test page (default
+    model) passed, and the same thing happened again, forever, with no note."""
+    current, _, _ = doc_env
+    docs = [
+        {"id": 1, "title": "a", "tags": [FAST]},
+        {"id": 2, "title": "b", "tags": [FAST]},
+        {"id": 3, "title": "c", "tags": [AI]},
+        {"id": 4, "title": "d", "tags": [HQ]},
+    ]
+    seen = _routed_run(monkeypatch, docs)
+
+    ocr_worker.run_once()
+
+    assert seen == [1, 3, 4]  # doc 2 held without a request; plain and other routed AI docs ran
+    assert not ocr_worker.AI_HEALTH.down
+    assert current[1] == [FAST] and 2 not in current  # held docs keep their queue tag; doc 2 untouched
+    assert DONE in current[3] and DONE in current[4]
+    assert ocr_worker.ai_model_health("qwen-3b").down
+
+
+def test_unknown_routed_model_gets_one_note(routed, monkeypatch, doc_env):
+    docs = [{"id": 1, "title": "a", "tags": [FAST]}]
+    _routed_run(monkeypatch, docs)
+    post = MagicMock(return_value=_response({}))
+    monkeypatch.setattr(ocr_worker.SESSION, "post", post)
+    clock = [1000.0]
+    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: clock[0])
+
+    ocr_worker.run_once()
+    post.assert_not_called()
+    clock[0] += 3600
+    ocr_worker.run_once()
+    ocr_worker.run_once()
+
+    assert post.call_count == 1
+    note = post.call_args.kwargs["json"]["note"]
+    assert "'qwen-3b'" in note and "'to_ocr_ai_fast' are on hold" in note
+
+
+def test_routed_model_recovers_when_a_document_goes_through(routed, monkeypatch, doc_env):
+    docs = [{"id": 1, "title": "a", "tags": [FAST]}]
+    _routed_run(monkeypatch, docs)
+    ocr_worker.run_once()
+    assert ocr_worker.ai_model_health("qwen-3b").down
+
+    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "text")
+    ocr_worker.run_once()
+    assert not ocr_worker.ai_model_health("qwen-3b").down
+
+
+def test_unknown_default_model_still_holds_the_backend(routed, monkeypatch, doc_env):
+    """A 404 for AI_OCR_MODEL itself is the backend's problem, as before."""
+    _routed_run(monkeypatch, [{"id": 1, "title": "a", "tags": [AI]}], bad_model=None)
+    monkeypatch.setattr(
+        ocr_worker,
+        "extract_text",
+        MagicMock(side_effect=vision_llm.LLMUnavailableError("404", model_specific=True)),
+    )
+    ocr_worker.run_once()
+    assert ocr_worker.AI_HEALTH.down

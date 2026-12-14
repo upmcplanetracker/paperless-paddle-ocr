@@ -14,14 +14,15 @@ and was removed from this script).
 All behaviour is controlled via environment variables so the container can
 be configured entirely from docker-compose.yml or the Podman Quadlet in
 podman/ — see README/.env.example or the table below. Every value is checked
-at startup and all problems are reported at once: true/false settings accept
-1/true/yes/on or 0/false/no/off (blank = default), and anything else is an
-error rather than a silent "false".
+at startup and all problems are reported at once. A blank value means the
+default for every setting; true/false settings accept 1/true/yes/on or
+0/false/no/off, and anything else is an error rather than a silent "false".
 
 SIGTERM/SIGINT stop the worker gracefully: the current page finishes and is
-checkpointed, the document is handed back to the queue (not counted as a
-crash), and the process exits 0. Allow a stop timeout of a couple of
-minutes (StopTimeout / stop_grace_period). A second signal exits at once.
+checkpointed (an AI page still waiting on the LLM is abandoned), the
+document is handed back to the queue (not counted as a crash), and the
+process exits 0. Allow a stop timeout of a couple of minutes (StopTimeout /
+stop_grace_period). A second signal exits at once.
 
 Paperless connection
 ---------------------
@@ -65,9 +66,10 @@ PAPERLESS_RECOVER_STALE_CLAIMS
                            tags left behind by an interrupted worker so the
                            document is retried ("true"/"false", default:
                            true). Assumes ONE worker per paperless instance.
-PAPERLESS_MAX_RECOVERIES  Times a document's stale claim is released before
-                           giving up: the error tag is applied and the
-                           document leaves the queue (default: 3)
+PAPERLESS_MAX_RECOVERIES  Times a document's stale claim is released without
+                           OCR progress in between before giving up: the
+                           error tag is applied and the document leaves the
+                           queue (default: 3)
 
 Run behaviour
 --------------
@@ -172,9 +174,6 @@ OCR_RESULTS_CACHE_MAX_AGE_DAYS
                      days are deleted at startup (default: 30). Reusing a
                      cached result resets its age. 0 keeps them forever.
 
-Logging
---------
-
 AI OCR (vision LLM; see vision_llm.py and docs/CONFIGURATION.md)
 -----------------------------------------------------------------
 AI_OCR_PROVIDER     Enables AI OCR: ollama, litellm, openai-compatible,
@@ -194,7 +193,7 @@ AI_OCR_TAG_MODELS   Extra AI tags that pick a different model on the same
                      PAPERLESS_AI_INPUT_TAG documents use AI_OCR_MODEL
 AI_OCR_FALLBACK     Retry a page the LLM returned empty with PaddleOCR
                      (default: true)
-AI_OCR_BASE_URL     Required for ollama/litellm/openai-compatible; overrides
+AI_OCR_BASE_URL     Required for ollama/litellm/openai-compatible/azure; overrides
                      the default URL of the others
 AI_OCR_API_KEY      Required for the hosted providers
 AI_OCR_PROMPT       Transcription system prompt (default: built in)
@@ -222,7 +221,10 @@ AI_OCR_NUM_CTX      Ollama only: context window per request, images need a
 AI_OCR_AZURE_API_VERSION
                     Azure only: api-version query parameter (default: 2024-10-21)
 
+Logging
+--------
 LOG_LEVEL           Python logging level (default: INFO)
+TZ                  Time zone of log timestamps (compose/Quadlet set UTC)
 """
 
 from __future__ import annotations
@@ -289,12 +291,16 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 def _env_str(name: str, default: str = "") -> str:
-    """Read a string env var with surrounding whitespace removed.
+    """Read a string env var with surrounding whitespace removed; unset or blank means ``default``.
 
     Env files keep trailing spaces, and a tag name like "to_ocr " would
-    never match the real tag (the worker would create a second one).
+    never match the real tag (the worker would create a second one). A blank
+    value (``OCR_CACHE_DIR=`` copied from a template) must mean the default
+    like every other setting: taken literally it put the cache in the
+    container's working directory, so cached OCR text, checkpoints and the
+    recovery ledger were lost on every restart.
     """
-    return os.environ.get(name, default).strip()
+    return os.environ.get(name, "").strip() or default
 
 
 def _env_int(name: str, default: int) -> int:
@@ -380,7 +386,7 @@ class Config:
     PAPERLESS_WEBHOOK_COOLDOWN_SECONDS = _env_int("PAPERLESS_WEBHOOK_COOLDOWN_SECONDS", 60)
 
     # OCR engine
-    OCR_LANG = _normalize_ocr_lang(os.environ.get("OCR_LANG", "en"))
+    OCR_LANG = _normalize_ocr_lang(_env_str("OCR_LANG", "en"))
     OCR_DPI = _env_int("OCR_DPI", 200)
     OCR_TIER = _env_str("OCR_TIER", "small").lower()
     OCR_REC_MODEL = _env_str("OCR_REC_MODEL") or None
@@ -573,6 +579,15 @@ class PaperlessAuthError(RuntimeError):
 
 class AIBackendUnavailableError(RuntimeError):
     """The vision LLM can't be reached; AI documents wait, everything else carries on."""
+
+
+class AIModelUnavailableError(RuntimeError):
+    """One AI_OCR_TAG_MODELS model can't be used; the backend and other models may be fine."""
+
+    def __init__(self, model: str, tags: str, detail: str) -> None:
+        super().__init__(f"AI OCR model {model!r} unavailable: {detail}")
+        self.model = model
+        self.tags = tags
 
 
 class OCREngineUnavailableError(RuntimeError):
@@ -1176,7 +1191,11 @@ class AIHealth:
             return 0.0 if self.down_since is None else time.monotonic() - self.down_since
 
     def claim_notice(self) -> bool:
-        """True exactly once per outage, after it has lasted AI_OCR_NOTIFY_AFTER seconds."""
+        """True exactly once per outage, after it has lasted AI_OCR_NOTIFY_AFTER seconds.
+
+        The caller posts the note and then calls ``confirm_notice`` (or
+        ``release_notice`` if posting failed).
+        """
         with self._lock:
             after = Config.AI_OCR_NOTIFY_AFTER
             if self.down_since is None or self.notified or not after:
@@ -1187,8 +1206,17 @@ class AIHealth:
             if time.monotonic() - self.down_since < after:
                 return False
             self.notified = True
-            self._set_marker(True)
             return True
+
+    def confirm_notice(self) -> None:
+        """Record on disk that this outage's note was posted.
+
+        Written only after the POST succeeded: a marker written first and a
+        restart before the POST finished would suppress the note for the
+        whole outage, so nobody would ever be told.
+        """
+        with self._lock:
+            self._set_marker(True)
 
     def release_notice(self) -> None:
         """Allow another attempt when posting the note failed."""
@@ -1213,6 +1241,27 @@ class HealthGroup:
 
 
 AI_HEALTH = AIHealth(ai_outage_marker())
+
+# Outage state per (user, AI_OCR_TAG_MODELS model), see ai_model_health().
+_MODEL_HEALTH: dict[tuple[str, str], AIHealth] = {}
+
+
+def ai_model_health(model: str) -> AIHealth:
+    """Outage state of one routed AI model for the current user.
+
+    A routed model the server doesn't know (or that takes no images) is a
+    problem with that model only. Tracking it apart from AI_HEALTH keeps it
+    from holding the documents of every other AI tag, and gives it its own
+    one-time outage note.
+    """
+    name = CURRENT_USER.name if CURRENT_USER else ""
+    key = (name.lower(), model)
+    if key not in _MODEL_HEALTH:
+        digest = hashlib.sha256(model.encode()).hexdigest()[:8]
+        _MODEL_HEALTH[key] = AIHealth(
+            ai_outage_marker(f"{name}-model-{digest}" if name else f"model-{digest}")
+        )
+    return _MODEL_HEALTH[key]
 
 
 @dataclass
@@ -1306,22 +1355,37 @@ def use_user(user: PaperlessUser) -> None:
     _TAG_ID_CACHE.clear()
 
 
-def notify_ai_down(doc_id: int) -> None:
+def notify_ai_down(
+    doc_id: int, health: AIHealth | None = None, model: str | None = None, tags: str = ""
+) -> None:
     """Post the one-time "AI backend unreachable" note on a held AI document.
 
+    ``model`` (with its ``health`` and ``tags``) is set when only one
+    AI_OCR_TAG_MODELS model is unusable rather than the whole backend.
     Paperless has no general notification API; a document note is the one
     user-visible message the REST API can create. Failure to post is logged
     and retried on the next run, never raised.
     """
-    regular = f"'{Config.PAPERLESS_INPUT_TAG}'" if Config.PAPERLESS_INPUT_TAG else "other"
-    note = (
-        f"paperless-paddle-ocr: cannot reach the AI OCR backend ({describe_ai_backend()}"
-        f"{f', user {CURRENT_USER.name}' if CURRENT_USER and CURRENT_USER.name else ''}) "
-        f"for {max(1, round(AI_HEALTH.outage_seconds() / 60))}+ minute(s). Documents tagged "
-        f"{', '.join(repr(n) for n in ai_tag_names())} are on hold and stay tagged; {regular} documents are processed normally. "
-        "The worker tests the backend again at the start of every run, but please check the AI "
-        "server manually. This note is posted once per outage."
-    )
+    health = health or AI_HEALTH
+    user = f", user {CURRENT_USER.name}" if CURRENT_USER and CURRENT_USER.name else ""
+    minutes = max(1, round(health.outage_seconds() / 60))
+    if model is None:
+        regular = f"'{Config.PAPERLESS_INPUT_TAG}'" if Config.PAPERLESS_INPUT_TAG else "other"
+        note = (
+            f"paperless-paddle-ocr: cannot reach the AI OCR backend ({describe_ai_backend()}{user}) "
+            f"for {minutes}+ minute(s). Documents tagged "
+            f"{', '.join(repr(n) for n in ai_tag_names())} are on hold and stay tagged; {regular} documents are processed normally. "
+            "The worker tests the backend again at the start of every run, but please check the AI "
+            "server manually. This note is posted once per outage."
+        )
+    else:
+        note = (
+            f"paperless-paddle-ocr: cannot use the AI OCR model {model!r} ({describe_ai_backend(model)}{user}) "
+            f"for {minutes}+ minute(s). Documents tagged {tags!r} are on hold and stay tagged; other "
+            "documents, including other AI tags, are processed normally. The worker tries one of them "
+            "again on every run, but please check that the AI server has this model and that it "
+            "accepts images (AI_OCR_TAG_MODELS). This note is posted once per outage."
+        )
     try:
         resp = SESSION.post(
             f"{Config.PAPERLESS_BASE_URL}/api/documents/{doc_id}/notes/",
@@ -1330,9 +1394,10 @@ def notify_ai_down(doc_id: int) -> None:
         )
         resp.raise_for_status()
     except requests.RequestException as exc:
-        AI_HEALTH.release_notice()
+        health.release_notice()
         logger.warning("AI OCR: couldn't post the outage note on document %s: %s", doc_id, exc)
         return
+    health.confirm_notice()
     logger.warning("AI OCR: posted an outage note on document %s.", doc_id)
 
 
@@ -1597,7 +1662,7 @@ class AIPageRecognizer:
         rgb = Image.fromarray(np.ascontiguousarray(to_bgr_array(image)[:, :, ::-1]))
         started = time.monotonic()
         try:
-            text, usage = self.client.transcribe_with_usage(rgb)
+            text, usage = _call_until_shutdown(lambda: self.client.transcribe_with_usage(rgb))
         finally:
             self.stats.seconds += time.monotonic() - started
         self.stats.pages += 1
@@ -1636,6 +1701,40 @@ class AIPageRecognizer:
                 "[DOC:%s] Page %d: PaddleOCR also found no text (blank page?)", self.doc_id, self.page
             )
         return text, conf
+
+
+def _call_until_shutdown[T](fn: Callable[[], T]) -> T:
+    """Run ``fn`` on a helper thread; raise ShutdownRequested as soon as a stop is requested.
+
+    One LLM page can take AI_OCR_TIMEOUT (times the retries) to answer, which
+    is longer than the container's stop timeout. Waiting it out got the worker
+    SIGKILLed with the document still claimed, and that counted toward
+    PAPERLESS_MAX_RECOVERIES. Now the request is abandoned (it ends with the
+    process), the claim is released, and the page is redone on the next run;
+    pages before it are already checkpointed.
+    """
+    done = threading.Event()
+    box: dict[str, object] = {}
+
+    def target() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - handed to the caller as-is
+            box["error"] = exc
+        finally:
+            done.set()
+
+    # copy_context keeps the [user] log prefix on lines logged by the helper.
+    thread = threading.Thread(
+        target=contextvars.copy_context().run, args=(target,), name="ai-page", daemon=True
+    )
+    thread.start()
+    while not done.wait(0.2):
+        if SHUTDOWN.is_set():
+            raise ShutdownRequested
+    if "error" in box:
+        raise box["error"]  # type: ignore[misc]
+    return box["value"]  # type: ignore[return-value]
 
 
 def ai_recognizer(
@@ -2110,6 +2209,11 @@ def fetch_document_file_info(doc_id: int) -> tuple[str, bool]:
     return mime_type, bool(data.get("archived_file_name"))
 
 
+_PDF_HEADER = re.compile(rb"%PDF-\d")
+# BITMAPCOREHEADER, OS/2 v2 (16/64), BITMAPINFOHEADER and its v2-v5 successors.
+_BMP_DIB_SIZES = frozenset({12, 16, 40, 52, 56, 64, 108, 124})
+
+
 def sniff_mime_type(content: bytes) -> str | None:
     """Identify the OCR-able formats from their leading bytes, else None.
 
@@ -2119,7 +2223,7 @@ def sniff_mime_type(content: bytes) -> str | None:
     an unsupported document and dropped from the queue.
     """
     head = content[:1024]
-    if b"%PDF-" in head:  # the spec allows junk before the header
+    if _PDF_HEADER.search(head):  # the spec allows junk before the header
         return "application/pdf"
     if head.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
@@ -2127,7 +2231,9 @@ def sniff_mime_type(content: bytes) -> str | None:
         return "image/png"
     if head.startswith((b"II*\x00", b"MM\x00*")):
         return "image/tiff"
-    if head.startswith(b"BM"):
+    # "BM" alone is too weak: a plain-text document starting "BMW ..." would
+    # be opened as a bitmap and error-tagged. Require a known DIB header size.
+    if head.startswith(b"BM") and len(head) >= 18 and int.from_bytes(head[14:18], "little") in _BMP_DIB_SIZES:
         return "image/bmp"
     if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
         return "image/webp"
@@ -2234,13 +2340,22 @@ def _paginate_documents(params: dict) -> list[dict]:
         results = data.get("results")
         if not isinstance(results, list):
             raise UnexpectedResponseError("document list: 'results' is not a list")
+        added = 0
         for doc in results:
             if not isinstance(doc, dict) or doc.get("id") in seen:
                 continue
             seen.add(doc.get("id"))
             docs.append(doc)
+            added += 1
+        HEARTBEAT.beat()
         if not data.get("next"):
             break
+        if not added:
+            # A proxy that drops the query string (or a broken paperless)
+            # serves the same page forever; this loop would never end.
+            raise UnexpectedResponseError(
+                f"document list: page {page} added no new documents but says there are more"
+            )
         page += 1
     return docs
 
@@ -2533,6 +2648,8 @@ def remove_processing_tag(doc_id: int) -> None:
         logger.info("[DOC:%s] Removed processing tag after failed update", doc_id)
     except (requests.RequestException, DocumentGoneError) as exc:
         logger.error("[DOC:%s] Failed to remove processing tag after failed update: %s", doc_id, exc)
+        if not isinstance(exc, DocumentGoneError):
+            _note_released_claim(doc_id)
 
 
 def release_claim_for_shutdown(doc_id: int, claimed: bool) -> None:
@@ -2551,11 +2668,13 @@ def release_claim_for_shutdown(doc_id: int, claimed: bool) -> None:
         logger.info("[DOC:%s] Stopping: released the document; OCR resumes from its checkpoint", doc_id)
     except (requests.RequestException, DocumentGoneError) as exc:
         logger.warning(
-            "[DOC:%s] Stopping: couldn't release the processing tag (%s); it will be recovered as a "
-            "stale claim on the next start",
+            "[DOC:%s] Stopping: couldn't release the processing tag (%s); it will be released on the "
+            "next start without counting as an interruption",
             doc_id,
             exc,
         )
+        if not isinstance(exc, DocumentGoneError):
+            _note_released_claim(doc_id)
 
 
 def release_claim_backend_unavailable(doc_id: int, claimed: bool) -> None:
@@ -2573,10 +2692,12 @@ def release_claim_backend_unavailable(doc_id: int, claimed: bool) -> None:
     except (requests.RequestException, DocumentGoneError) as exc:
         logger.warning(
             "[DOC:%s] AI backend unavailable and the processing tag couldn't be released (%s); "
-            "it will be recovered as a stale claim on the next run",
+            "it will be released on the next run without counting as an interruption",
             doc_id,
             exc,
         )
+        if not isinstance(exc, DocumentGoneError):
+            _note_released_claim(doc_id)
 
 
 def skip_non_ocr_download(doc_id: int, served_as: str, size: int, input_tag_id: int | None) -> None:
@@ -2629,25 +2750,66 @@ def skip_non_ocr_download(doc_id: int, served_as: str, size: int, input_tag_id: 
 # ---------------------------------------------------------------------------
 # Stale processing-claim recovery
 # ---------------------------------------------------------------------------
-def _load_recovery_ledger() -> dict[str, int]:
-    """Return {doc_id: times its stale claim was released}; empty if unreadable."""
+# recoveries.json is {doc_id: count} plus two optional keys. Their values
+# aren't integers, so a release that predates them reads the counts and
+# ignores the rest.
+_LEDGER_PROGRESS_KEY = "_progress"  # {doc_id: on-disk OCR progress at its last recovery}
+_LEDGER_RELEASED_KEY = "_released"  # [doc_id]: claims given back on purpose whose PATCH failed
+# A cached full result counts as more progress than any number of pages.
+RESULT_CACHED_PROGRESS = 1_000_000_000
+
+
+@dataclass
+class RecoveryLedger:
+    """Crash-loop guard state, stored in RECOVERY_LEDGER_PATH."""
+
+    counts: dict[str, int] = field(default_factory=dict)  # stale claims released per document
+    progress: dict[str, int] = field(default_factory=dict)  # _doc_progress() at the last release
+    released: set[str] = field(default_factory=set)  # deliberate releases that didn't reach paperless
+
+    def forget(self, key: str) -> bool:
+        """Drop everything about one document; True if anything was stored."""
+        changed = key in self.counts or key in self.progress or key in self.released
+        self.counts.pop(key, None)
+        self.progress.pop(key, None)
+        self.released.discard(key)
+        return changed
+
+    def to_json(self) -> dict[str, object]:
+        data: dict[str, object] = dict(self.counts)
+        if self.progress:
+            data[_LEDGER_PROGRESS_KEY] = dict(self.progress)
+        if self.released:
+            data[_LEDGER_RELEASED_KEY] = sorted(self.released)
+        return data
+
+
+def _load_recovery_ledger() -> RecoveryLedger:
+    """Return the recovery ledger; empty if missing or unreadable."""
     try:
         data = json.loads(RECOVERY_LEDGER_PATH.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return {}
+        return RecoveryLedger()
     except (OSError, ValueError) as exc:
         logger.warning("Could not read recovery ledger %s, starting fresh: %s", RECOVERY_LEDGER_PATH, exc)
-        return {}
+        return RecoveryLedger()
     if not isinstance(data, dict):
-        return {}
-    return {str(k): int(v) for k, v in data.items() if isinstance(v, int)}
+        return RecoveryLedger()
+    ledger = RecoveryLedger(counts={str(k): v for k, v in data.items() if _is_id(v)})
+    progress = data.get(_LEDGER_PROGRESS_KEY)
+    if isinstance(progress, dict):
+        ledger.progress = {str(k): v for k, v in progress.items() if _is_id(v)}
+    released = data.get(_LEDGER_RELEASED_KEY)
+    if isinstance(released, list):
+        ledger.released = {str(k) for k in released}
+    return ledger
 
 
-def _save_recovery_ledger(ledger: dict[str, int]) -> None:
+def _save_recovery_ledger(ledger: RecoveryLedger) -> None:
     """Write the ledger atomically and durably so a crash or power loss can't
     empty it (which would reset the crash-loop guard's counts)."""
     try:
-        _atomic_write_text(RECOVERY_LEDGER_PATH, json.dumps(ledger, sort_keys=True))
+        _atomic_write_text(RECOVERY_LEDGER_PATH, json.dumps(ledger.to_json(), sort_keys=True))
     except OSError as exc:
         logger.warning("Could not write recovery ledger %s: %s", RECOVERY_LEDGER_PATH, exc)
 
@@ -2655,8 +2817,45 @@ def _save_recovery_ledger(ledger: dict[str, int]) -> None:
 def _clear_recovery_count(doc_id: int) -> None:
     """Forget a document's recovery count once it has finished (success or handled failure)."""
     ledger = _load_recovery_ledger()
-    if ledger.pop(str(doc_id), None) is not None:
+    if ledger.forget(str(doc_id)):
         _save_recovery_ledger(ledger)
+
+
+def _note_released_claim(doc_id: int) -> None:
+    """Remember a claim the worker gave back on purpose but couldn't remove.
+
+    A stop, an AI outage or a failed final update says nothing about the
+    document, but if paperless was unreachable at that moment the processing
+    tag stays and the next poll sees a stale claim. Recorded here, that claim
+    is released without counting toward PAPERLESS_MAX_RECOVERIES.
+    """
+    ledger = _load_recovery_ledger()
+    ledger.released.add(str(doc_id))
+    _save_recovery_ledger(ledger)
+
+
+def _count_lines(path: Path) -> int:
+    with path.open("rb") as fh:
+        return sum(chunk.count(b"\n") for chunk in iter(lambda: fh.read(1 << 20), b""))
+
+
+def _doc_progress(doc_id: int) -> int:
+    """How far a document's OCR has got on disk: checkpointed pages, or
+    RESULT_CACHED_PROGRESS once its full text is cached (any model)."""
+    best = 0
+    try:
+        paths = list(OCR_RESULTS_CACHE_DIR.glob(f"{doc_id}-*"))
+    except OSError:
+        return 0
+    for path in paths:
+        try:
+            if path.suffix == ".txt":
+                best = max(best, RESULT_CACHED_PROGRESS)
+            elif path.suffix == ".pages":
+                best = max(best, _count_lines(path))
+        except OSError:
+            continue
+    return best
 
 
 def recover_stale_claims() -> None:
@@ -2673,7 +2872,11 @@ def recover_stale_claims() -> None:
 
     Each release is counted per document in RECOVERY_LEDGER_PATH. Below
     PAPERLESS_MAX_RECOVERIES the claim is released so the document is
-    retried in this same run. At the limit, the worker gives up so a
+    retried in this same run. Two kinds of release aren't counted: a claim
+    the worker gave back on purpose whose PATCH failed (_note_released_claim),
+    and, by resetting the count, an interruption after which the document's
+    on-disk OCR progress (_doc_progress) had grown since the last release: a
+    restart or kill during a long document, not one that kills the worker. At the limit, the worker gives up so a
     document that kills the worker every time can't crash-loop it: the error
     tag is applied and the processing and input tags are removed. Without an
     input tag ("process all" mode) the processing tag is kept instead, since
@@ -2710,7 +2913,7 @@ def recover_stale_claims() -> None:
         if not doc_id:
             continue
         key = str(doc_id)
-        count = ledger.get(key, 0)
+        count = ledger.counts.get(key, 0)
         current_tags = get_tag_ids_from_doc(doc)
 
         if count > max_recoveries:
@@ -2718,13 +2921,29 @@ def recover_stale_claims() -> None:
             logger.debug("[DOC:%s] Stale claim already abandoned, leaving it parked", doc_id)
             continue
 
+        progress = _doc_progress(doc_id)
+        progressed = bool(count) and progress > ledger.progress.get(key, 0)
+        if progressed:
+            # OCR got further since the last interruption, so this is a
+            # restart during a long document, not a crash loop.
+            count = 0
+
         add: list[str | None] = []
         remove: list[str | None] = []
-        if count < max_recoveries:
+        new_count: int | None
+        if key in ledger.released:
             remove = [Config.PAPERLESS_PROCESSING_TAG]
-            action = f"released stale processing claim (recovery {count + 1}/{max_recoveries}); re-queued"
+            action = "released a claim the worker had already given back (not counted); re-queued"
+            level = logging.INFO
+            new_count = count
+        elif count < max_recoveries:
+            remove = [Config.PAPERLESS_PROCESSING_TAG]
+            action = (
+                f"released stale processing claim (recovery {count + 1}/{max_recoveries}"
+                f"{'; OCR had progressed since the last one' if progressed else ''}); re-queued"
+            )
             level = logging.WARNING
-            new_count: int | None = count + 1
+            new_count = count + 1
         else:
             add = [Config.PAPERLESS_ERROR_TAG]
             if input_tag_id:
@@ -2751,7 +2970,7 @@ def recover_stale_claims() -> None:
         try:
             update_document(doc_id, add=add, remove=remove)
         except DocumentGoneError:
-            ledger.pop(key, None)
+            ledger.forget(key)
             _save_recovery_ledger(ledger)
             continue
         except requests.RequestException as exc:
@@ -2760,9 +2979,15 @@ def recover_stale_claims() -> None:
 
         logger.log(level, "[DOC:%s] %s: %s", doc_id, doc.get("title", "untitled"), action)
         if new_count is None:
-            ledger.pop(key, None)
+            ledger.forget(key)
         else:
-            ledger[key] = new_count
+            if new_count:
+                ledger.counts[key] = new_count
+            else:
+                ledger.counts.pop(key, None)
+            ledger.released.discard(key)
+            if progress:
+                ledger.progress[key] = progress
         _save_recovery_ledger(ledger)
         HEARTBEAT.beat()
 
@@ -2955,7 +3180,8 @@ def process_document(doc: dict) -> None:
                 model_kwargs=model_kwargs,
                 checkpoint=checkpoint,
                 ai=use_ai,
-                **({"ai_stats": ai_stats, "ai_model": ai_model} if use_ai else {}),
+                ai_stats=ai_stats if use_ai else None,
+                ai_model=ai_model if use_ai else None,
             )
         except ShutdownRequested:
             release_claim_for_shutdown(doc_id, claimed)
@@ -2963,11 +3189,23 @@ def process_document(doc: dict) -> None:
         except vision_llm.LLMUnavailableError as exc:
             # Not this document's fault, and the next AI document would fail
             # the same way: leave it queued; run_once holds the rest.
-            logger.error("[DOC:%s] AI OCR backend unavailable: %s", doc_id, exc)
+            routed_only = exc.model_specific and bool(ai_model) and ai_model != Config.AI_OCR_MODEL
+            logger.error(
+                "[DOC:%s] AI OCR %s unavailable: %s",
+                doc_id,
+                f"model {ai_model!r}" if routed_only else "backend",
+                exc,
+            )
             RUN_STATS.ai_errors += 1
             RUN_STATS.docs_held += 1
             RUN_STATS.add_ai(ai_stats)
             release_claim_backend_unavailable(doc_id, claimed)
+            if routed_only and ai_model:
+                # Only this routed model is unusable (unknown to the server,
+                # takes no images). Marking the whole backend down would hold
+                # every AI document, and the next run's test page (which uses
+                # AI_OCR_MODEL) would pass, so the outage note never came.
+                raise AIModelUnavailableError(ai_model, ai_tag_used, str(exc)) from exc
             AI_HEALTH.mark_down()
             raise AIBackendUnavailableError(f"AI OCR backend unavailable: {exc}") from exc
         except Exception as exc:  # noqa: BLE001 - one bad doc shouldn't kill the run
@@ -3004,6 +3242,8 @@ def process_document(doc: dict) -> None:
             # A real document went through, so the backend works: end any
             # outage (and its on-disk note marker) a test page reported.
             AI_HEALTH.mark_up()
+            if ai_model and ai_model != Config.AI_OCR_MODEL:
+                ai_model_health(ai_model).mark_up()
             RUN_STATS.docs_ai += 1
             ai_stats.scan_seconds = time.monotonic() - ocr_started
             RUN_STATS.add_ai(ai_stats)
@@ -3690,12 +3930,24 @@ def run_once() -> None:
 
     ai_docs = [d for d in docs if is_ai_doc(d)]
     hold_ai = bool(ai_docs) and not ai_gate(ai_docs)
+    # Routed AI models found unusable this run; only their documents wait.
+    held_models: set[str] = set()
+
+    def routed_model(doc: dict) -> str | None:
+        try:
+            return select_ai_model_for_doc(get_tag_ids_from_doc(doc))[0]
+        except AITagConflictError:
+            return None  # process_document reports the conflict
 
     for doc in docs:
         if SHUTDOWN.is_set():
             raise ShutdownRequested
         if hold_ai and is_ai_doc(doc):
             logger.info("[DOC:%s] Held: AI OCR backend is unreachable", doc.get("id"))
+            RUN_STATS.docs_held += 1
+            continue
+        if held_models and is_ai_doc(doc) and (model := routed_model(doc)) in held_models:
+            logger.info("[DOC:%s] Held: AI OCR model %r is unavailable", doc.get("id"), model)
             RUN_STATS.docs_held += 1
             continue
         try:
@@ -3706,6 +3958,13 @@ def run_once() -> None:
             # this run may already be done and no longer on hold.
             if AI_HEALTH.claim_notice() and not Config.PAPERLESS_DRY_RUN:
                 notify_ai_down(doc["id"])
+            continue
+        except AIModelUnavailableError as exc:
+            held_models.add(exc.model)
+            health = ai_model_health(exc.model)
+            health.mark_down()
+            if health.claim_notice() and not Config.PAPERLESS_DRY_RUN:
+                notify_ai_down(doc["id"], health=health, model=exc.model, tags=exc.tags)
             continue
         except OCREngineUnavailableError:
             raise

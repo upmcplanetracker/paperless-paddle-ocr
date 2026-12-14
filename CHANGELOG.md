@@ -41,6 +41,8 @@ and this project uses [Semantic Versioning](https://semver.org/).
   and that the device is visible, and loads every model so problems stop it
   at once. Compiled models are cached in `OCR_CACHE_DIR/openvino`. Built by
   the same workflow (`VARIANT=openvino`, `requirements-openvino.txt`).
+  Experimental: not yet run on a real GPU. Setup, checks and troubleshooting
+  are in [Intel GPU / OpenVINO](docs/CONFIGURATION.md#intel-gpu--openvino).
 - **`PAPERLESS_MAX_CONTENT_BYTES`** (default off): text over paperless'
   request limit (issue #25) is cut at a line break with a note, the document
   finishes, and the full text is kept in `OCR_CACHE_DIR/truncated/`;

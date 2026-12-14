@@ -722,44 +722,125 @@ LLM (and is billed) because it runs the OCR; it only skips the writes.
 
 ## Intel GPU / OpenVINO
 
-The `:latest-openvino` image (`ghcr.io/upmcplanetracker/paperless-paddle-ocr:latest-openvino`,
-built with `VARIANT=openvino`) adds ONNX Runtime with Intel's OpenVINO
-provider and Intel's GPU compute runtime (OpenCL, from Intel's release
-packages, pinned by checksum). With `OCR_ENGINE=openvino`, PaddleOCR runs
-the official ONNX versions of the same PP-OCR models on an Intel integrated
-or Arc GPU (Tiger Lake and newer, including Meteor/Arrow/Lunar/Panther Lake),
-or on the CPU with `OCR_OPENVINO_DEVICE=CPU`. The default image and
-`OCR_ENGINE=paddle` are unchanged; the variant is about 300 MB bigger.
+> [!WARNING]
+> **Experimental.** This path is unit-tested and the startup checks were run
+> against the real ONNX Runtime and PaddleOCR packages, but no page has been
+> OCR'd on an Intel GPU yet. Test one document before moving a backlog over,
+> and keep `OCR_ENGINE=paddle` as the fallback.
 
-```ini
-# Quadlet
-Image=ghcr.io/upmcplanetracker/paperless-paddle-ocr:latest-openvino
-Environment=OCR_ENGINE=openvino
-Environment=OCR_OPENVINO_DEVICE=GPU
-AddDevice=/dev/dri
-GroupAdd=keep-groups
+### How it works
+
+PaddleOCR 3.8 has no OpenVINO engine of its own (passing `openvino` to it,
+as releases before this one did, failed every run with
+`Invalid engine: openvino`). Instead:
+
+1. The worker asks PaddleOCR for its `onnxruntime` engine, so PaddleOCR
+   downloads the official ONNX versions of the same models (`*_onnx`).
+2. ONNX Runtime runs them through Intel's OpenVINO execution provider on
+   `OCR_OPENVINO_DEVICE` (`GPU` by default), with plain CPU as the fallback
+   for any operation OpenVINO can't run.
+3. The `:latest-openvino` image supplies the pieces: ONNX Runtime built with
+   OpenVINO (`onnxruntime-openvino`) and Intel's GPU compute runtime (OpenCL),
+   which Debian doesn't ship, from Intel's releases, pinned by checksum.
+
+It needs an Intel integrated or Arc GPU from Tiger Lake on (Meteor, Arrow,
+Lunar and Panther Lake included). The default `:latest` image and
+`OCR_ENGINE=paddle` are unchanged; the OpenVINO image is about 300 MB bigger.
+`to_ocr_ai` documents never use it: they go to the LLM as before.
+
+### Setup with a Podman Quadlet
+
+1. **Give your user the GPU.** The render device belongs to the `render`
+   group on the host:
+
+   ```bash
+   ls -l /dev/dri/                       # expect renderD128 owned by group render
+   sudo usermod -aG render "$USER"       # then log out and back in (or reboot)
+   id -nG | grep -w render               # check
+   ```
+
+2. **Edit the `.container` file** (`~/.config/containers/systemd/paperless-paddle-ocr.container`):
+
+   ```ini
+   Image=ghcr.io/upmcplanetracker/paperless-paddle-ocr:latest-openvino
+   Environment=OCR_ENGINE=openvino
+   Environment=OCR_OPENVINO_DEVICE=GPU
+   AddDevice=/dev/dri
+   GroupAdd=keep-groups
+   ```
+
+   `GroupAdd=keep-groups` carries your `render` membership into the rootless
+   container. Replace the existing `Image=` and `OCR_ENGINE=` lines rather
+   than adding second ones.
+
+3. **Restart and read the startup log:**
+
+   ```bash
+   systemctl --user daemon-reload
+   systemctl --user restart paperless-paddle-ocr
+   journalctl --user -u paperless-paddle-ocr -n 60
+   ```
+
+   Expect `OCR_LANG / TIER / ENGN : en / small / openvino (OpenVINO device GPU)`
+   and no error. The first start downloads the ONNX models and compiles them
+   for the GPU, which can take a minute or two; the compiled models are
+   cached in `OCR_CACHE_DIR/openvino`, so later starts are quick. An error
+   here stops the worker before it touches any document (see
+   [Troubleshooting](#openvino-only-sees-cpu)).
+
+4. **Check what OpenVINO sees:**
+
+   ```bash
+   podman exec paperless-paddle-ocr python -c \
+     "from onnxruntime.capi import _pybind_state as s; print(s.get_available_openvino_device_ids())"
+   # ['CPU', 'GPU']
+   ```
+
+5. **OCR one test document** (tag it `to_ocr`) and, while it runs, watch the
+   GPU on the host with `sudo intel_gpu_top` (package `intel-gpu-tools`): the
+   Render/Compute engines should be busy. Compare the text and the
+   `OCR progress ... elapsed` lines with a run on `OCR_ENGINE=paddle`.
+
+### Setup with Docker Compose
+
+```yaml
+image: ghcr.io/upmcplanetracker/paperless-paddle-ocr:latest-openvino
+environment:
+  OCR_ENGINE: "openvino"
+  OCR_OPENVINO_DEVICE: "GPU"
+devices:
+  - /dev/dri:/dev/dri
+group_add:
+  - "993"   # the host's render group ID: getent group render | cut -d: -f3
 ```
 
-Rootless Podman passes the GPU through only if your user is in the host's
-`render` group (`sudo usermod -aG render $USER`, then log in again);
-`GroupAdd=keep-groups` carries that membership into the container. With
-Docker, use `devices: [/dev/dri:/dev/dri]` and `group_add` with the numeric
-ID of the host's render group (`getent group render | cut -d: -f3`).
+Docker needs the numeric group ID: the container has no `render` group name.
+The same lines are commented out in `docker-compose.yml`.
 
-At startup the worker checks that ONNX Runtime and the OpenVINO provider are
-there and that OpenVINO sees the requested device. If it doesn't, it exits
-with what's missing (`OpenVINO only sees CPU ...`) instead of failing every
-run. It then loads the default model and every `OCR_TAG_MODELS` model, so a
-model OpenVINO can't run also stops it at startup. The first load on a GPU
-compiles the models; the result is cached in `OCR_CACHE_DIR/openvino`, so
-later starts are quick. To check what OpenVINO sees inside the container:
+### Going back
 
-```bash
-podman exec paperless-paddle-ocr python -c \
-  "from onnxruntime.capi import _pybind_state as s; print(s.get_available_openvino_device_ids())"
-```
+Set `OCR_ENGINE=paddle` (either image works) or switch `Image=` back to
+`:latest`, and restart. Cached text and page checkpoints are keyed by the
+model, not the engine, so a PDF interrupted on one engine resumes on the
+other.
 
-**Languages and model tags** work exactly as with `paddle`, because every
+### OpenVINO settings
+
+| Setting | Use |
+|---|---|
+| `OCR_OPENVINO_DEVICE=GPU` | Integrated or Arc GPU (default). `GPU.1` picks a second GPU |
+| `OCR_OPENVINO_DEVICE=CPU` | OpenVINO on the CPU, when the GPU can't be passed through or for comparison |
+| `OCR_OPENVINO_DEVICE=AUTO:GPU,CPU` | Let OpenVINO choose, GPU first. Not checked at startup |
+| `OCR_ENGINE=onnxruntime` | Plain ONNX Runtime on the CPU, without OpenVINO (same image) |
+| `OCR_THREADS` | ONNX Runtime's CPU thread count with these engines |
+
+`OCR_ENABLE_MKLDNN` only applies to `OCR_ENGINE=paddle`. The GPU is shared
+with anything else using it (video transcoding, other AI tools), which slows
+both but is otherwise fine.
+
+### Languages and model tags
+
+They work exactly as with `paddle`, because every
 model the worker can pick has an official ONNX package:
 
 | Setting | Models | ONNX package |
@@ -770,17 +851,9 @@ model the worker can pick has an official ONNX package:
 | Rotation, unwarping, text-line orientation | `PP-LCNet_*_ori`, `UVDoc` | yes |
 | `OCR_REC_MODEL` set to an older PP-OCRv3/v4 model | — | no: startup stops with PaddleOCR's "does not provide a 'onnx' package" |
 
-Each loaded model is a separate engine; on an integrated GPU their memory
-comes out of system RAM. ONNX and Paddle inference can differ slightly
-(scores in the last digits, so text only in rare edge cases). Switching
-engines keeps cached text and checkpoints: their key is the model, not the
-engine, so a half-done PDF resumes on the new engine.
-
-`OCR_ENGINE=onnxruntime` (same image) is plain ONNX Runtime on the CPU,
-without OpenVINO.
-
-Before this release `OCR_ENGINE=openvino` was passed to PaddleOCR as is,
-which PaddleOCR 3.8 rejects (`Invalid engine: openvino`), so every run failed.
+Each loaded model is a separate engine held in memory; on an integrated GPU
+that memory comes out of system RAM. ONNX and Paddle inference can differ
+slightly (scores in the last digits, so text only in rare edge cases).
 
 ## Stopping and restarts
 
@@ -835,6 +908,9 @@ journalctl --user -u paperless-paddle-ocr -f
   `OCR_CACHE_DIR ... is not writable`.
 - **Health port.** `HealthCmd` uses port 8080; change it together with
   `PAPERLESS_HEALTH_PORT`.
+- **Intel GPU.** The commented `AddDevice=/dev/dri` / `GroupAdd=keep-groups`
+  block and the `:latest-openvino` image line enable
+  [OpenVINO on the GPU](#setup-with-a-podman-quadlet).
 
 ## Health check
 
@@ -1141,6 +1217,36 @@ Something between the worker and paperless is ignoring the `page` query
 parameter, usually a reverse proxy that drops the query string. The run
 fails with nothing claimed and the next run tries again; point
 `PAPERLESS_BASE_URL` at paperless directly.
+
+### "OpenVINO only sees CPU"
+
+`OCR_OPENVINO_DEVICE=GPU`, but the GPU isn't visible inside the container.
+Check, in order:
+
+1. The host has a render device: `ls -l /dev/dri/renderD*`.
+2. Your user is in its group: `id -nG | grep -w render` (log out and back in
+   after `usermod`).
+3. The `.container` file has both `AddDevice=/dev/dri` and
+   `GroupAdd=keep-groups` (Docker: `devices` plus `group_add` with the
+   numeric render group ID).
+4. Inside the container: `podman exec paperless-paddle-ocr ls -l /dev/dri`.
+
+If the device is there and OpenVINO still lists only `CPU`, the bundled Intel
+compute runtime may not support the GPU yet; open an issue with the output of
+`lspci -nn | grep -i vga`. `OCR_OPENVINO_DEVICE=CPU` works meanwhile.
+
+### "OCR_ENGINE=openvino needs ONNX Runtime" / "has no OpenVINO provider"
+
+The container runs the regular `:latest` image. Set
+`Image=ghcr.io/upmcplanetracker/paperless-paddle-ocr:latest-openvino` (or
+`image:` in compose) and restart.
+
+### "does not provide a 'onnx' package" at startup
+
+`OCR_REC_MODEL` (or an `OCR_TAG_MODELS` value) names a model that has no
+official ONNX version, such as an older PP-OCRv3/v4 model. Use a PP-OCRv6 or
+PP-OCRv5 model (see [Languages and model tags](#languages-and-model-tags)), or
+`OCR_ENGINE=paddle`.
 
 ### "Run failed: couldn't initialise PaddleOCR"
 

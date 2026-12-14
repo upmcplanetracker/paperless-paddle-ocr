@@ -636,3 +636,59 @@ def test_log_timestamps_use_tz_and_show_the_offset(monkeypatch, tz, expected):
     finally:
         monkeypatch.undo()
         time.tzset()
+
+
+# --- content-size guard (PAPERLESS_MAX_CONTENT_BYTES) -----------------------------
+
+
+@pytest.mark.parametrize("text", ["line of text\n" * 40_000, "Zeile mit Umlauten äöü ✓\n" * 20_000])
+def test_fit_content_stays_under_the_limit_including_json_escapes(text):
+    limit = 100_000
+    fitted = ocr_worker.fit_content(text, limit, doc_id=5)
+    assert ocr_worker.json_size(fitted) + ocr_worker._CONTENT_ENVELOPE_BYTES <= limit
+    assert "text cut off here" in fitted and "truncated/5.txt" in fitted
+    body = fitted.split("\n\n[paperless-paddle-ocr")[0]
+    assert text.startswith(body) and body.endswith(text.split("\n")[0])  # cut at a line break
+
+
+def test_fit_content_leaves_short_text_alone():
+    text = "short"
+    assert ocr_worker.fit_content(text, 100_000) is text
+    assert ocr_worker.fit_content("x" * 10**6, 0) == "x" * 10**6  # 0 = no limit
+
+
+def test_oversized_text_is_truncated_tagged_and_kept_in_full(monkeypatch, doc_env, tmp_path):
+    current, patch_mock = doc_env
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_MAX_CONTENT_BYTES", 100_000)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_TRUNCATED_TAG", "ocr_truncated")
+    monkeypatch.setattr(ocr_worker, "TRUNCATED_TEXT_DIR", tmp_path / "truncated")
+    monkeypatch.setitem(TAG_IDS, "ocr_truncated", 77)
+    full = "page text\n" * 30_000
+    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: full)
+    _serve_download(monkeypatch, b"%PDF-1.7 x", "application/pdf")
+
+    ocr_worker.process_document({"id": 9, "title": "big", "tags": [INPUT]})
+
+    body = patch_mock.call_args.kwargs["json"]
+    assert len(json.dumps(body)) <= 100_000 and "text cut off here" in body["content"]
+    assert 77 in current[9] and INPUT not in current[9]
+    assert (tmp_path / "truncated" / "9.txt").read_text() == full
+
+
+def test_text_that_fits_clears_an_old_truncated_tag(monkeypatch, doc_env):
+    current, patch_mock = doc_env
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_MAX_CONTENT_BYTES", 100_000)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_TRUNCATED_TAG", "ocr_truncated")
+    monkeypatch.setitem(TAG_IDS, "ocr_truncated", 77)
+    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "short text")
+    _serve_download(monkeypatch, b"%PDF-1.7 x", "application/pdf")
+
+    ocr_worker.process_document({"id": 9, "title": "small", "tags": [INPUT, 77]})
+
+    assert patch_mock.call_args.kwargs["json"]["content"] == "short text"
+    assert 77 not in current[9]
+
+
+def test_tiny_content_limit_is_a_config_error(monkeypatch):
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_MAX_CONTENT_BYTES", 1000)
+    assert any("PAPERLESS_MAX_CONTENT_BYTES" in e for e in ocr_worker.validate_runtime_config())

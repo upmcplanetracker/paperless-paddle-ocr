@@ -38,6 +38,11 @@ PAPERLESS_HTTP_TIMEOUT    Read timeout in seconds for every paperless API
                            call (default: 300). Connect timeout is fixed at
                            10s. Stops a stalled paperless from hanging the
                            worker forever.
+PAPERLESS_ATOMIC_TAGS     Change tags with paperless' bulk_edit "modify_tags",
+                           which adds/removes single tags server-side, so a
+                           tag edit made at the same moment isn't lost
+                           ("true"/"false", default: true). "false" writes the
+                           whole tag list with PATCH, as older releases did.
 PAPERLESS_DOWNLOAD_ORIGINAL
                           OCR the originally uploaded file instead of
                            paperless' archived PDF ("true"/"false", default:
@@ -52,6 +57,15 @@ PAPERLESS_INPUT_TAG       Only process documents with this tag (default: all);
 PAPERLESS_OUTPUT_TAG      Tag to apply after successful OCR (optional)
 PAPERLESS_ERROR_TAG       Tag to apply if OCR fails (optional); the input
                            tag is removed too, so re-apply it to retry
+PAPERLESS_MAX_CONTENT_BYTES
+                          Largest content update to send, in bytes of the
+                           JSON request (default: 0 = no limit). Longer text
+                           is cut at a line break with a marker saying so,
+                           and the full text is kept in OCR_CACHE_DIR/
+                           truncated/<doc>.txt. 2500000 fits paperless'
+                           default 2.5 MB limit (DATA_UPLOAD_MAX_MEMORY_SIZE)
+PAPERLESS_TRUNCATED_TAG   Tag added to a document whose text was cut off
+                           (optional); removed when a later OCR fits
 PAPERLESS_PROCESSING_TAG  Temporary tag used while a document is being OCR'd
                            (default: paddle_processing)
 PAPERLESS_PROCESSED_TAG   Tag used to mark docs as "already processed"
@@ -139,8 +153,13 @@ OCR_DPI           PDF render DPI — higher = better quality, slower
                      (default: 200)
 OCR_TIER            Model tier: tiny | small | medium (default: small)
 OCR_ENGINE          Inference backend: paddle | onnxruntime | openvino
-                     (default: paddle). "openvino" is significantly faster
-                     on Intel CPUs but requires the openvino package.
+                     (default: paddle). "onnxruntime" and "openvino" run
+                     PaddleOCR's official ONNX models through ONNX Runtime,
+                     "openvino" with Intel's OpenVINO provider (Intel CPU or
+                     GPU). Both need the :latest-openvino image.
+OCR_OPENVINO_DEVICE OpenVINO device for OCR_ENGINE=openvino: GPU (Intel
+                     integrated/Arc GPU, needs /dev/dri), CPU, NPU, or e.g.
+                     AUTO:GPU,CPU (default: GPU)
 OCR_ENABLE_MKLDNN   Enable the oneDNN CPU backend ("true"/"false",
                      default: false — oneDNN can crash on some CPU/model
                      combinations)
@@ -193,6 +212,12 @@ AI_OCR_TAG_MODELS   Extra AI tags that pick a different model on the same
                      PAPERLESS_AI_INPUT_TAG documents use AI_OCR_MODEL
 AI_OCR_FALLBACK     Retry a page the LLM returned empty with PaddleOCR
                      (default: true)
+AI_OCR_LOW_CONFIDENCE
+                    0-1 (default: 0 = off). A PaddleOCR page (to_ocr) whose
+                     average confidence is below this is re-read by the LLM
+                     (AI_OCR_MODEL) and its answer used. Sends those pages of
+                     to_ocr documents to the LLM server. If the LLM fails, the
+                     PaddleOCR text is kept
 AI_OCR_BASE_URL     Required for ollama/litellm/openai-compatible/azure; overrides
                      the default URL of the others
 AI_OCR_API_KEY      Required for the hosted providers
@@ -250,6 +275,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -363,11 +389,14 @@ class Config:
     PAPERLESS_VERIFY_SSL = _env_bool("PAPERLESS_VERIFY_SSL", True)
     PAPERLESS_HTTP_TIMEOUT = _env_float("PAPERLESS_HTTP_TIMEOUT", 300)
     PAPERLESS_DOWNLOAD_ORIGINAL = _env_bool("PAPERLESS_DOWNLOAD_ORIGINAL", False)
+    PAPERLESS_ATOMIC_TAGS = _env_bool("PAPERLESS_ATOMIC_TAGS", True)
 
     # Tagging / workflow
     PAPERLESS_INPUT_TAG = _env_str("PAPERLESS_INPUT_TAG") or None
     PAPERLESS_OUTPUT_TAG = _env_str("PAPERLESS_OUTPUT_TAG") or None
     PAPERLESS_ERROR_TAG = _env_str("PAPERLESS_ERROR_TAG") or None
+    PAPERLESS_TRUNCATED_TAG = _env_str("PAPERLESS_TRUNCATED_TAG") or None
+    PAPERLESS_MAX_CONTENT_BYTES = _env_int("PAPERLESS_MAX_CONTENT_BYTES", 0)
     PAPERLESS_PROCESSING_TAG = _env_str("PAPERLESS_PROCESSING_TAG", "paddle_processing")
     PAPERLESS_PROCESSED_TAG = _processed_tag_name()
     PAPERLESS_REPROCESS = _env_bool("PAPERLESS_REPROCESS", False)
@@ -395,6 +424,7 @@ class Config:
     OCR_DET_MODEL = _env_str("OCR_DET_MODEL") or None
     OCR_TAG_MODELS = _env_str("OCR_TAG_MODELS")
     OCR_ENGINE = _env_str("OCR_ENGINE", "paddle").lower()
+    OCR_OPENVINO_DEVICE = _env_str("OCR_OPENVINO_DEVICE", "GPU").upper()
     OCR_ENABLE_MKLDNN = _env_bool("OCR_ENABLE_MKLDNN", False)
     OCR_THREADS = _env_int("OCR_THREADS", 4)
     OCR_DOC_ORIENTATION = _env_bool("OCR_DOC_ORIENTATION", True)
@@ -411,6 +441,7 @@ class Config:
     AI_OCR_MODEL = _env_str("AI_OCR_MODEL")
     AI_OCR_TAG_MODELS = _env_str("AI_OCR_TAG_MODELS")
     AI_OCR_FALLBACK = _env_bool("AI_OCR_FALLBACK", True)
+    AI_OCR_LOW_CONFIDENCE = _env_float("AI_OCR_LOW_CONFIDENCE", 0.0)
     AI_OCR_API_KEY = _env_str("AI_OCR_API_KEY") or None
     AI_OCR_PROMPT = _env_str("AI_OCR_PROMPT") or vision_llm.DEFAULT_PROMPT
     AI_OCR_TIMEOUT = _env_float("AI_OCR_TIMEOUT", 120)
@@ -921,6 +952,7 @@ def validate_ocr_model_config() -> str | None:
             ("PAPERLESS_INPUT_TAG", Config.PAPERLESS_INPUT_TAG),
             ("PAPERLESS_OUTPUT_TAG", Config.PAPERLESS_OUTPUT_TAG),
             ("PAPERLESS_ERROR_TAG", Config.PAPERLESS_ERROR_TAG),
+            ("PAPERLESS_TRUNCATED_TAG", Config.PAPERLESS_TRUNCATED_TAG),
             ("PAPERLESS_PROCESSING_TAG", Config.PAPERLESS_PROCESSING_TAG),
             ("PAPERLESS_PROCESSED_TAG", Config.PAPERLESS_PROCESSED_TAG),
         )
@@ -983,13 +1015,83 @@ def get_ocr_engine(model_kwargs: ModelKwargs | None = None) -> PaddleOCR:
             enable_mkldnn=Config.OCR_ENABLE_MKLDNN,
             cpu_threads=Config.OCR_THREADS,
         )
-        # Only pass `engine` for the accelerated backends; the default
-        # "paddle" backend doesn't need (and may not accept) the kwarg.
-        if Config.OCR_ENGINE != "paddle":
-            kwargs["engine"] = Config.OCR_ENGINE
+        kwargs.update(ocr_engine_kwargs())
         engine = PaddleOCR(**kwargs)
         _OCR_ENGINES[key] = engine
     return engine
+
+
+def ocr_engine_kwargs() -> dict[str, object]:
+    """PaddleOCR ``engine``/``engine_config`` for OCR_ENGINE ({} for "paddle").
+
+    PaddleOCR 3.8 has no "openvino" engine: it rejects the name, so passing
+    OCR_ENGINE straight through (as older releases did) failed every run.
+    Both non-paddle choices use its "onnxruntime" engine, which downloads the
+    official *_onnx model packages; "openvino" asks ONNX Runtime for Intel's
+    OpenVINO execution provider on OCR_OPENVINO_DEVICE, with plain CPU as the
+    fallback for any operator OpenVINO can't run. Compiled models are cached
+    under OCR_CACHE_DIR/openvino, so a GPU only compiles them once.
+    """
+    if Config.OCR_ENGINE == "paddle":
+        return {}
+    config: dict[str, object] = {"intra_op_num_threads": Config.OCR_THREADS}
+    if Config.OCR_ENGINE == "openvino":
+        config["providers"] = ["OpenVINOExecutionProvider", "CPUExecutionProvider"]
+        config["provider_options"] = [
+            {"device_type": Config.OCR_OPENVINO_DEVICE, "cache_dir": str(Config.OCR_CACHE_DIR / "openvino")},
+            {},
+        ]
+    else:
+        config["providers"] = ["CPUExecutionProvider"]
+    return {"engine": "onnxruntime", "engine_config": config}
+
+
+_OPENVINO_SIMPLE_DEVICES = ("CPU", "GPU", "NPU")
+
+
+def validate_ocr_engine_runtime() -> list[str]:
+    """Check that the image can run OCR_ENGINE, before any document is touched.
+
+    Without this a missing runtime or an unpassed GPU failed every run with a
+    PaddleOCR traceback while the documents waited, and a restart loop of
+    identical errors is all anyone saw.
+    """
+    if Config.OCR_ENGINE not in ("onnxruntime", "openvino"):
+        return []
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        return [
+            f"OCR_ENGINE={Config.OCR_ENGINE} needs ONNX Runtime, which only the "
+            "ghcr.io/upmcplanetracker/paperless-paddle-ocr:latest-openvino image includes."
+        ]
+    if Config.OCR_ENGINE == "onnxruntime":
+        return []
+    if "OpenVINOExecutionProvider" not in ort.get_available_providers():
+        return [
+            "OCR_ENGINE=openvino: this ONNX Runtime has no OpenVINO provider "
+            f"({', '.join(ort.get_available_providers())}); use the :latest-openvino image."
+        ]
+    try:
+        from onnxruntime.capi import _pybind_state
+
+        devices = list(_pybind_state.get_available_openvino_device_ids())
+    except (ImportError, AttributeError):
+        return []  # can't list devices; OpenVINO reports a bad one itself
+    device = Config.OCR_OPENVINO_DEVICE
+    base = device.split(".")[0]
+    if base in _OPENVINO_SIMPLE_DEVICES and not any(d.split(".")[0] == base for d in devices):
+        hint = (
+            " Pass the GPU into the container (Podman: AddDevice=/dev/dri and GroupAdd=keep-groups, "
+            "with your user in the host's render group; Docker: devices /dev/dri and group_add the "
+            "render group's ID), or set OCR_OPENVINO_DEVICE=CPU."
+            if base == "GPU"
+            else ""
+        )
+        return [
+            f"OCR_OPENVINO_DEVICE={device}, but OpenVINO only sees {', '.join(devices) or 'no devices'}.{hint}"
+        ]
+    return []
 
 
 # PIL modes holding more than 8 bits per channel; scaled down to 8-bit "L".
@@ -1547,6 +1649,7 @@ class AIDocStats:
     fallback_pages: int = 0  # empty LLM pages retried with PaddleOCR
     fallback_found: int = 0  # ...of which PaddleOCR found text
     fallback_seconds: float = 0.0
+    upgraded_pages: int = 0  # low-confidence PaddleOCR pages replaced by the LLM's text
 
     def describe(self) -> str:
         """One log line: pages, time, tokens and fallbacks."""
@@ -1568,6 +1671,7 @@ class RunStats:
     """Counters for one polling run, logged by ``log_run_summary``."""
 
     started: float = field(default_factory=time.monotonic)
+    docs_found: int = 0  # queued documents the run's listings returned
     docs_paddle: int = 0
     docs_ai: int = 0
     docs_cached: int = 0  # finished from a cached result of an earlier failed update
@@ -1581,6 +1685,7 @@ class RunStats:
     ai_tokens_reported: bool = False
     ai_fallback_pages: int = 0
     ai_errors: int = 0  # LLM requests that failed (unreachable or rejected)
+    low_conf_pages: int = 0  # PaddleOCR pages replaced by the LLM (AI_OCR_LOW_CONFIDENCE)
 
     def add_ai(self, ai: AIDocStats) -> None:
         self.ai_pages += ai.pages
@@ -1590,6 +1695,7 @@ class RunStats:
         self.ai_tokens_reported = self.ai_tokens_reported or ai.tokens_reported
         self.ai_fallback_pages += ai.fallback_pages
         self.paddle_seconds += ai.fallback_seconds
+        self.low_conf_pages += ai.upgraded_pages
 
     def idle(self) -> bool:
         return not (
@@ -1598,6 +1704,111 @@ class RunStats:
 
 
 RUN_STATS = RunStats()
+
+
+def _now_iso() -> str:
+    """Local wall-clock time with its UTC offset, e.g. 2026-12-14T07:00:00-05:00."""
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+class WorkerStatus:
+    """What GET /status reports: state, the document in progress, the last run.
+
+    Written by the main thread, read by the HTTP thread, so every access
+    holds the lock. Holds counts and document IDs only: no titles, text,
+    tokens or keys.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.started = _now_iso()
+        self.state = "starting"
+        self.current: dict[str, object] | None = None
+        self.last_run: dict[str, object] | None = None
+        self.run_started: str | None = None
+        self.next_run: str | None = None
+        self.runs = 0
+
+    def begin_run(self) -> None:
+        with self._lock:
+            self.state, self.run_started, self.next_run, self.current = "running", _now_iso(), None, None
+
+    def end_run(self, stats: RunStats, ok: bool) -> None:
+        with self._lock:
+            self.state, self.current, self.runs = "idle", None, self.runs + 1
+            self.last_run = {
+                "started": self.run_started,
+                "finished": _now_iso(),
+                "seconds": round(time.monotonic() - stats.started, 1),
+                "ok": ok,
+                "found": stats.docs_found,
+                "ocrd": stats.docs_paddle + stats.docs_ai,
+                "paddle": stats.docs_paddle,
+                "ai": stats.docs_ai,
+                "from_cache": stats.docs_cached,
+                "failed": stats.docs_failed,
+                "held": stats.docs_held,
+                "ai_pages": stats.ai_pages,
+                "ai_tokens_in": stats.ai_tokens_in if stats.ai_tokens_reported else None,
+                "ai_tokens_out": stats.ai_tokens_out if stats.ai_tokens_reported else None,
+                "llm_errors": stats.ai_errors,
+            }
+
+    def set_next_run(self, seconds: float | None) -> None:
+        with self._lock:
+            self.next_run = (
+                datetime.fromtimestamp(time.time() + seconds).astimezone().isoformat(timespec="seconds")
+                if seconds
+                else None
+            )
+
+    def set_state(self, state: str) -> None:
+        with self._lock:
+            self.state = state
+
+    def start_document(self, doc_id: int, engine: str) -> None:
+        with self._lock:
+            self.current = {
+                "document": doc_id,
+                "user": CURRENT_USER.label if CURRENT_USER else "default",
+                "engine": engine,
+                "pages_done": 0,
+                "pages_total": None,
+                "started": _now_iso(),
+            }
+
+    def page(self, done: int, total: int) -> None:
+        with self._lock:
+            if self.current is not None:
+                self.current["pages_done"], self.current["pages_total"] = done, total
+
+    def end_document(self) -> None:
+        with self._lock:
+            self.current = None
+
+    def snapshot(self) -> dict[str, object]:
+        healthy, detail = HEARTBEAT.status(Config.PAPERLESS_HEALTH_STALE_SECONDS)
+        with self._lock:
+            data: dict[str, object] = {
+                "state": self.state,
+                "healthy": healthy,
+                "health_detail": detail,
+                "started": self.started,
+                "runs": self.runs,
+                "next_run": self.next_run,
+                "current": dict(self.current) if self.current else None,
+                "last_run": dict(self.last_run) if self.last_run else None,
+            }
+        users = USERS or ([CURRENT_USER] if CURRENT_USER else [])
+        data["ai"] = {
+            "enabled": ai_enabled(),
+            "backend_down": any(u.health.down for u in users) or AI_HEALTH.down,
+            "models_down": sorted({model for (_user, model), h in _MODEL_HEALTH.items() if h.down}),
+        }
+        return data
+
+
+STATUS = WorkerStatus()
 
 
 def log_run_summary(stats: RunStats | None = None) -> None:
@@ -1632,14 +1843,20 @@ def log_run_summary(stats: RunStats | None = None) -> None:
             f"{stats.ai_tokens_in:,}/{stats.ai_tokens_out:,}" if stats.ai_tokens_reported else "not reported"
         )
         per_page = f" ({stats.ai_seconds / stats.ai_pages:.1f}s/page)" if stats.ai_pages else ""
+        low_conf = (
+            f", {stats.low_conf_pages} low-confidence PaddleOCR page(s) replaced"
+            if low_confidence_enabled() or stats.low_conf_pages
+            else ""
+        )
         logger.info(
             "Run summary: AI %d page(s) in %.1fs%s, tokens in/out %s, %d empty page(s) retried with "
-            "PaddleOCR, %d LLM error(s)",
+            "PaddleOCR%s, %d LLM error(s)",
             stats.ai_pages,
             stats.ai_seconds,
             per_page,
             tokens,
             stats.ai_fallback_pages,
+            low_conf,
             stats.ai_errors,
         )
 
@@ -1747,6 +1964,72 @@ def _call_until_shutdown[T](fn: Callable[[], T]) -> T:
     if "error" in box:
         raise box["error"]  # type: ignore[misc]
     return box["value"]  # type: ignore[return-value]
+
+
+class LowConfidenceRecognizer:
+    """PaddleOCR page recognizer that hands low-confidence pages to the vision LLM.
+
+    AI_OCR_LOW_CONFIDENCE: a page whose average recognition score is below it
+    (typically handwriting or a poor scan) is re-read with AI_OCR_MODEL and
+    the LLM's text replaces PaddleOCR's when it isn't empty. Anything going
+    wrong on the LLM side keeps PaddleOCR's text: this is an upgrade, never
+    a reason to fail or hold a to_ocr document. After one LLM failure the
+    rest of the document stays with PaddleOCR.
+    """
+
+    def __init__(self, engine: PaddleOCR, stats: AIDocStats, doc_id: int | None = None) -> None:
+        self.engine = engine
+        self.stats = stats
+        self.doc_id = doc_id
+        self.threshold = Config.AI_OCR_LOW_CONFIDENCE
+        self.page = 0
+        self._llm_off = AI_HEALTH.down
+
+    def __call__(self, image: Image.Image) -> tuple[str, float | None]:
+        self.page += 1
+        text, conf = ocr_image(self.engine, image)
+        if conf is None or conf >= self.threshold or self._llm_off:
+            return text, conf
+        logger.info(
+            "[DOC:%s] Page %d: PaddleOCR confidence %.2f is below AI_OCR_LOW_CONFIDENCE=%g; asking the LLM",
+            self.doc_id,
+            self.page,
+            conf,
+            self.threshold,
+        )
+        rgb = Image.fromarray(np.ascontiguousarray(to_bgr_array(image)[:, :, ::-1]))
+        client = get_ai_client()
+        started = time.monotonic()
+        try:
+            llm_text, usage = _call_until_shutdown(lambda: client.transcribe_with_usage(rgb))
+        except vision_llm.LLMError as exc:
+            self._llm_off = True
+            RUN_STATS.ai_errors += 1
+            logger.warning(
+                "[DOC:%s] LLM unavailable for low-confidence pages (%s); keeping PaddleOCR's text for "
+                "the rest of this document",
+                self.doc_id,
+                exc,
+            )
+            return text, conf
+        finally:
+            self.stats.seconds += time.monotonic() - started
+        self.stats.pages += 1
+        if usage.tokens_in is not None or usage.tokens_out is not None:
+            self.stats.tokens_reported = True
+            self.stats.tokens_in += usage.tokens_in or 0
+            self.stats.tokens_out += usage.tokens_out or 0
+        if not llm_text.strip():
+            logger.info(
+                "[DOC:%s] Page %d: the LLM found no text; keeping PaddleOCR's", self.doc_id, self.page
+            )
+            return text, conf
+        self.stats.upgraded_pages += 1
+        return llm_text, None
+
+
+def low_confidence_enabled() -> bool:
+    return ai_enabled() and Config.AI_OCR_LOW_CONFIDENCE > 0
 
 
 def ai_recognizer(
@@ -1964,6 +2247,7 @@ def _ocr_pages(
         if on_page is not None:
             on_page(page_num, text)
         HEARTBEAT.beat()
+        STATUS.page(page_num, total_pages)
         progress.page_done(page_num)
     return parts
 
@@ -2019,10 +2303,13 @@ def extract_text(
     before any page is sent. ``ai_model`` overrides AI_OCR_MODEL (tag routing)
     and ``ai_stats`` collects the document's LLM usage for the log.
     """
+    recognize: AIPageRecognizer | LowConfidenceRecognizer | None
     if ai:
         ocr, recognize, dpi = None, ai_recognizer(ai_stats, ai_model, doc_id), Config.AI_OCR_DPI
     else:
         ocr, recognize, dpi = get_ocr_engine(model_kwargs), None, Config.OCR_DPI
+        if low_confidence_enabled() and ai_stats is not None:
+            recognize = LowConfidenceRecognizer(ocr, ai_stats, doc_id)
 
     def check_page_limit(total_pages: int) -> None:
         limit = Config.AI_OCR_MAX_PAGES
@@ -2257,6 +2544,66 @@ def _resolve_tag_names(names: list[str | None]) -> set[int]:
     return {tag_id for name in names if (tag_id := get_or_create_tag_id(name))}
 
 
+# Set when paperless (or a proxy in front of it) has no bulk_edit endpoint;
+# tag changes then fall back to PATCHing the whole list.
+_BULK_EDIT_UNAVAILABLE = False
+
+
+def _write_document(
+    doc_id: int, current: set[int], add_ids: set[int], remove_ids: set[int], content: str | None
+) -> requests.Response:
+    """Send one update: content (if any), then the tag changes.
+
+    Atomic mode (PAPERLESS_ATOMIC_TAGS) PATCHes only ``content`` and changes
+    tags with bulk_edit ``modify_tags``, which adds and removes single tags
+    on the server instead of replacing the list, so a tag someone sets in
+    paperless between the worker's read and write is kept. Content goes
+    first: if the tag step then fails, the document is still queued and the
+    retry rewrites the same (cached) text, whereas tags first could mark it
+    done without its text. paperless runs "Document Updated" workflows for
+    both requests, so notification workflows filtered on the done tag still
+    fire.
+    """
+    global _BULK_EDIT_UNAVAILABLE
+    url = f"{Config.PAPERLESS_BASE_URL}/api/documents/{doc_id}/"
+    if not Config.PAPERLESS_ATOMIC_TAGS or _BULK_EDIT_UNAVAILABLE:
+        body: dict[str, str | list[int]] = {"tags": sorted((current - remove_ids) | add_ids)}
+        if content is not None:
+            body["content"] = content
+        return SESSION.patch(url, json=body)
+
+    resp: requests.Response | None = None
+    if content is not None:
+        resp = SESSION.patch(url, json={"content": content})
+        if not resp.ok:
+            return resp
+    to_add = sorted(add_ids - current)
+    to_remove = sorted((remove_ids - add_ids) & current)
+    if not to_add and not to_remove:
+        assert resp is not None  # update_document returns early when nothing changes
+        return resp
+    bulk = SESSION.post(
+        f"{Config.PAPERLESS_BASE_URL}/api/documents/bulk_edit/",
+        json={
+            "documents": [doc_id],
+            "method": "modify_tags",
+            "parameters": {"add_tags": to_add, "remove_tags": to_remove},
+        },
+    )
+    if bulk.status_code in (404, 405):
+        _BULK_EDIT_UNAVAILABLE = True
+        logger.warning(
+            "paperless has no usable bulk_edit endpoint (HTTP %s); changing tags by PATCHing the whole "
+            "list instead (set PAPERLESS_ATOMIC_TAGS=false to silence this)",
+            bulk.status_code,
+        )
+        return SESSION.patch(url, json={"tags": sorted((current - remove_ids) | add_ids)})
+    if bulk.status_code == 400:
+        # bulk_edit answers 400, not 404, for a document that no longer exists.
+        fetch_document_tags(doc_id)  # raises DocumentGoneError if it's gone
+    return bulk
+
+
 def update_document(
     doc_id: int,
     add: list[str | None] | None = None,
@@ -2265,20 +2612,20 @@ def update_document(
 ) -> list[int]:
     """Add/remove the named tags on a document, optionally replacing its content.
 
-    The document's tags are re-read immediately before the PATCH and only
-    the named tags change, so tags someone added or removed in paperless
-    while the worker was busy are kept. ``None`` names (unset optional
-    tags) are ignored; a tag in both lists ends up added. Nothing is sent
-    when the tags wouldn't change and there's no content.
+    The document's tags are re-read first and only the named tags change,
+    so tags someone added or removed in paperless while the worker was busy
+    are kept (see _write_document for how the write itself avoids losing a
+    concurrent edit). ``None`` names (unset optional tags) are ignored; a
+    tag in both lists ends up added. Nothing is sent when the tags wouldn't
+    change and there's no content.
 
     Tags are passed by name so a 400 caused by a tag that was deleted (and
     perhaps recreated) in paperless since its ID was cached can be retried
-    once with freshly resolved IDs. Returns the tag IDs written. Raises
-    DocumentGoneError if the document was deleted, and
-    requests.RequestException for any other failure.
+    once with freshly resolved IDs. Returns the document's tag IDs as the
+    worker expects them after the write. Raises DocumentGoneError if the
+    document was deleted, and requests.RequestException for any other failure.
     """
     add, remove = add or [], remove or []
-    url = f"{Config.PAPERLESS_BASE_URL}/api/documents/{doc_id}/"
     for attempt in (1, 2):
         add_ids, remove_ids = _resolve_tag_names(add), _resolve_tag_names(remove)
         current = set(fetch_document_tags(doc_id))
@@ -2286,10 +2633,7 @@ def update_document(
         if new_tags == current and content is None:
             return sorted(current)
 
-        body: dict[str, str | list[int]] = {"tags": sorted(new_tags)}
-        if content is not None:
-            body["content"] = content
-        resp = SESSION.patch(url, json=body)
+        resp = _write_document(doc_id, current, add_ids, remove_ids, content)
         if resp.status_code == 404:
             raise DocumentGoneError(doc_id)
         if resp.status_code == 400 and attempt == 1:
@@ -2422,7 +2766,9 @@ def fetch_candidate_documents() -> list[dict]:
     return docs
 
 
-def _result_cache_key(checksum: str, model_kwargs: ModelKwargs, ai_signature: str | None = None) -> str:
+def _result_cache_key(
+    checksum: str, model_kwargs: ModelKwargs, ai_signature: str | None = None, extra: str | None = None
+) -> str:
     """Cache key for a document's OCR text: file checksum + model choice.
 
     Including the model means re-tagging a document with a different
@@ -2431,6 +2777,8 @@ def _result_cache_key(checksum: str, model_kwargs: ModelKwargs, ai_signature: st
     prompt, image size; see VisionLLMSettings.signature) takes the model's place.
     """
     identity = f"ai:{ai_signature}" if ai_signature is not None else repr(_model_key(model_kwargs))
+    if extra:
+        identity += f"|{extra}"
     model_hash = hashlib.sha256(identity.encode()).hexdigest()[:8]
     return f"{checksum}-{model_hash}"
 
@@ -3027,6 +3375,60 @@ def reject_model_tag_conflict(doc_id: int, model_tags: list[str]) -> None:
         logger.error("[DOC:%s] Failed to update tags after model tag conflict: %s", doc_id, exc)
 
 
+# Room for the rest of the request around the content: {"content": ...} plus,
+# in whole-list tag mode, the tag IDs.
+_CONTENT_ENVELOPE_BYTES = 4096
+MIN_CONTENT_BYTES = 64 * 1024
+TRUNCATED_TEXT_DIR = Config.OCR_CACHE_DIR / "truncated"
+
+
+def json_size(text: str) -> int:
+    """Bytes ``text`` takes in the request body (requests sends JSON with ASCII escapes)."""
+    return len(json.dumps(text))
+
+
+def fit_content(text: str, limit: int, doc_id: int | None = None) -> str:
+    """Cut ``text`` so the content update stays under ``limit`` bytes, or return it unchanged.
+
+    A cut ends at a line break where one is near and gets a marker line, so
+    nobody mistakes the stored text for the whole document. Sizes are
+    measured JSON-encoded: non-ASCII text takes up to 6 bytes a character.
+    """
+    size = json_size(text)
+    if not limit or size + _CONTENT_ENVELOPE_BYTES <= limit:
+        return text
+    marker = (
+        f"\n\n[paperless-paddle-ocr: text cut off here to stay under PAPERLESS_MAX_CONTENT_BYTES "
+        f"({limit:,} bytes); the full text ({size:,} bytes) is in the worker's "
+        f"OCR_CACHE_DIR/truncated/{doc_id}.txt]"
+    )
+    budget = limit - _CONTENT_ENVELOPE_BYTES - json_size(marker)
+    lo, hi = 0, len(text)
+    while lo < hi:  # longest prefix whose encoded size (minus its quotes) fits
+        mid = (lo + hi + 1) // 2
+        if json_size(text[:mid]) - 2 <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    cut = text[:lo]
+    line_end = cut.rfind("\n", max(0, lo - 4000))
+    if line_end > 0:
+        cut = cut[:line_end]
+    return cut + marker
+
+
+def save_full_text(doc_id: int, text: str) -> Path | None:
+    """Keep the untruncated text in OCR_CACHE_DIR/truncated/ (not pruned); None if it can't be written."""
+    path = TRUNCATED_TEXT_DIR / f"{doc_id}.txt"
+    try:
+        TRUNCATED_TEXT_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _atomic_write_text(path, text)
+    except OSError as exc:
+        logger.error("[DOC:%s] Couldn't save the full text to %s: %s", doc_id, path, exc)
+        return None
+    return path
+
+
 def process_document(doc: dict) -> None:
     doc_id = doc.get("id")
     if not doc_id:
@@ -3065,6 +3467,7 @@ def process_document(doc: dict) -> None:
 
     logger.info("[DOC:%s] Starting processing: %s", doc_id, title)
     HEARTBEAT.beat()
+    STATUS.start_document(doc_id, "ai" if use_ai else "paddle")
 
     # Pick the model before downloading: a conflict is decided by tags alone.
     model_kwargs: ModelKwargs | None = None
@@ -3124,6 +3527,14 @@ def process_document(doc: dict) -> None:
         checksum,
         {} if use_ai else (model_kwargs or resolve_ocr_model_kwargs()),
         ai_signature=ai_settings(model=ai_model).signature() if use_ai else None,
+        # Pages may come from the LLM too, so text from a run without it
+        # (or with another threshold or model) isn't reused. Unchanged key
+        # when the feature is off.
+        extra=(
+            f"lowconf:{Config.AI_OCR_LOW_CONFIDENCE}|{ai_settings().signature()}"
+            if low_confidence_enabled() and not use_ai
+            else None
+        ),
     )
     cached_text = _load_cached_text(doc_id, cache_key)
 
@@ -3192,7 +3603,7 @@ def process_document(doc: dict) -> None:
                 model_kwargs=model_kwargs,
                 checkpoint=checkpoint,
                 ai=use_ai,
-                ai_stats=ai_stats if use_ai else None,
+                ai_stats=ai_stats,
                 ai_model=ai_model if use_ai else None,
             )
         except ShutdownRequested:
@@ -3263,6 +3674,18 @@ def process_document(doc: dict) -> None:
         else:
             RUN_STATS.docs_paddle += 1
             RUN_STATS.paddle_seconds += time.monotonic() - ocr_started
+            if ai_stats.pages:
+                RUN_STATS.add_ai(ai_stats)
+                logger.info(
+                    "[DOC:%s] %d low-confidence page(s) sent to the LLM, %d replaced (%.1fs, tokens in/out %s)",
+                    doc_id,
+                    ai_stats.pages,
+                    ai_stats.upgraded_pages,
+                    ai_stats.seconds,
+                    f"{ai_stats.tokens_in:,}/{ai_stats.tokens_out:,}"
+                    if ai_stats.tokens_reported
+                    else "not reported",
+                )
         # Keep the page checkpoint if the full result couldn't be cached: it
         # still holds every page, so a retry needs no OCR either way.
         if _save_cached_text(doc_id, cache_key, extracted_text):
@@ -3278,14 +3701,41 @@ def process_document(doc: dict) -> None:
     if content is None:
         logger.warning("[DOC:%s] No text extracted; keeping the document's existing content", doc_id)
 
+    # Over paperless' request-size limit the update fails on every retry
+    # (GitHub issue #25). With PAPERLESS_MAX_CONTENT_BYTES set, store as much
+    # as fits and keep the whole text on disk instead.
+    truncated = False
+    if content is not None and Config.PAPERLESS_MAX_CONTENT_BYTES:
+        fitted = fit_content(content, Config.PAPERLESS_MAX_CONTENT_BYTES, doc_id)
+        if fitted is not content:
+            if Config.PAPERLESS_DRY_RUN or save_full_text(doc_id, content):
+                logger.warning(
+                    "[DOC:%s] Text is %s bytes, over PAPERLESS_MAX_CONTENT_BYTES=%s: %s the first %d of "
+                    "%d characters; full text in %s",
+                    doc_id,
+                    f"{json_size(content):,}",
+                    f"{Config.PAPERLESS_MAX_CONTENT_BYTES:,}",
+                    "would store" if Config.PAPERLESS_DRY_RUN else "storing",
+                    len(fitted),
+                    len(content),
+                    TRUNCATED_TEXT_DIR / f"{doc_id}.txt",
+                )
+                content, truncated = fitted, True
+            else:
+                logger.error(
+                    "[DOC:%s] Not truncating: the full text couldn't be saved first; sending it whole", doc_id
+                )
+
     add_tags = [Config.PAPERLESS_PROCESSED_TAG, Config.PAPERLESS_OUTPUT_TAG]
     remove_tags = [Config.PAPERLESS_ERROR_TAG, Config.PAPERLESS_PROCESSING_TAG, *input_tag_names()]
+    # A later OCR whose text fits clears the mark from an earlier truncation.
+    (add_tags if truncated else remove_tags).append(Config.PAPERLESS_TRUNCATED_TAG)
 
     if Config.PAPERLESS_DRY_RUN:
         logger.info(
             "[DOC:%s] DRY RUN: would %s, add tags %s and remove tags %s",
             doc_id,
-            f"update content ({len(extracted_text)} chars)" if content is not None else "keep content",
+            f"update content ({len(content or '')} chars)" if content is not None else "keep content",
             [t for t in add_tags if t],
             [t for t in remove_tags if t],
         )
@@ -3313,8 +3763,9 @@ def process_document(doc: dict) -> None:
             logger.error(
                 "[DOC:%s] paperless-ngx rejected the update, likely because it exceeds Django's "
                 "default 2.5MB request body limit (DATA_UPLOAD_MAX_MEMORY_SIZE, configured on the "
-                "paperless-ngx side). See docs/CONFIGURATION.md#troubleshooting to raise it — the "
-                "OCR result has been cached and will be retried automatically on the next run.",
+                "paperless-ngx side). See docs/CONFIGURATION.md#troubleshooting to raise it, or set "
+                "PAPERLESS_MAX_CONTENT_BYTES=2500000 to store a truncated text. The OCR result has "
+                "been cached and will be retried automatically on the next run.",
                 doc_id,
             )
         remove_processing_tag(doc_id)
@@ -3383,6 +3834,10 @@ class HealthHandler(BaseHTTPRequestHandler):
     503 "STALE: ..." when a run has made no progress for longer than
     PAPERLESS_HEALTH_STALE_SECONDS (see ``Heartbeat``).
 
+    ``GET /status``: JSON from ``WorkerStatus.snapshot()`` (state, document
+    in progress with its page count, last run's counts, AI state), e.g. for
+    a Homepage customapi widget.
+
     ``POST /trigger`` (only when PAPERLESS_TRIGGER_MODE=webhook): wakes the
     main loop so it polls paperless immediately. Answers 202 "queued";
     401 if PAPERLESS_WEBHOOK_TOKEN is set and not presented; 413 if the
@@ -3397,18 +3852,22 @@ class HealthHandler(BaseHTTPRequestHandler):
     # StreamRequestHandler via socket.settimeout).
     timeout = 10
 
-    def _reply(self, status: int, body: bytes = b"") -> None:
+    def _reply(self, status: int, body: bytes = b"", content_type: str = "text/plain; charset=utf-8") -> None:
         self.send_response(status)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if body:
             self.wfile.write(body)
 
     def do_GET(self):  # noqa: N802 - required by BaseHTTPRequestHandler
-        if self.path == "/health":
+        path = self.path.split("?", 1)[0]
+        if path == "/health":
             healthy, detail = HEARTBEAT.status(Config.PAPERLESS_HEALTH_STALE_SECONDS)
             self._reply(200 if healthy else 503, b"OK" if healthy else f"STALE: {detail}".encode())
+        elif path == "/status":
+            body = json.dumps(STATUS.snapshot()).encode()
+            self._reply(200, body, content_type="application/json")
         else:
             self._reply(404)
 
@@ -3589,11 +4048,17 @@ def validate_runtime_config() -> list[str]:
         ("OCR_THREADS", Config.OCR_THREADS, None),
         ("PAPERLESS_DELAY_SECONDS", Config.PAPERLESS_DELAY_SECONDS, 0),
         ("PAPERLESS_STARTUP_TIMEOUT", Config.PAPERLESS_STARTUP_TIMEOUT, 0),
+        ("PAPERLESS_MAX_CONTENT_BYTES", Config.PAPERLESS_MAX_CONTENT_BYTES, 0),
     ):
         if minimum is None and value <= 0:
             errors.append(f"{name} must be greater than 0 (got {value}).")
         elif minimum is not None and value < minimum:
             errors.append(f"{name} must not be negative (got {value}).")
+    if 0 < Config.PAPERLESS_MAX_CONTENT_BYTES < MIN_CONTENT_BYTES:
+        errors.append(
+            f"PAPERLESS_MAX_CONTENT_BYTES must be 0 (no limit) or at least {MIN_CONTENT_BYTES:,} "
+            f"(got {Config.PAPERLESS_MAX_CONTENT_BYTES:,}); paperless' default limit is 2,621,440."
+        )
     if not 1 <= Config.PAPERLESS_HEALTH_PORT <= 65535:
         errors.append(f"PAPERLESS_HEALTH_PORT must be 1-65535 (got {Config.PAPERLESS_HEALTH_PORT}).")
 
@@ -3601,6 +4066,7 @@ def validate_runtime_config() -> list[str]:
         "PAPERLESS_INPUT_TAG": Config.PAPERLESS_INPUT_TAG,
         "PAPERLESS_OUTPUT_TAG": Config.PAPERLESS_OUTPUT_TAG,
         "PAPERLESS_ERROR_TAG": Config.PAPERLESS_ERROR_TAG,
+        "PAPERLESS_TRUNCATED_TAG": Config.PAPERLESS_TRUNCATED_TAG,
         "PAPERLESS_PROCESSING_TAG": Config.PAPERLESS_PROCESSING_TAG,
         "PAPERLESS_PROCESSED_TAG": Config.PAPERLESS_PROCESSED_TAG,
         "PAPERLESS_AI_INPUT_TAG": ai_tag_name(),
@@ -3633,7 +4099,13 @@ def validate_ai_config() -> list[str]:
     if not ai_enabled():
         stray = [
             name
-            for name in ("AI_OCR_MODEL", "AI_OCR_BASE_URL", "AI_OCR_API_KEY", "AI_OCR_TAG_MODELS")
+            for name in (
+                "AI_OCR_MODEL",
+                "AI_OCR_BASE_URL",
+                "AI_OCR_API_KEY",
+                "AI_OCR_TAG_MODELS",
+                "AI_OCR_LOW_CONFIDENCE",
+            )
             if getattr(Config, name)
         ]
         stray += [f"AI_OCR_API_KEY_{u.name.upper()}" for u in USERS if u.ai_key]
@@ -3666,6 +4138,7 @@ def validate_ai_config() -> list[str]:
                 ("PAPERLESS_INPUT_TAG", Config.PAPERLESS_INPUT_TAG),
                 ("PAPERLESS_OUTPUT_TAG", Config.PAPERLESS_OUTPUT_TAG),
                 ("PAPERLESS_ERROR_TAG", Config.PAPERLESS_ERROR_TAG),
+                ("PAPERLESS_TRUNCATED_TAG", Config.PAPERLESS_TRUNCATED_TAG),
                 ("PAPERLESS_PROCESSING_TAG", Config.PAPERLESS_PROCESSING_TAG),
                 ("PAPERLESS_PROCESSED_TAG", Config.PAPERLESS_PROCESSED_TAG),
                 ("PAPERLESS_AI_INPUT_TAG", Config.PAPERLESS_AI_INPUT_TAG),
@@ -3695,6 +4168,10 @@ def validate_ai_config() -> list[str]:
     ):
         if value < 0:
             errors.append(f"{name} must not be negative (got {value}).")
+    if not 0 <= Config.AI_OCR_LOW_CONFIDENCE < 1:
+        errors.append(
+            f"AI_OCR_LOW_CONFIDENCE must be from 0 (off) to below 1 (got {Config.AI_OCR_LOW_CONFIDENCE})."
+        )
     temperature = Config.AI_OCR_TEMPERATURE
     if temperature is not None and not 0 <= temperature <= 2:
         errors.append(f"AI_OCR_TEMPERATURE must be between 0 and 2 (got {temperature}).")
@@ -3776,7 +4253,9 @@ def preload_custom_ocr_engine() -> None:
     engines are cached, so this also saves the load time on first use.
     """
     to_build: list[tuple[str, ModelKwargs | None]] = []
-    if not uses_default_ocr_models():
+    # A non-paddle OCR_ENGINE can fail to load any model (missing ONNX
+    # package, a GPU that won't compile it), so check it up front too.
+    if not uses_default_ocr_models() or Config.OCR_ENGINE != "paddle":
         to_build.append(("default model", None))
     for tag, tag_kwargs in get_tag_models().items():
         to_build.append((f"tag {tag!r}", tag_kwargs))
@@ -3811,6 +4290,7 @@ def required_tag_names() -> list[str]:
         Config.PAPERLESS_PROCESSED_TAG,
         Config.PAPERLESS_OUTPUT_TAG,
         Config.PAPERLESS_ERROR_TAG,
+        Config.PAPERLESS_TRUNCATED_TAG,
         *get_tag_models(),
     ]
     return sorted({n for n in names if n})
@@ -3934,6 +4414,7 @@ def run_once() -> None:
     recover_stale_claims()
     docs = fetch_candidate_documents()
     logger.info("Found %d document(s) to process", len(docs))
+    RUN_STATS.docs_found += len(docs)
 
     ai_tag_ids = resolve_ai_tag_ids()
 
@@ -3987,6 +4468,8 @@ def run_once() -> None:
                 exc,
                 exc_info=True,
             )
+        finally:
+            STATUS.end_document()
         _interruptible_sleep(Config.PAPERLESS_DELAY_SECONDS)
 
 
@@ -4001,6 +4484,8 @@ def main() -> None:
         errors.append("PAPERLESS_API_TOKEN is required (or list users in PAPERLESS_USERS).")
     errors.extend(validate_runtime_config())
     errors.extend(validate_ai_config())
+    if not errors:
+        errors.extend(validate_ocr_engine_runtime())
     for check in (validate_trigger_config, validate_ocr_model_config):
         error = check()
         if error:
@@ -4021,6 +4506,13 @@ def main() -> None:
             )
     logger.info("PAPERLESS_INPUT_TAG    : %s", Config.PAPERLESS_INPUT_TAG or "(none - process all)")
     logger.info("PAPERLESS_OUTPUT_TAG   : %s", Config.PAPERLESS_OUTPUT_TAG or "(none)")
+    logger.info(
+        "MAX CONTENT BYTES      : %s",
+        f"{Config.PAPERLESS_MAX_CONTENT_BYTES:,} (longer text is truncated, tag "
+        f"{Config.PAPERLESS_TRUNCATED_TAG or '(none)'})"
+        if Config.PAPERLESS_MAX_CONTENT_BYTES
+        else "(no limit)",
+    )
     logger.info("PAPERLESS_PROCESSING_TAG: %s", Config.PAPERLESS_PROCESSING_TAG)
     logger.info("PAPERLESS_PROCESSED_TAG : %s", Config.PAPERLESS_PROCESSED_TAG)
     logger.info("PAPERLESS_REPROCESS    : %s", Config.PAPERLESS_REPROCESS)
@@ -4040,7 +4532,13 @@ def main() -> None:
         )
     else:
         logger.info("TRIGGER                : poll every %ds", Config.PAPERLESS_INTERVAL_SECONDS)
-    logger.info("OCR_LANG / TIER / ENGN : %s / %s / %s", Config.OCR_LANG, Config.OCR_TIER, Config.OCR_ENGINE)
+    logger.info(
+        "OCR_LANG / TIER / ENGN : %s / %s / %s%s",
+        Config.OCR_LANG,
+        Config.OCR_TIER,
+        Config.OCR_ENGINE,
+        f" (OpenVINO device {Config.OCR_OPENVINO_DEVICE})" if Config.OCR_ENGINE == "openvino" else "",
+    )
     logger.info("OCR MODELS             : %s", describe_ocr_models())
     tag_models = get_tag_models()
     if tag_models:
@@ -4062,6 +4560,13 @@ def main() -> None:
         logger.info(
             "AI_OCR FALLBACK        : %s",
             "on (a page the LLM leaves empty is retried with PaddleOCR)" if Config.AI_OCR_FALLBACK else "off",
+        )
+        logger.info(
+            "AI_OCR LOW_CONFIDENCE  : %s",
+            f"below {Config.AI_OCR_LOW_CONFIDENCE:g}: PaddleOCR pages are re-read by the LLM (pages of "
+            f"'{Config.PAPERLESS_INPUT_TAG}' documents are sent to that server)"
+            if low_confidence_enabled()
+            else "off",
         )
         logger.info("AI_OCR PROVIDER/MODEL  : %s (%s) / %s", ai.provider, ai.protocol, ai.model)
         logger.info("AI_OCR BASE_URL        : %s", ai.base_url)
@@ -4109,6 +4614,10 @@ def main() -> None:
     logger.info("OCR_MAX_PAGE_PIXELS    : %s", Config.OCR_MAX_PAGE_PIXELS or "(no limit)")
     logger.info("DOWNLOAD ORIGINAL      : %s", Config.PAPERLESS_DOWNLOAD_ORIGINAL)
     logger.info(
+        "TAG WRITES             : %s",
+        "atomic (bulk_edit modify_tags)" if Config.PAPERLESS_ATOMIC_TAGS else "whole list (PATCH)",
+    )
+    logger.info(
         "HTTP timeout / stale   : %ss / %ss",
         Config.PAPERLESS_HTTP_TIMEOUT,
         Config.PAPERLESS_HEALTH_STALE_SECONDS or "(disabled)",
@@ -4133,6 +4642,7 @@ def main() -> None:
             if SHUTDOWN.is_set():
                 raise ShutdownRequested
             HEARTBEAT.set_busy(True)
+            STATUS.begin_run()
             run_failed = False
             try:
                 logger.info("=== Starting OCR run ===")
@@ -4143,6 +4653,7 @@ def main() -> None:
                 run_failed = True
             finally:
                 HEARTBEAT.set_busy(False)
+                STATUS.end_run(RUN_STATS, ok=not run_failed)
 
             if Config.PAPERLESS_RUN_MODE == "oneshot":
                 if run_failed:
@@ -4152,8 +4663,10 @@ def main() -> None:
                 logger.info("Oneshot mode - exiting.")
                 break
 
+            STATUS.set_next_run(next_wait_timeout())
             wait_for_next_run(run_ended_at=time.monotonic())
     except ShutdownRequested:
+        STATUS.set_state("stopping")
         logger.info("Worker stopped.")
 
 

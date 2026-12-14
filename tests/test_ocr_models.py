@@ -136,3 +136,79 @@ def test_preload_exits_on_bad_custom_model(ocr_config, monkeypatch):
     with pytest.raises(SystemExit) as excinfo:
         ocr_worker.preload_custom_ocr_engine()
     assert excinfo.value.code == 1
+
+
+# --- OCR_ENGINE: onnxruntime / openvino -------------------------------------------
+
+
+def test_paddle_engine_adds_no_kwargs(monkeypatch):
+    monkeypatch.setattr(ocr_worker.Config, "OCR_ENGINE", "paddle")
+    assert ocr_worker.ocr_engine_kwargs() == {}
+
+
+def test_openvino_uses_paddleocrs_onnxruntime_engine(monkeypatch):
+    """PaddleOCR 3.8 rejects engine="openvino"; passing it through failed every run."""
+    monkeypatch.setattr(ocr_worker.Config, "OCR_ENGINE", "openvino")
+    monkeypatch.setattr(ocr_worker.Config, "OCR_OPENVINO_DEVICE", "GPU")
+    monkeypatch.setattr(ocr_worker.Config, "OCR_THREADS", 6)
+    kwargs = ocr_worker.ocr_engine_kwargs()
+    assert kwargs["engine"] == "onnxruntime"
+    config = kwargs["engine_config"]
+    assert config["providers"] == ["OpenVINOExecutionProvider", "CPUExecutionProvider"]
+    assert config["provider_options"][0]["device_type"] == "GPU"
+    assert config["provider_options"][0]["cache_dir"].endswith("openvino")
+    assert config["intra_op_num_threads"] == 6
+
+
+def test_onnxruntime_engine_is_cpu_only(monkeypatch):
+    monkeypatch.setattr(ocr_worker.Config, "OCR_ENGINE", "onnxruntime")
+    assert ocr_worker.ocr_engine_kwargs()["engine_config"]["providers"] == ["CPUExecutionProvider"]
+
+
+def _fake_ort(monkeypatch, providers, devices):
+    import sys
+    import types
+
+    ort = types.ModuleType("onnxruntime")
+    ort.get_available_providers = lambda: providers
+    capi = types.ModuleType("onnxruntime.capi")
+    state = types.ModuleType("onnxruntime.capi._pybind_state")
+    state.get_available_openvino_device_ids = lambda: devices
+    capi._pybind_state = state
+    ort.capi = capi
+    for name, mod in (
+        ("onnxruntime", ort),
+        ("onnxruntime.capi", capi),
+        ("onnxruntime.capi._pybind_state", state),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+
+def test_engine_runtime_missing_points_to_the_openvino_image(monkeypatch):
+    import sys
+
+    monkeypatch.setattr(ocr_worker.Config, "OCR_ENGINE", "openvino")
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)  # import fails
+    assert "latest-openvino" in ocr_worker.validate_ocr_engine_runtime()[0]
+
+
+def test_gpu_not_passed_through_is_reported_at_startup(monkeypatch):
+    monkeypatch.setattr(ocr_worker.Config, "OCR_ENGINE", "openvino")
+    monkeypatch.setattr(ocr_worker.Config, "OCR_OPENVINO_DEVICE", "GPU")
+    _fake_ort(monkeypatch, ["OpenVINOExecutionProvider", "CPUExecutionProvider"], ["CPU"])
+    errors = ocr_worker.validate_ocr_engine_runtime()
+    assert "only sees CPU" in errors[0] and "/dev/dri" in errors[0]
+
+
+@pytest.mark.parametrize("device", ["GPU", "GPU.0", "AUTO:GPU,CPU", "CPU"])
+def test_visible_or_composite_devices_pass(monkeypatch, device):
+    monkeypatch.setattr(ocr_worker.Config, "OCR_ENGINE", "openvino")
+    monkeypatch.setattr(ocr_worker.Config, "OCR_OPENVINO_DEVICE", device)
+    _fake_ort(monkeypatch, ["OpenVINOExecutionProvider", "CPUExecutionProvider"], ["CPU", "GPU"])
+    assert ocr_worker.validate_ocr_engine_runtime() == []
+
+
+def test_onnxruntime_without_openvino_provider(monkeypatch):
+    monkeypatch.setattr(ocr_worker.Config, "OCR_ENGINE", "openvino")
+    _fake_ort(monkeypatch, ["CPUExecutionProvider"], [])
+    assert "no OpenVINO provider" in ocr_worker.validate_ocr_engine_runtime()[0]

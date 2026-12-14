@@ -1160,3 +1160,70 @@ def test_unknown_default_model_still_holds_the_backend(routed, monkeypatch, doc_
     )
     ocr_worker.run_once()
     assert ocr_worker.AI_HEALTH.down
+
+
+# --- low-confidence PaddleOCR pages re-read by the LLM ------------------------------
+
+
+def _page():
+    return Image.new("RGB", (40, 20), "white")
+
+
+@pytest.fixture
+def low_conf(ai_on, monkeypatch):
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_LOW_CONFIDENCE", 0.8)
+    scores = {"conf": 0.5}
+    monkeypatch.setattr(ocr_worker, "ocr_image", lambda engine, image: ("p4ddle txt", scores["conf"]))
+    client = MagicMock()
+    client.transcribe_with_usage.return_value = ("paddle text", vision_llm.Usage(100, 5))
+    monkeypatch.setattr(ocr_worker, "get_ai_client", lambda model=None: client)
+    return scores, client
+
+
+def test_low_confidence_page_uses_the_llm_text(low_conf):
+    _, client = low_conf
+    stats = ocr_worker.AIDocStats()
+    text, _ = ocr_worker.LowConfidenceRecognizer(None, stats, 1)(_page())
+    assert text == "paddle text"
+    assert stats.pages == 1 and stats.upgraded_pages == 1 and stats.tokens_in == 100
+
+
+def test_confident_page_never_reaches_the_llm(low_conf):
+    scores, client = low_conf
+    scores["conf"] = 0.97
+    text, conf = ocr_worker.LowConfidenceRecognizer(None, ocr_worker.AIDocStats(), 1)(_page())
+    assert (text, conf) == ("p4ddle txt", 0.97)
+    client.transcribe_with_usage.assert_not_called()
+
+
+def test_llm_failure_keeps_paddle_text_and_stops_asking(low_conf):
+    _, client = low_conf
+    client.transcribe_with_usage.side_effect = vision_llm.LLMUnavailableError("down")
+    rec = ocr_worker.LowConfidenceRecognizer(None, ocr_worker.AIDocStats(), 1)
+    assert rec(_page())[0] == "p4ddle txt"
+    assert rec(_page())[0] == "p4ddle txt"
+    assert client.transcribe_with_usage.call_count == 1
+
+
+def test_empty_llm_answer_keeps_paddle_text(low_conf):
+    _, client = low_conf
+    client.transcribe_with_usage.return_value = ("", vision_llm.Usage())
+    assert ocr_worker.LowConfidenceRecognizer(None, ocr_worker.AIDocStats(), 1)(_page())[0] == "p4ddle txt"
+
+
+def test_low_confidence_changes_the_cache_key_only_when_on(low_conf, monkeypatch):
+    base = ocr_worker._result_cache_key("abc", {"lang": "en"})
+    assert ocr_worker._result_cache_key("abc", {"lang": "en"}, extra=None) == base
+    assert ocr_worker._result_cache_key("abc", {"lang": "en"}, extra="lowconf:0.8|x") != base
+
+
+@pytest.mark.parametrize("value", [-0.1, 1.0, 1.5])
+def test_low_confidence_must_be_a_fraction(ai_on, monkeypatch, value):
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_LOW_CONFIDENCE", value)
+    assert any("AI_OCR_LOW_CONFIDENCE" in e for e in ocr_worker.validate_ai_config())
+
+
+def test_low_confidence_without_a_provider_is_an_error(monkeypatch):
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_LOW_CONFIDENCE", 0.8)
+    assert any("AI_OCR_LOW_CONFIDENCE" in e for e in ocr_worker.validate_ai_config())

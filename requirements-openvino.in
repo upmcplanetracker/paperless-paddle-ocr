@@ -1,0 +1,6 @@
+# The :latest-openvino image: everything in requirements.in, plus ONNX Runtime
+# built with Intel's OpenVINO execution provider (OCR_ENGINE=openvino, CPU or
+# Intel iGPU). It replaces the plain `onnxruntime` package and also serves
+# OCR_ENGINE=onnxruntime. Lock with `make lock` (Python 3.13, linux x86_64).
+-r requirements.in
+onnxruntime-openvino>=1.24,<2

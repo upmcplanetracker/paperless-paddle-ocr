@@ -2,9 +2,12 @@ name: Build image
 
 # Runs on a pushed version tag (e.g. `git tag v1.2.1 && git push origin v1.2.1`)
 # or manually from the Actions tab ("Run workflow").
-# Builds the linux/amd64 image and pushes it to GHCR as
+# Builds two linux/amd64 images and pushes them to GHCR as
 #   ghcr.io/<repo owner>/paperless-paddle-ocr:{latest,sha-<short>[,<version>]}
+#   ghcr.io/<repo owner>/paperless-paddle-ocr:{latest,sha-<short>[,<version>]}-openvino
 # Tag pushes also add <major>.<minor>.<patch> and <major>.<minor> (leading "v" stripped).
+# The -openvino image (Dockerfile VARIANT=openvino) adds ONNX Runtime with
+# OpenVINO and Intel's GPU compute runtime for OCR_ENGINE=openvino.
 on:
   push:
     tags:
@@ -29,8 +32,16 @@ env:
 
 jobs:
   build-and-push:
-    name: Build and push (linux/amd64)
+    name: Build and push (linux/amd64, ${{ matrix.variant }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: cpu
+            suffix: ""
+          - variant: openvino
+            suffix: "-openvino"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -39,6 +50,9 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
+          flavor: |
+            latest=false
+            suffix=${{ matrix.suffix }},onlatest=true
           tags: |
             type=raw,value=latest
             type=sha,format=short
@@ -60,8 +74,9 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
+          build-args: VARIANT=${{ matrix.variant }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.variant }}

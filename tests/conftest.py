@@ -80,6 +80,16 @@ def _clear_ocr_results_cache():
 
 
 @pytest.fixture(autouse=True)
+def _whole_list_tag_writes(monkeypatch):
+    """Most tests assert on the single PATCH body of the whole-list write mode.
+    Atomic bulk_edit writes (the default) are tested in test_atomic_tags.py."""
+    import ocr_worker
+
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_ATOMIC_TAGS", False)
+    monkeypatch.setattr(ocr_worker, "_BULK_EDIT_UNAVAILABLE", False)
+
+
+@pytest.fixture(autouse=True)
 def _reset_shutdown_state():
     """main() installs SIGTERM/SIGINT handlers and tests may request a
     shutdown; restore the handlers and clear the flags after every test."""

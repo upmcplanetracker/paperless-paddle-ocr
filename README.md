@@ -5,7 +5,8 @@
 > Fork of [silentprior/paperless-paddle-ocr](https://github.com/silentprior/paperless-paddle-ocr)
 > with a hashed dependency lockfile, Python 3.13, HTTP timeouts, OCR progress
 > logging, a liveness-aware health check, an optional webhook trigger,
-> stale-claim recovery and per-document language/model selection. Images are published to
+> stale-claim recovery, per-document language/model selection, optional AI
+> (vision LLM) OCR and multi-user support. Images are published to
 > `ghcr.io/upmcplanetracker/paperless-paddle-ocr` (linux/amd64). See [CHANGELOG.md](CHANGELOG.md).
 
 > [!WARNING]
@@ -98,8 +99,8 @@ The full reference is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 ## How it works
 
 Each run claims documents carrying the input tag, downloads them, renders PDF
-pages with PyMuPDF, runs PaddleOCR, and `PATCH`es the text back into the
-document's `content`. Tags are updated to mark the document done or failed.
+pages with PyMuPDF, runs PaddleOCR (or, for `to_ocr_ai`, the vision LLM), and
+`PATCH`es the text back into the document's `content`. Tags are updated to mark the document done or failed.
 To redo a document with the other engine, see
 [Re-running a document the other way](docs/CONFIGURATION.md#re-running-a-document-the-other-way)
 (PaddleOCR → AI: add `to_ocr_ai`; AI → PaddleOCR: remove `paddle_processed`, add `to_ocr`).

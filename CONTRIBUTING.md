@@ -21,7 +21,8 @@ mypy ocr_worker.py    # type check
 pytest                # unit tests
 ```
 
-There is no automated CI; run all four locally before merging.
+There is no automated test CI (the only workflow builds the image); run all
+four locally before merging.
 
 ## Making changes
 
@@ -55,13 +56,14 @@ There is no automated CI; run all four locally before merging.
 
 ## Releasing
 
-Images are built only on demand. After merging to `main` and updating
-`CHANGELOG.md`, run the **Build image** workflow from the Actions tab
-(*Build image* → *Run workflow*), optionally entering a version such as
-`1.2.0`. It builds `linux/amd64` and pushes `ghcr.io/upmcplanetracker/paperless-paddle-ocr` tagged `latest`,
-`sha-<short>` and, if given, the version. Tag the commit to match:
+Images are built only on demand: pushing a version tag, or running the
+**Build image** workflow from the Actions tab (*Build image* → *Run
+workflow*, optionally entering a version such as `1.2.0`). It builds
+`linux/amd64` and pushes `ghcr.io/upmcplanetracker/paperless-paddle-ocr`
+tagged `latest`, `sha-<short>` and the version (a tag push also adds
+`<major>.<minor>`). After merging to `main` and updating `CHANGELOG.md`:
 
 ```bash
 git tag v1.2.0
-git push origin v1.2.0
+git push origin v1.2.0   # starts the image build
 ```

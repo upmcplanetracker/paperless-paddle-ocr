@@ -125,8 +125,9 @@ HealthRetries=3
 # To restart a hung worker automatically (see docs/CONFIGURATION.md#health-check):
 # HealthOnFailure=kill
 
-# On stop the worker finishes its current page, saves a checkpoint and
-# releases the document. Podman's 10s default can cut that short.
+# On stop the worker finishes its current page (an AI page still waiting on
+# the LLM is abandoned), saves a checkpoint and releases the document.
+# Podman's 10s default can cut that short.
 PodmanArgs=--stop-timeout=120
 
 # Optional: `podman auto-update` pulls new images; a restart mid-document

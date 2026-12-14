@@ -27,8 +27,132 @@ and this project uses [Semantic Versioning](https://semver.org/).
   `AI_OCR_MAX_PAGES` guards against tagging a huge PDF by mistake. The AI tag
   also re-OCRs documents already marked done. See
   [AI OCR](docs/CONFIGURATION.md#ai-ocr-vision-llm).
+- **AI OCR: per-tag model routing.** `AI_OCR_TAG_MODELS` (`to_ocr_ai_fast=model-a,to_ocr_ai_hq=model-b`) adds AI tags that pick another model on the same backend. Routed tags that name different models put the document in the error state. See [A model per AI tag](docs/CONFIGURATION.md#a-model-per-ai-tag).
+- **AI OCR: empty-page fallback.** A page the LLM answers with nothing is retried with PaddleOCR (`AI_OCR_FALLBACK`, default `true`); rejected pages still fail.
+- AI OCR usage log: one line per AI document (pages, scan and LLM time, tokens in/out, fallback pages, model and tag), and the model, tag and tokens so far on the progress lines.
+- A run summary at the end of every run: documents by engine, from cache, failed and held, PaddleOCR time and AI usage.
+- `AI_OCR_STARTUP_WAIT` (default 60s): the first scan waits for the startup LLM check, so AI documents aren't held just because the model was still loading.
+- README: hobby-project note (not for sale, no thanks needed).
+- `podman/`: a rootless Podman Quadlet (`.container`, `.volume` and an
+  env-file example) equivalent to `docker-compose.yml`.
+- `OCR_MAX_PAGE_PIXELS` (default 50 MP): oversized PDF pages are rendered at
+  a lower DPI and oversized images are scaled down, so a single huge page
+  can't run the container out of memory.
+- `PAPERLESS_DOWNLOAD_ORIGINAL` (default `false`): OCR the uploaded original
+  instead of paperless' archived PDF.
+- Documented using one "done" tag: setting `PAPERLESS_PROCESSED_TAG` to the
+  same value as `PAPERLESS_OUTPUT_TAG` (e.g. both `ocr_done`) replaces the
+  separate `paddle_processed` tag. Added a table of what happens to each tag
+  for every outcome.
+- Per-document OCR model selection by tag. `OCR_TAG_MODELS` maps paperless
+  tags to models (`ppocr_ar=ar, ppocr_hi=devanagari_PP-OCRv5_mobile_rec`,
+  values are a language code, a `*_rec` model, or `rec:det`). A document
+  queued by the input tag that also carries a model tag is OCR'd with that
+  model; everything else uses the default. The input tag still drives the
+  queue, the webhook trigger and stale-claim recovery. Model tags are kept
+  after OCR, created in paperless at startup, and every mapped model is
+  loaded at startup so a bad name fails fast. Model tags that pick
+  different models put the document in the error state instead of
+  guessing. Cached OCR text is now keyed by model as well as file checksum.
+- Optional webhook trigger. `PAPERLESS_TRIGGER_MODE=webhook` (default
+  stays `poll`) serves `POST /trigger` on `PAPERLESS_HEALTH_PORT` so a
+  paperless-ngx Workflow Webhook action can start a run immediately when a
+  document is tagged. `PAPERLESS_INTERVAL_SECONDS` remains as a fallback
+  poll (`0` = webhook only). Optional `PAPERLESS_WEBHOOK_TOKEN` shared
+  secret. Triggers that arrive mid-run coalesce into one re-poll, and
+  `PAPERLESS_WEBHOOK_COOLDOWN_SECONDS` (default 60) spaces webhook-triggered
+  runs so the worker's own tag edits can't drive a tight retry loop. Invalid
+  trigger settings (unknown mode, `0` interval in poll mode) now fail at
+  startup instead of busy-looping.
+- Stale processing-claim recovery. At the start of every poll, documents
+  still carrying both the input tag and `PAPERLESS_PROCESSING_TAG` (left by
+  a worker killed mid-document) have the processing tag removed and are
+  retried in the same run. After `PAPERLESS_MAX_RECOVERIES` interruptions
+  (default 3) the error tag is applied and the document leaves the queue,
+  so a document that kills the worker can't crash-loop it. Counts are kept
+  in `OCR_CACHE_DIR/recoveries.json`. Toggle with
+  `PAPERLESS_RECOVER_STALE_CLAIMS` (default `true`); assumes one worker per
+  paperless instance.
+- `OCR_DOC_ORIENTATION` and `OCR_DOC_UNWARPING` (both default `true`,
+  matching PaddleOCR's previous implicit behaviour) toggle PaddleOCR's
+  page-rotation classifier and UVDoc page unwarping. Disabling either skips
+  loading its model; disabling unwarping noticeably speeds up flat scans.
+- `OCR_REC_MODEL` / `OCR_DET_MODEL` pick PaddleOCR models explicitly
+  (e.g. `arabic_PP-OCRv5_mobile_rec`), overriding `OCR_LANG`/`OCR_TIER`.
+  The startup log now shows the resolved models on an `OCR MODELS` line.
+
+### Changed
+- **Breaking:** settings are validated at startup and every problem is
+  reported before the worker exits. A true/false value other than
+  `1/true/yes/on` or `0/false/no/off` is now an error (before, a typo such
+  as `PAPERLESS_DRY_RUN=ture` silently meant `false`), and a blank value
+  now means the default (before, blank meant `false`). Also rejected:
+  unknown `PAPERLESS_RUN_MODE` / `OCR_ENGINE`, a `PAPERLESS_BASE_URL`
+  without `http(s)://`, non-positive `OCR_DPI` / `OCR_THREADS` /
+  `PAPERLESS_HTTP_TIMEOUT`, negative delays/timeouts, `inf`/`nan`, a health
+  port outside 1-65535, two tag settings naming the same tag (except output
+  + processed), and `PAPERLESS_REPROCESS=true` without an input tag in
+  daemon mode. Tag names and other string settings have surrounding spaces
+  removed.
+- An unwritable `OCR_CACHE_DIR` is reported with the rootless Podman fix
+  instead of a traceback at import.
+- A document whose OCR fails now has its input tag removed along with the
+  processing tag, and gets the error tag. Before, it kept the input tag and
+  was OCR'd again on every poll, so a document that fails every time (a
+  corrupt file, an out-of-memory kill on a huge PDF) looped forever unless a
+  paperless workflow removed the tag. This matches the stale-claim and
+  model-conflict paths. Re-apply the input tag to retry.
+- PaddleOCR 3.7.0 → 3.8.0 (PaddleX 3.7.2 → 3.8.0). No change to the classic
+  OCR pipeline used here: `PaddleOCR()`/`predict()` are unchanged, the
+  PP-OCRv6 det/rec model names are still registered, and the private
+  `_PPOCRV6_LANGS` set the worker imports is identical. 3.8 mostly adds
+  PaddleOCR-VL-1.8 and PP-DocLayoutV4.
 
 ### Fixed
+Second boundary audit (environment, paperless API, LLM responses, files,
+stop/restart):
+
+- **A blank setting now means the default for every variable,** as documented.
+  `OCR_CACHE_DIR=` put the cache in the container's working directory, so cached
+  OCR text, checkpoints and the crash-loop counts were lost on every restart and
+  finished OCR was redone; `PAPERLESS_PROCESSING_TAG=` silently turned off
+  claiming and stale-claim recovery; `OCR_LANG=` asked PaddleOCR for language `""`.
+- **Restarts during a long document no longer use up its retries.** Every
+  SIGKILL (stop timeout exceeded, OOM, host reboot) counted toward
+  `PAPERLESS_MAX_RECOVERIES`, so a 1,600-page PDF interrupted three times was
+  error-tagged and dropped from the queue hours in, though it resumes from its
+  checkpoint each time. The count now starts over whenever the checkpoint (or a
+  cached full result) grew since the last release; a page that kills the worker
+  every time still gives up.
+- **A deliberate release that couldn't reach paperless isn't counted as a crash.**
+  A stop, an AI outage or a failed final update while paperless was down left the
+  processing tag behind, and the next poll counted it as an interruption. It is
+  now noted in `recoveries.json` and released without counting.
+- **Stopping no longer waits for a slow LLM page.** One AI page can take
+  `AI_OCR_TIMEOUT` (300s in the Ollama example) times the retries, longer than the
+  120s stop timeout, so `podman stop` SIGKILLed the worker with the document
+  claimed. The in-flight request is now abandoned and the page redone next run.
+- **A bad routed AI model no longer holds every AI document, forever, silently.**
+  A 404 (unknown model) or text-only model in `AI_OCR_TAG_MODELS` marked the whole
+  backend down: every AI document behind it in the run was held, the next run's
+  test page (which uses `AI_OCR_MODEL`) passed, and it happened again every run
+  with no outage note. Only that tag's documents are held now, with their own
+  single note.
+- **The AI outage note can't be lost to a restart.** Its "posted" marker was
+  written before the note was sent; a restart in between suppressed the note for
+  the rest of the outage. The marker is written after the POST succeeds.
+- **Plain-text documents starting with "BM" are no longer opened as bitmaps** and
+  error-tagged; BMP detection needs a real header, and PDF detection needs
+  `%PDF-` followed by a version digit.
+- **A document list that never advances fails the run instead of hanging it.** A
+  proxy that drops the query string served page 1 forever with `next` set.
+- `mypy ocr_worker.py` passes again.
+- Docs: blank = default, `TZ`, what `OCR_CACHE_DIR` holds, the AI cache key (no
+  `AI_OCR_DPI`), the crash-loop rules, SECURITY.md's "never sends data anywhere
+  else" (AI OCR does, opt-in), how images are released (tag push), and this
+  changelog's missing entries for the AI routing/fallback/summary and startup-wait
+  changes.
+
 Boundary audit of AI OCR and multi-user mode (LLM responses, startup,
 container restarts, compose/Quadlet environment):
 
@@ -129,102 +253,8 @@ container stop/restart) for silent data loss, crashes and repeated work.
 - `docker-compose.yml`: the healthcheck follows `PAPERLESS_HEALTH_PORT`, and
   `stop_grace_period: 2m` gives the worker time to stop cleanly.
 
-### Changed
-- **Breaking:** settings are validated at startup and every problem is
-  reported before the worker exits. A true/false value other than
-  `1/true/yes/on` or `0/false/no/off` is now an error (before, a typo such
-  as `PAPERLESS_DRY_RUN=ture` silently meant `false`), and a blank value
-  now means the default (before, blank meant `false`). Also rejected:
-  unknown `PAPERLESS_RUN_MODE` / `OCR_ENGINE`, a `PAPERLESS_BASE_URL`
-  without `http(s)://`, non-positive `OCR_DPI` / `OCR_THREADS` /
-  `PAPERLESS_HTTP_TIMEOUT`, negative delays/timeouts, `inf`/`nan`, a health
-  port outside 1-65535, two tag settings naming the same tag (except output
-  + processed), and `PAPERLESS_REPROCESS=true` without an input tag in
-  daemon mode. Tag names and other string settings have surrounding spaces
-  removed.
-- An unwritable `OCR_CACHE_DIR` is reported with the rootless Podman fix
-  instead of a traceback at import.
+Earlier fixes:
 
-- PaddleOCR 3.7.0 → 3.8.0 (PaddleX 3.7.2 → 3.8.0). No change to the classic
-  OCR pipeline used here: `PaddleOCR()`/`predict()` are unchanged, the
-  PP-OCRv6 det/rec model names are still registered, and the private
-  `_PPOCRV6_LANGS` set the worker imports is identical. 3.8 mostly adds
-  PaddleOCR-VL-1.8 and PP-DocLayoutV4.
-
-### Security
-- **Breaking:** `PAPERLESS_TRIGGER_MODE=webhook` now refuses to start
-  without `PAPERLESS_WEBHOOK_TOKEN`. Set a token (and the matching header on
-  the paperless Webhook action), or set
-  `PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED=true` to keep the old behaviour.
-- The `/health` + `/trigger` server is now threaded with a 10s socket
-  timeout. Before, one client that connected and sent nothing blocked it,
-  failing every healthcheck until the container was restarted.
-- `docker-compose.yml` no longer publishes the health port on the host
-  (`/health` and `/trigger` are reached from inside the container network),
-  and drops all capabilities with `no-new-privileges`. See "Hardening the
-  container" in `docs/CONFIGURATION.md` for the Podman Quadlet equivalents.
-- Cached OCR text under `OCR_CACHE_DIR/results/` is now written 0600 in a
-  0700 directory, and entries older than `OCR_RESULTS_CACHE_MAX_AGE_DAYS`
-  (default 30) are deleted at startup.
-
-### Added
-- `podman/`: a rootless Podman Quadlet (`.container`, `.volume` and an
-  env-file example) equivalent to `docker-compose.yml`.
-- `OCR_MAX_PAGE_PIXELS` (default 50 MP): oversized PDF pages are rendered at
-  a lower DPI and oversized images are scaled down, so a single huge page
-  can't run the container out of memory.
-- `PAPERLESS_DOWNLOAD_ORIGINAL` (default `false`): OCR the uploaded original
-  instead of paperless' archived PDF.
-- Documented using one "done" tag: setting `PAPERLESS_PROCESSED_TAG` to the
-  same value as `PAPERLESS_OUTPUT_TAG` (e.g. both `ocr_done`) replaces the
-  separate `paddle_processed` tag. Added a table of what happens to each tag
-  for every outcome.
-- Per-document OCR model selection by tag. `OCR_TAG_MODELS` maps paperless
-  tags to models (`ppocr_ar=ar, ppocr_hi=devanagari_PP-OCRv5_mobile_rec`,
-  values are a language code, a `*_rec` model, or `rec:det`). A document
-  queued by the input tag that also carries a model tag is OCR'd with that
-  model; everything else uses the default. The input tag still drives the
-  queue, the webhook trigger and stale-claim recovery. Model tags are kept
-  after OCR, created in paperless at startup, and every mapped model is
-  loaded at startup so a bad name fails fast. Model tags that pick
-  different models put the document in the error state instead of
-  guessing. Cached OCR text is now keyed by model as well as file checksum.
-- Optional webhook trigger. `PAPERLESS_TRIGGER_MODE=webhook` (default
-  stays `poll`) serves `POST /trigger` on `PAPERLESS_HEALTH_PORT` so a
-  paperless-ngx Workflow Webhook action can start a run immediately when a
-  document is tagged. `PAPERLESS_INTERVAL_SECONDS` remains as a fallback
-  poll (`0` = webhook only). Optional `PAPERLESS_WEBHOOK_TOKEN` shared
-  secret. Triggers that arrive mid-run coalesce into one re-poll, and
-  `PAPERLESS_WEBHOOK_COOLDOWN_SECONDS` (default 60) spaces webhook-triggered
-  runs so the worker's own tag edits can't drive a tight retry loop. Invalid
-  trigger settings (unknown mode, `0` interval in poll mode) now fail at
-  startup instead of busy-looping.
-- Stale processing-claim recovery. At the start of every poll, documents
-  still carrying both the input tag and `PAPERLESS_PROCESSING_TAG` (left by
-  a worker killed mid-document) have the processing tag removed and are
-  retried in the same run. After `PAPERLESS_MAX_RECOVERIES` interruptions
-  (default 3) the error tag is applied and the document leaves the queue,
-  so a document that kills the worker can't crash-loop it. Counts are kept
-  in `OCR_CACHE_DIR/recoveries.json`. Toggle with
-  `PAPERLESS_RECOVER_STALE_CLAIMS` (default `true`); assumes one worker per
-  paperless instance.
-- `OCR_DOC_ORIENTATION` and `OCR_DOC_UNWARPING` (both default `true`,
-  matching PaddleOCR's previous implicit behaviour) toggle PaddleOCR's
-  page-rotation classifier and UVDoc page unwarping. Disabling either skips
-  loading its model; disabling unwarping noticeably speeds up flat scans.
-- `OCR_REC_MODEL` / `OCR_DET_MODEL` pick PaddleOCR models explicitly
-  (e.g. `arabic_PP-OCRv5_mobile_rec`), overriding `OCR_LANG`/`OCR_TIER`.
-  The startup log now shows the resolved models on an `OCR MODELS` line.
-
-### Changed
-- A document whose OCR fails now has its input tag removed along with the
-  processing tag, and gets the error tag. Before, it kept the input tag and
-  was OCR'd again on every poll, so a document that fails every time (a
-  corrupt file, an out-of-memory kill on a huge PDF) looped forever unless a
-  paperless workflow removed the tag. This matches the stale-claim and
-  model-conflict paths. Re-apply the input tag to retry.
-
-### Fixed
 - Tag changes made in paperless during a run were overwritten. The worker
   wrote back the tag list it read at the start of the run, which can be
   hours old by the time a document further down the queue is claimed or a
@@ -257,11 +287,6 @@ container stop/restart) for silent data loss, crashes and repeated work.
 - `/health` now starts before the model preload and the wait for
   paperless, so a slow first start (model downloads) isn't marked unhealthy
   before the endpoint exists.
-
-### Performance
-- PDF pages are wrapped straight from PyMuPDF's raw pixels instead of being
-  PNG-encoded and decoded again for every page.
-
 - `OCR_LANG` was silently ignored: the worker always passed explicit
   PP-OCRv6 model names, which makes PaddleOCR drop `lang`, so every
   language was read with the Latin/CJK v6 model. Languages PP-OCRv6 covers
@@ -272,6 +297,26 @@ container stop/restart) for silent data loss, crashes and repeated work.
 - Invalid `OCR_TIER` values now fail at startup. With a non-default model
   choice the engine is built at startup too, so a bad model name or unknown
   language exits instead of error-tagging every document in the run.
+
+### Security
+- **Breaking:** `PAPERLESS_TRIGGER_MODE=webhook` now refuses to start
+  without `PAPERLESS_WEBHOOK_TOKEN`. Set a token (and the matching header on
+  the paperless Webhook action), or set
+  `PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED=true` to keep the old behaviour.
+- The `/health` + `/trigger` server is now threaded with a 10s socket
+  timeout. Before, one client that connected and sent nothing blocked it,
+  failing every healthcheck until the container was restarted.
+- `docker-compose.yml` no longer publishes the health port on the host
+  (`/health` and `/trigger` are reached from inside the container network),
+  and drops all capabilities with `no-new-privileges`. See "Hardening the
+  container" in `docs/CONFIGURATION.md` for the Podman Quadlet equivalents.
+- Cached OCR text under `OCR_CACHE_DIR/results/` is now written 0600 in a
+  0700 directory, and entries older than `OCR_RESULTS_CACHE_MAX_AGE_DAYS`
+  (default 30) are deleted at startup.
+
+### Performance
+- PDF pages are wrapped straight from PyMuPDF's raw pixels instead of being
+  PNG-encoded and decoded again for every page.
 
 ## [1.2.0] - 2026-11-29
 

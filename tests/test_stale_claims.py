@@ -179,7 +179,7 @@ def test_successful_update_clears_recovery_count(monkeypatch, env, listed_tags_a
     monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_PROCESSED_TAG", "paddle_processed")
     monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_OUTPUT_TAG", None)
     get_resp = _response()
-    get_resp.content = b"%PDF-fake"
+    get_resp.content = b"%PDF-1.7 fake"
     get_resp.headers = {"Content-Type": "application/pdf"}
     monkeypatch.setattr(ocr_worker.SESSION, "get", MagicMock(return_value=get_resp))
     monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "hello")
@@ -201,3 +201,67 @@ def test_main_recovers_before_fetching(monkeypatch):
     ocr_worker.main()
 
     assert calls == ["recover", "fetch"]
+
+
+# --- claims that aren't crashes ---------------------------------------------------
+
+
+def test_claim_given_back_on_purpose_is_released_without_counting(monkeypatch, env):
+    """A stop, AI outage or failed final update whose release PATCH failed."""
+    ledger, patch_mock = env
+    ledger.write_text(json.dumps({"868": 2, "_released": ["868"]}))
+    _serve_docs(monkeypatch, [{"id": 868, "title": "CHIP", "tags": [INPUT, PROCESSING]}])
+
+    ocr_worker.recover_stale_claims()
+
+    assert _patched_tags(patch_mock) == [INPUT]
+    assert json.loads(ledger.read_text()) == {"868": 2}  # count unchanged, flag consumed
+
+
+def _checkpoint(doc_id, pages):
+    path = ocr_worker._checkpoint_path(doc_id, "abc-123")
+    path.write_text("".join(json.dumps({"page": n, "text": "t"}) + "\n" for n in range(1, pages + 1)))
+
+
+def test_interruption_after_progress_resets_the_count(monkeypatch, env, caplog):
+    """A long PDF killed three times while still advancing used to be error-tagged
+    and dropped from the queue, hours of OCR in."""
+    ledger, patch_mock = env
+    ledger.write_text(json.dumps({"868": 3, "_progress": {"868": 400}}))
+    _checkpoint(868, 731)
+    _serve_docs(monkeypatch, [{"id": 868, "title": "CHIP", "tags": [INPUT, PROCESSING]}])
+    caplog.set_level(logging.WARNING, logger="paperless-paddle-ocr")
+
+    ocr_worker.recover_stale_claims()
+
+    assert _patched_tags(patch_mock) == [INPUT]  # released, not given up
+    assert json.loads(ledger.read_text()) == {"868": 1, "_progress": {"868": 731}}
+    assert "recovery 1/3; OCR had progressed" in caplog.text
+
+
+def test_interruption_without_progress_still_counts(monkeypatch, env):
+    """A page that kills the worker every time never advances the checkpoint."""
+    ledger, patch_mock = env
+    ledger.write_text(json.dumps({"868": 3, "_progress": {"868": 731}}))
+    _checkpoint(868, 731)
+    _serve_docs(monkeypatch, [{"id": 868, "title": "CHIP", "tags": [INPUT, PROCESSING]}])
+
+    ocr_worker.recover_stale_claims()
+
+    assert _patched_tags(patch_mock) == [ERROR]  # gave up
+    assert json.loads(ledger.read_text()) == {}
+
+
+def test_a_cached_full_result_counts_as_progress():
+    ocr_worker._save_cached_text(12, "abc-123", "text")
+    _checkpoint(123, 5)  # another document whose id starts with 12
+    assert ocr_worker._doc_progress(12) == ocr_worker.RESULT_CACHED_PROGRESS
+    assert ocr_worker._doc_progress(123) == 5
+    assert ocr_worker._doc_progress(99) == 0
+
+
+def test_success_forgets_progress_and_released_flags(env):
+    ledger, _ = env
+    ledger.write_text(json.dumps({"868": 1, "_progress": {"868": 4}, "_released": ["868"]}))
+    ocr_worker._clear_recovery_count(868)
+    assert json.loads(ledger.read_text()) == {}

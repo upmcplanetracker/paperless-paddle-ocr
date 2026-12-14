@@ -292,7 +292,10 @@ def test_outage_note_is_not_reposted_after_a_restart(monkeypatch, doc_env, tmp_p
     first = ocr_worker.AIHealth(marker)
     first.mark_down()
     clock[0] += 200
-    assert first.claim_notice() is True and marker.exists()
+    assert first.claim_notice() is True
+    assert not marker.exists()  # only once the note is actually posted
+    first.confirm_notice()
+    assert marker.exists()
 
     restarted = ocr_worker.AIHealth(marker)  # same outage, new process
     restarted.mark_down()
@@ -314,6 +317,23 @@ def test_failed_note_clears_the_marker(monkeypatch, doc_env, tmp_path):
     assert health.claim_notice()
     health.release_notice()
     assert not marker.exists() and health.claim_notice()
+
+
+def test_restart_before_the_note_is_posted_still_posts_it(monkeypatch, doc_env, tmp_path):
+    """The marker used to be written before the POST: a restart in between
+    suppressed the note for the whole outage."""
+    marker = tmp_path / "ai-outage-noted"
+    clock = [1000.0]
+    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: clock[0])
+    first = ocr_worker.AIHealth(marker)
+    first.mark_down()
+    clock[0] += 200
+    assert first.claim_notice() is True  # ...and the process dies before posting
+
+    restarted = ocr_worker.AIHealth(marker)
+    restarted.mark_down()
+    clock[0] += 200
+    assert restarted.claim_notice() is True
 
 
 def test_note_goes_on_the_document_that_was_held(monkeypatch, doc_env):
@@ -1052,3 +1072,158 @@ def test_startup_wait_zero_or_no_probe_does_not_wait(ai_on):
 def test_startup_wait_defaults_to_config(monkeypatch, ai_on):
     monkeypatch.setattr(ocr_worker.Config, "AI_OCR_STARTUP_WAIT", 0.2)
     assert ocr_worker.wait_for_ai_probe([_thread_running_for(5)]) is False
+
+
+# --- an unusable routed model holds only its own documents ----------------------
+
+
+def _routed_run(monkeypatch, docs, bad_model="qwen-3b"):
+    """run_once where ``bad_model`` is unknown to the server (404) and every other model works."""
+
+    def extract(*_a, ai=False, ai_model=None, **_k):
+        if ai and ai_model == bad_model:
+            raise vision_llm.LLMUnavailableError(
+                "ollama:11434 refused (HTTP 404): model not found", model_specific=True
+            )
+        return "text"
+
+    monkeypatch.setattr(ocr_worker, "extract_text", extract)
+    monkeypatch.setattr(ocr_worker, "recover_stale_claims", lambda: None)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DELAY_SECONDS", 0)
+    monkeypatch.setattr(ocr_worker, "fetch_candidate_documents", lambda: docs)
+    monkeypatch.setattr(ocr_worker, "_MODEL_HEALTH", {})
+    seen = []
+    real = ocr_worker.process_document
+    monkeypatch.setattr(ocr_worker, "process_document", lambda d: seen.append(d["id"]) or real(d))
+    return seen
+
+
+def test_unknown_routed_model_does_not_hold_other_ai_documents(routed, monkeypatch, doc_env):
+    """A typo in AI_OCR_TAG_MODELS used to mark the whole backend down: every
+    AI document behind it in the run was held, the next run's test page (default
+    model) passed, and the same thing happened again, forever, with no note."""
+    current, _, _ = doc_env
+    docs = [
+        {"id": 1, "title": "a", "tags": [FAST]},
+        {"id": 2, "title": "b", "tags": [FAST]},
+        {"id": 3, "title": "c", "tags": [AI]},
+        {"id": 4, "title": "d", "tags": [HQ]},
+    ]
+    seen = _routed_run(monkeypatch, docs)
+
+    ocr_worker.run_once()
+
+    assert seen == [1, 3, 4]  # doc 2 held without a request; plain and other routed AI docs ran
+    assert not ocr_worker.AI_HEALTH.down
+    assert current[1] == [FAST] and 2 not in current  # held docs keep their queue tag; doc 2 untouched
+    assert DONE in current[3] and DONE in current[4]
+    assert ocr_worker.ai_model_health("qwen-3b").down
+
+
+def test_unknown_routed_model_gets_one_note(routed, monkeypatch, doc_env):
+    docs = [{"id": 1, "title": "a", "tags": [FAST]}]
+    _routed_run(monkeypatch, docs)
+    post = MagicMock(return_value=_response({}))
+    monkeypatch.setattr(ocr_worker.SESSION, "post", post)
+    clock = [1000.0]
+    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: clock[0])
+
+    ocr_worker.run_once()
+    post.assert_not_called()
+    clock[0] += 3600
+    ocr_worker.run_once()
+    ocr_worker.run_once()
+
+    assert post.call_count == 1
+    note = post.call_args.kwargs["json"]["note"]
+    assert "'qwen-3b'" in note and "'to_ocr_ai_fast' are on hold" in note
+
+
+def test_routed_model_recovers_when_a_document_goes_through(routed, monkeypatch, doc_env):
+    docs = [{"id": 1, "title": "a", "tags": [FAST]}]
+    _routed_run(monkeypatch, docs)
+    ocr_worker.run_once()
+    assert ocr_worker.ai_model_health("qwen-3b").down
+
+    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "text")
+    ocr_worker.run_once()
+    assert not ocr_worker.ai_model_health("qwen-3b").down
+
+
+def test_unknown_default_model_still_holds_the_backend(routed, monkeypatch, doc_env):
+    """A 404 for AI_OCR_MODEL itself is the backend's problem, as before."""
+    _routed_run(monkeypatch, [{"id": 1, "title": "a", "tags": [AI]}], bad_model=None)
+    monkeypatch.setattr(
+        ocr_worker,
+        "extract_text",
+        MagicMock(side_effect=vision_llm.LLMUnavailableError("404", model_specific=True)),
+    )
+    ocr_worker.run_once()
+    assert ocr_worker.AI_HEALTH.down
+
+
+# --- low-confidence PaddleOCR pages re-read by the LLM ------------------------------
+
+
+def _page():
+    return Image.new("RGB", (40, 20), "white")
+
+
+@pytest.fixture
+def low_conf(ai_on, monkeypatch):
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_LOW_CONFIDENCE", 0.8)
+    scores = {"conf": 0.5}
+    monkeypatch.setattr(ocr_worker, "ocr_image", lambda engine, image: ("p4ddle txt", scores["conf"]))
+    client = MagicMock()
+    client.transcribe_with_usage.return_value = ("paddle text", vision_llm.Usage(100, 5))
+    monkeypatch.setattr(ocr_worker, "get_ai_client", lambda model=None: client)
+    return scores, client
+
+
+def test_low_confidence_page_uses_the_llm_text(low_conf):
+    _, client = low_conf
+    stats = ocr_worker.AIDocStats()
+    text, _ = ocr_worker.LowConfidenceRecognizer(None, stats, 1)(_page())
+    assert text == "paddle text"
+    assert stats.pages == 1 and stats.upgraded_pages == 1 and stats.tokens_in == 100
+
+
+def test_confident_page_never_reaches_the_llm(low_conf):
+    scores, client = low_conf
+    scores["conf"] = 0.97
+    text, conf = ocr_worker.LowConfidenceRecognizer(None, ocr_worker.AIDocStats(), 1)(_page())
+    assert (text, conf) == ("p4ddle txt", 0.97)
+    client.transcribe_with_usage.assert_not_called()
+
+
+def test_llm_failure_keeps_paddle_text_and_stops_asking(low_conf):
+    _, client = low_conf
+    client.transcribe_with_usage.side_effect = vision_llm.LLMUnavailableError("down")
+    rec = ocr_worker.LowConfidenceRecognizer(None, ocr_worker.AIDocStats(), 1)
+    assert rec(_page())[0] == "p4ddle txt"
+    assert rec(_page())[0] == "p4ddle txt"
+    assert client.transcribe_with_usage.call_count == 1
+
+
+def test_empty_llm_answer_keeps_paddle_text(low_conf):
+    _, client = low_conf
+    client.transcribe_with_usage.return_value = ("", vision_llm.Usage())
+    assert ocr_worker.LowConfidenceRecognizer(None, ocr_worker.AIDocStats(), 1)(_page())[0] == "p4ddle txt"
+
+
+def test_low_confidence_changes_the_cache_key_only_when_on(low_conf, monkeypatch):
+    base = ocr_worker._result_cache_key("abc", {"lang": "en"})
+    assert ocr_worker._result_cache_key("abc", {"lang": "en"}, extra=None) == base
+    assert ocr_worker._result_cache_key("abc", {"lang": "en"}, extra="lowconf:0.8|x") != base
+
+
+@pytest.mark.parametrize("value", [-0.1, 1.0, 1.5])
+def test_low_confidence_must_be_a_fraction(ai_on, monkeypatch, value):
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_LOW_CONFIDENCE", value)
+    assert any("AI_OCR_LOW_CONFIDENCE" in e for e in ocr_worker.validate_ai_config())
+
+
+def test_low_confidence_without_a_provider_is_an_error(monkeypatch):
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
+    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_LOW_CONFIDENCE", 0.8)
+    assert any("AI_OCR_LOW_CONFIDENCE" in e for e in ocr_worker.validate_ai_config())

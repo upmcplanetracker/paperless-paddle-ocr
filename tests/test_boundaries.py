@@ -66,6 +66,14 @@ def test_env_str_strips_whitespace(monkeypatch):
     assert ocr_worker._env_str("PAPERLESS_INPUT_TAG") == "to_ocr"
 
 
+@pytest.mark.parametrize("raw", ["", "   "])
+def test_blank_string_setting_means_the_default(monkeypatch, raw):
+    """OCR_CACHE_DIR= (blank, e.g. copied from a template) used to put the cache in
+    the working directory, losing cached text, checkpoints and the ledger on restart."""
+    monkeypatch.setenv("OCR_CACHE_DIR", raw)
+    assert ocr_worker._env_str("OCR_CACHE_DIR", "/app/.paddle_cache") == "/app/.paddle_cache"
+
+
 def test_default_config_is_valid():
     assert ocr_worker.validate_runtime_config() == []
 
@@ -193,6 +201,16 @@ def test_pagination_with_a_malformed_page_fails_loudly(monkeypatch):
         ocr_worker._paginate_documents({})
 
 
+def test_pagination_that_never_advances_fails_instead_of_looping(monkeypatch):
+    """A proxy that drops the query string serves page 1 forever with "next" set."""
+    same = _response({"results": [{"id": 1}], "next": "p2"})
+    get_mock = MagicMock(return_value=same)
+    monkeypatch.setattr(ocr_worker.SESSION, "get", get_mock)
+    with pytest.raises(ocr_worker.UnexpectedResponseError, match="added no new documents"):
+        ocr_worker._paginate_documents({})
+    assert get_mock.call_count == 2
+
+
 def test_bad_token_fails_startup_immediately(monkeypatch):
     get_mock = MagicMock(return_value=_response(status_code=401))
     monkeypatch.setattr(ocr_worker.SESSION, "get", get_mock)
@@ -210,7 +228,9 @@ def test_bad_token_fails_startup_immediately(monkeypatch):
         (b"\x89PNG\r\n\x1a\n....", "image/png"),
         (b"II*\x00....", "image/tiff"),
         (b"MM\x00*....", "image/tiff"),
-        (b"BM....", "image/bmp"),
+        (b"BM" + bytes(12) + (40).to_bytes(4, "little") + bytes(8), "image/bmp"),
+        (b"BMW service record, 2019\nOil change", None),  # a text document, not a bitmap
+        (b"Notes on the %PDF- header format", None),
         (b"RIFF\x00\x00\x00\x00WEBPVP8 ", "image/webp"),
         (b"<!DOCTYPE html><title>Sign in</title>", None),
         (b"plain text", None),
@@ -437,7 +457,7 @@ def test_reusing_cached_text_keeps_it_from_being_pruned():
 def test_ledger_write_is_atomic_and_private(monkeypatch, tmp_path):
     ledger = tmp_path / "recoveries.json"
     monkeypatch.setattr(ocr_worker, "RECOVERY_LEDGER_PATH", ledger)
-    ocr_worker._save_recovery_ledger({"5": 2})
+    ocr_worker._save_recovery_ledger(ocr_worker.RecoveryLedger(counts={"5": 2}))
     assert json.loads(ledger.read_text()) == {"5": 2}
     assert [p.name for p in tmp_path.iterdir()] == ["recoveries.json"]
 
@@ -549,3 +569,126 @@ def test_oversized_image_is_logged_as_an_error_and_error_tagged(monkeypatch, doc
     assert "OCR_MAX_PAGE_PIXELS" in errors[0].getMessage()
     assert not errors[0].exc_info  # explained failure, no traceback
     assert sorted(current[1]) == [ERROR, OTHER]  # error tag added, input tag removed
+
+
+# --- an LLM page is abandoned on stop -------------------------------------------
+
+
+def test_stop_during_a_slow_llm_page_does_not_wait_for_the_answer():
+    """A page can take AI_OCR_TIMEOUT x retries; waiting it out outlasted the
+    stop timeout, got the worker SIGKILLed and counted against the document."""
+    import threading
+    import time
+
+    release = threading.Event()
+
+    def slow_page():
+        release.wait(30)
+        return "late"
+
+    threading.Timer(0.3, ocr_worker.SHUTDOWN.set).start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(ocr_worker.ShutdownRequested):
+            ocr_worker._call_until_shutdown(slow_page)
+        assert time.monotonic() - started < 5
+    finally:
+        release.set()
+
+
+def test_call_until_shutdown_returns_values_and_raises_errors():
+    assert ocr_worker._call_until_shutdown(lambda: 42) == 42
+
+    def boom():
+        raise ValueError("bad page")
+
+    with pytest.raises(ValueError, match="bad page"):
+        ocr_worker._call_until_shutdown(boom)
+
+
+def test_failed_release_on_stop_is_not_counted_later(monkeypatch, tags, tmp_path):
+    """The claim stays if paperless is down while stopping; the next start must
+    release it without counting an interruption."""
+    monkeypatch.setattr(ocr_worker, "RECOVERY_LEDGER_PATH", tmp_path / "recoveries.json")
+    monkeypatch.setattr(
+        ocr_worker, "update_document", MagicMock(side_effect=requests.ConnectionError("paperless down"))
+    )
+    ocr_worker.release_claim_for_shutdown(5, claimed=True)
+    assert ocr_worker._load_recovery_ledger().released == {"5"}
+
+
+# --- log timestamps -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("tz", "expected"),
+    [("UTC", "2026-12-14 11:57:01,250 +0000"), ("America/New_York", "2026-12-14 06:57:01,250 -0500")],
+)
+def test_log_timestamps_use_tz_and_show_the_offset(monkeypatch, tz, expected):
+    import time
+
+    monkeypatch.setenv("TZ", tz)
+    time.tzset()
+    try:
+        record = logging.LogRecord("x", logging.INFO, __file__, 1, "msg", None, None)
+        record.created, record.msecs = 1797249421.25, 250.0  # 2026-12-14 11:57:01.25 UTC
+        assert ocr_worker.OffsetFormatter("%(asctime)s").format(record) == expected
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+# --- content-size guard (PAPERLESS_MAX_CONTENT_BYTES) -----------------------------
+
+
+@pytest.mark.parametrize("text", ["line of text\n" * 40_000, "Zeile mit Umlauten äöü ✓\n" * 20_000])
+def test_fit_content_stays_under_the_limit_including_json_escapes(text):
+    limit = 100_000
+    fitted = ocr_worker.fit_content(text, limit, doc_id=5)
+    assert ocr_worker.json_size(fitted) + ocr_worker._CONTENT_ENVELOPE_BYTES <= limit
+    assert "text cut off here" in fitted and "truncated/5.txt" in fitted
+    body = fitted.split("\n\n[paperless-paddle-ocr")[0]
+    assert text.startswith(body) and body.endswith(text.split("\n")[0])  # cut at a line break
+
+
+def test_fit_content_leaves_short_text_alone():
+    text = "short"
+    assert ocr_worker.fit_content(text, 100_000) is text
+    assert ocr_worker.fit_content("x" * 10**6, 0) == "x" * 10**6  # 0 = no limit
+
+
+def test_oversized_text_is_truncated_tagged_and_kept_in_full(monkeypatch, doc_env, tmp_path):
+    current, patch_mock = doc_env
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_MAX_CONTENT_BYTES", 100_000)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_TRUNCATED_TAG", "ocr_truncated")
+    monkeypatch.setattr(ocr_worker, "TRUNCATED_TEXT_DIR", tmp_path / "truncated")
+    monkeypatch.setitem(TAG_IDS, "ocr_truncated", 77)
+    full = "page text\n" * 30_000
+    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: full)
+    _serve_download(monkeypatch, b"%PDF-1.7 x", "application/pdf")
+
+    ocr_worker.process_document({"id": 9, "title": "big", "tags": [INPUT]})
+
+    body = patch_mock.call_args.kwargs["json"]
+    assert len(json.dumps(body)) <= 100_000 and "text cut off here" in body["content"]
+    assert 77 in current[9] and INPUT not in current[9]
+    assert (tmp_path / "truncated" / "9.txt").read_text() == full
+
+
+def test_text_that_fits_clears_an_old_truncated_tag(monkeypatch, doc_env):
+    current, patch_mock = doc_env
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_MAX_CONTENT_BYTES", 100_000)
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_TRUNCATED_TAG", "ocr_truncated")
+    monkeypatch.setitem(TAG_IDS, "ocr_truncated", 77)
+    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "short text")
+    _serve_download(monkeypatch, b"%PDF-1.7 x", "application/pdf")
+
+    ocr_worker.process_document({"id": 9, "title": "small", "tags": [INPUT, 77]})
+
+    assert patch_mock.call_args.kwargs["json"]["content"] == "short text"
+    assert 77 not in current[9]
+
+
+def test_tiny_content_limit_is_a_config_error(monkeypatch):
+    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_MAX_CONTENT_BYTES", 1000)
+    assert any("PAPERLESS_MAX_CONTENT_BYTES" in e for e in ocr_worker.validate_runtime_config())

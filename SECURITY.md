@@ -25,10 +25,20 @@ Please include:
 ## Scope notes
 
 - This project talks to your paperless-ngx instance over HTTP(S) using the
-  token you provide. It never sends data anywhere else.
-- `PAPERLESS_API_TOKEN` should be treated as a secret — pass it via
-  `.env`/Docker secrets, not committed into `docker-compose.yml` or version
-  control.
+  token you provide. It sends data nowhere else, with one opt-in exception:
+  with AI OCR on (`AI_OCR_PROVIDER` set), the pages of documents tagged for
+  it are sent as images to the LLM server you configure, and with
+  `AI_OCR_LOW_CONFIDENCE` also low-confidence pages of `to_ocr` documents.
+  The paperless token is never sent there.
+- `/status` and `/health` need no token and expose only state, counts and
+  document IDs. Don't publish `PAPERLESS_HEALTH_PORT` beyond the container
+  network.
+- The `:latest-openvino` image installs Intel's GPU compute runtime from
+  Intel's GitHub releases, verified against pinned SHA-256 checksums.
+- `PAPERLESS_API_TOKEN` (or `PAPERLESS_API_TOKEN_<NAME>`), `AI_OCR_API_KEY[_<NAME>]`
+  and `PAPERLESS_WEBHOOK_TOKEN` are secrets — pass them via `.env` or the
+  Quadlet env file, not committed into `docker-compose.yml`, the `.container`
+  file or version control.
 - The container runs as a non-root user (`appuser`, uid 1000) by design;
   please report any behavior that requires or silently falls back to root.
 - Base image and dependency vulnerabilities are tracked via Dependabot

@@ -32,16 +32,21 @@ can't block it.
 
 ## Run flow
 
-1. Release stale claims: any document still carrying both
-   `PAPERLESS_INPUT_TAG` and `PAPERLESS_PROCESSING_TAG` was left behind by an
-   interrupted worker (OOM kill, crash, a stop that outlasted the stop timeout), so the processing
+1. Release stale claims: any document still carrying
+   `PAPERLESS_PROCESSING_TAG` plus a queue tag (`PAPERLESS_INPUT_TAG`, or an
+   AI tag when AI OCR is on) was left behind by an interrupted worker (OOM
+   kill, crash, a stop that outlasted the stop timeout), so the processing
    tag is removed and the document re-queued. After
-   `PAPERLESS_MAX_RECOVERIES` interruptions it gets the error tag instead
-   (see [Stale claims](CONFIGURATION.md#documents-stuck-with-the-processing-tag))
+   `PAPERLESS_MAX_RECOVERIES` interruptions without progress it gets the
+   error tag instead (see `RecoveryLedger` and
+   [Stale claims](CONFIGURATION.md#documents-stuck-with-the-processing-tag))
 2. Poll paperless-ngx for documents matching `PAPERLESS_INPUT_TAG` that
    don't have `PAPERLESS_PROCESSING_TAG` and, unless `PAPERLESS_REPROCESS=true`,
-   don't have `PAPERLESS_PROCESSED_TAG`
-3. Download each matching document and identify it from its bytes
+   don't have `PAPERLESS_PROCESSED_TAG`; with AI OCR on, add every document
+   with an AI tag that isn't claimed. If the LLM is marked down, `ai_gate()`
+   probes it once and holds the AI documents for this run if it still fails
+3. Re-read each document's tags, pick its model (conflicting model or AI
+   tags: error tag, no OCR), then download it and identify it from its bytes
    (`sniff_mime_type()`), not just the Content-Type header. If it isn't a
    PDF or image, `skip_non_ocr_download()` asks paperless what the document
    is: only a genuinely unsupported type loses its input tag; a proxy or
@@ -61,7 +66,8 @@ can't block it.
    the document leaves the queue (re-apply the input tag to retry). On
    final-update failure, make a best-effort attempt to remove the processing
    tag; the input tag stays and the cached OCR text is reused on the next run
-8. Sleep for `PAPERLESS_INTERVAL_SECONDS` and repeat (daemon mode), or exit
+8. Log the run summary (`log_run_summary()`), then sleep for
+   `PAPERLESS_INTERVAL_SECONDS` and repeat (daemon mode), or exit
    (oneshot mode; exit code 1 if the run failed). With `PAPERLESS_TRIGGER_MODE=webhook`, a `POST /trigger`
    ends the sleep early (see [Webhook trigger](CONFIGURATION.md#webhook-trigger))
 
@@ -86,15 +92,25 @@ Errors are classified so a dead backend can't error-tag a queue:
 `LLMUnavailableError` becomes `AIBackendUnavailableError` (claim released,
 AI documents are held for the run while `to_ocr` documents carry on; a
 one-time outage note is posted via the notes API after `AI_OCR_NOTIFY_AFTER`); `LLMRequestError` is an ordinary per-document
-OCR failure. A 200 without an answer is split the same way: an `error` in
+OCR failure. An `LLMUnavailableError` with `model_specific` set (404, a
+text-only model) for a routed `AI_OCR_TAG_MODELS` model becomes
+`AIModelUnavailableError` instead: `run_once()` holds only that model's
+documents and tracks it in its own `AIHealth` (`ai_model_health()`), because
+the backend probe uses `AI_OCR_MODEL` and would keep passing. A 200 without an answer is split the same way: an `error` in
 the body is the provider failing that page, while no error and no answer
 means the URL serves another API (unavailable). Redirects are not followed.
 The client uses its own `requests.Session`, never `SESSION`, which carries
 the paperless token.
 
 The outage note's "already posted" flag is kept in memory and as a marker
-file in `OCR_CACHE_DIR` (`AIHealth.marker`, one per user), so restarts during
-one outage don't repeat it; any successful AI page or probe clears it.
+file in `OCR_CACHE_DIR` (`AIHealth.marker`, one per user and routed model),
+so restarts during one outage don't repeat it; any successful AI page or
+probe clears it. The marker is written only after the note's POST succeeds
+(`confirm_notice()`), so a restart in between can't suppress the note.
+
+Each LLM request runs on a helper thread (`_call_until_shutdown()`): a stop
+abandons a page still waiting on the model instead of outlasting the stop
+timeout and getting SIGKILLed with the document claimed.
 
 ## Multiple users
 
@@ -112,33 +128,79 @@ distinct LLM key (`HealthGroup` fans the result out).
 
 The candidate list is read once per run, but a run can last hours. Every
 tag change therefore goes through `update_document()`, which re-reads the
-document's current tags (`fetch_document_tags()`), applies only the
-worker's own additions/removals, and PATCHes the result. Tags are passed by
-name so a 400 caused by a tag recreated in paperless mid-run can be retried
-with freshly resolved IDs. `recover_stale_claims()` goes through it too.
+document's current tags (`fetch_document_tags()`), works out the worker's
+own additions/removals, and hands them to `_write_document()`. Tags are
+passed by name so a 400 caused by a tag recreated in paperless mid-run can
+be retried with freshly resolved IDs. `recover_stale_claims()` goes through
+it too.
 
-`PATCH` replaces the whole tag list, so the re-read must be exact:
+`_write_document()` (with `PAPERLESS_ATOMIC_TAGS`, the default) PATCHes
+only `content`, then sends the tag delta to `bulk_edit` `modify_tags`, which
+adds and removes single tags server-side, so a concurrent user edit is never
+overwritten. Content goes first: a failed tag step leaves the document
+queued and the retry rewrites the same cached text, while tags first could
+mark it done without its text. `bulk_edit` answers 400 (not 404) for a
+deleted document, so a 400 re-reads the document to raise
+`DocumentGoneError`; a 404/405 from the endpoint itself (old paperless, a
+proxy) switches the process to whole-list PATCHes.
+
+In whole-list mode `PATCH` replaces the entire tag list, so the re-read must be exact:
 `fetch_document_tags()` uses `parse_tag_ids_strict()`, which raises
 `UnexpectedResponseError` (a `requests.RequestException`) for a missing
 `tags` key or an entry it can't read instead of skipping it. Every caller
 already treats a `RequestException` as "write nothing, retry later".
 
-The re-read and the PATCH are two requests, so a user edit that lands
-between them is still overwritten. paperless' `bulk_edit` (`modify_tags`)
-would add/remove individual tags atomically; it isn't used yet. See
+In that mode the re-read and the PATCH are two requests, so a user edit
+that lands between them is overwritten. See
 [Known limitations](CONFIGURATION.md#tag-edits-made-at-the-moment-the-worker-writes).
+
+## Status
+
+`WorkerStatus` (`STATUS`) holds what `GET /status` serves: the main loop
+sets `begin_run()` / `end_run()` (from `RunStats`), `process_document()`
+calls `start_document()`, `_ocr_pages()` reports each page, and
+`run_once()` clears it after every document. A lock guards it, since the
+HTTP thread reads it while the main thread writes.
+
+## OCR engines
+
+`ocr_engine_kwargs()` turns `OCR_ENGINE` into PaddleOCR arguments:
+nothing for `paddle`; `engine="onnxruntime"` with an `engine_config` for
+`onnxruntime` and `openvino` (the latter with `OpenVINOExecutionProvider`
+on `OCR_OPENVINO_DEVICE`). PaddleOCR 3.8 has no `openvino` engine of its
+own. `validate_ocr_engine_runtime()` checks the runtime and device at
+startup; `preload_custom_ocr_engine()` then builds every model so a
+non-ONNX model also fails there. The `:latest-openvino` image is the same
+Dockerfile with `VARIANT=openvino` and `requirements-openvino.txt`.
+
+`LowConfidenceRecognizer` (opt-in `AI_OCR_LOW_CONFIDENCE`) wraps PaddleOCR
+as the page recognizer in `_ocr_pages()` and asks the LLM for pages under
+the threshold; any LLM failure keeps PaddleOCR's text.
 
 ## Failure handling at the boundaries
 
 - **paperless responses.** Bodies are checked before use (`_json_dict()`,
   `parse_tag_ids_strict()`, `get_or_create_tag_id()`); a 2xx that isn't what
   the API returns is an `UnexpectedResponseError`. Document lists are
-  fetched `ordering=id` and de-duplicated so page boundaries can't shift.
+  fetched `ordering=id` and de-duplicated so page boundaries can't shift; a
+  page that adds nothing while `next` is set raises instead of looping.
+  Downloads are identified by `sniff_mime_type()` with strict signatures
+  (`%PDF-<digit>`, a BMP's DIB header size), so a text document starting
+  "BM" isn't opened as a bitmap.
 - **Files.** Cached text and the recovery ledger are written with
   `_atomic_write_text()` (temp file, fsync, rename, fsync the directory).
   Checkpoints are append-only JSON lines, fsync'd per page; `load()` keeps
   the valid prefix and truncates a torn last line. An undecodable cache
   file is deleted and treated as a miss.
+- **Oversized content.** With `PAPERLESS_MAX_CONTENT_BYTES`, `fit_content()`
+  cuts the text (measured JSON-encoded, as sent) at a line break and
+  `save_full_text()` writes the whole text to `OCR_CACHE_DIR/truncated/`
+  first; if that write fails nothing is cut.
+- **Crash-loop guard.** `recoveries.json` (`RecoveryLedger`) counts stale
+  claims per document. A deliberate release whose PATCH failed
+  (`_note_released_claim()`) isn't counted, and the count restarts when
+  `_doc_progress()` (checkpointed pages, or a cached full result) grew since
+  the last release, so restarts during a long document never error-tag it.
 - **Stopping.** `install_signal_handlers()` turns SIGTERM/SIGINT into the
   `SHUTDOWN` event (as PID 1, Python would otherwise ignore SIGTERM until
   SIGKILL). `_ocr_pages()` checks it before each page and raises
@@ -147,9 +209,10 @@ would add/remove individual tags atomically; it isn't used yet. See
   `process_document()` releases the claim and re-raises; `main()` exits 0.
   Waits use `_interruptible_sleep()` / the `WAKE` event so a stop between
   runs is immediate.
-- **Configuration.** `validate_runtime_config()`, `validate_trigger_config()`
-  and `validate_ocr_model_config()` run before anything else, and every
-  problem is reported at once.
+- **Configuration.** `build_users()`, `validate_runtime_config()`,
+  `validate_ai_config()`, `validate_trigger_config()` and
+  `validate_ocr_model_config()` run before anything else, and every problem
+  is reported at once. `_env_*()` treat a blank value as unset.
 
 ## Images
 

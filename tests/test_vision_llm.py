@@ -365,9 +365,11 @@ def test_anthropic_ignores_non_text_blocks():
 @pytest.mark.parametrize("status", [401, 402, 403, 404])
 def test_auth_credit_and_unknown_model_errors_mean_the_backend_is_unusable(status):
     client, session, _ = _client(_settings(), _resp({"error": {"message": "nope"}}, status=status))
-    with pytest.raises(LLMUnavailableError, match=f"HTTP {status}"):
+    with pytest.raises(LLMUnavailableError, match=f"HTTP {status}") as info:
         client.transcribe(_page())
     assert session.post.call_count == 1
+    # Only "unknown model" is about the model; auth and credit are about the account.
+    assert info.value.model_specific is (status == 404)
 
 
 @pytest.mark.parametrize("status", [400, 413, 422])
@@ -388,8 +390,9 @@ def test_a_rejected_page_fails_only_that_document(status):
 )
 def test_a_text_only_model_is_a_config_problem_not_a_bad_document(message):
     client, _, _ = _client(_settings(), _resp({"error": {"message": message}}, status=400))
-    with pytest.raises(LLMUnavailableError, match="accept images"):
+    with pytest.raises(LLMUnavailableError, match="accept images") as info:
         client.transcribe(_page())
+    assert info.value.model_specific
 
 
 def test_rate_limit_is_retried_honouring_retry_after():

@@ -89,7 +89,16 @@ class LLMError(Exception):
 
 
 class LLMUnavailableError(LLMError):
-    """The backend can't serve requests; documents should stay queued."""
+    """The backend can't serve requests; documents should stay queued.
+
+    ``model_specific`` marks a failure about the model name rather than the
+    server (404: unknown model or deployment; a model that takes no images).
+    Another model on the same server may still work.
+    """
+
+    def __init__(self, message: str = "", *, model_specific: bool = False) -> None:
+        super().__init__(message)
+        self.model_specific = model_specific
 
 
 class LLMRequestError(LLMError):
@@ -429,13 +438,15 @@ class VisionLLMClient:
                 continue
             if status in UNAVAILABLE_STATUSES:
                 raise LLMUnavailableError(
-                    f"{s.host} refused the request (HTTP {status}): {_error_text(resp)}"
+                    f"{s.host} refused the request (HTTP {status}): {_error_text(resp)}",
+                    model_specific=status == 404,
                 )
             if status >= 400:
                 message = _error_text(resp)
                 if _NO_VISION.search(message):
                     raise LLMUnavailableError(
-                        f"model {s.model!r} doesn't accept images (HTTP {status}): {message}"
+                        f"model {s.model!r} doesn't accept images (HTTP {status}): {message}",
+                        model_specific=True,
                     )
                 raise LLMRequestError(f"{s.host} rejected the page (HTTP {status}): {message}")
             try:

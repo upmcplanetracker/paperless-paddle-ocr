@@ -5,8 +5,9 @@
 > Fork of [silentprior/paperless-paddle-ocr](https://github.com/silentprior/paperless-paddle-ocr)
 > with a hashed dependency lockfile, Python 3.13, HTTP timeouts, OCR progress
 > logging, a liveness-aware health check, an optional webhook trigger,
-> stale-claim recovery and per-document language/model selection. Images are published to
-> `ghcr.io/upmcplanetracker/paperless-paddle-ocr` (linux/amd64). See [CHANGELOG.md](CHANGELOG.md).
+> stale-claim recovery, per-document language/model selection, optional AI
+> (vision LLM) OCR and multi-user support. Images are published to
+> `ghcr.io/upmcplanetracker/paperless-paddle-ocr` (linux/amd64; `:latest`, and `:latest-openvino` for Intel GPUs). See [CHANGELOG.md](CHANGELOG.md).
 
 > [!WARNING]
 > **AI-assisted code.** The changes in this fork were written heavily with
@@ -21,15 +22,15 @@ document, or when you want PaddleOCR's accuracy on scans or non-Latin scripts.
 
 ## Features
 
-- **PP-OCRv6**, CPU-friendly, with optional OpenVINO acceleration on Intel
+- **PP-OCRv6**, CPU-friendly, with an optional [`:latest-openvino` image](docs/CONFIGURATION.md#intel-gpu--openvino) that runs it on an Intel iGPU/Arc
 - **Tag-driven**: queue documents with an input tag, get output/error tags back
 - **Many languages**, set globally or [per document with a tag](docs/CONFIGURATION.md#choosing-a-model-per-document)
-- **Optional AI OCR**: tag a document `to_ocr_ai` and a [vision LLM](docs/CONFIGURATION.md#ai-ocr-vision-llm) (Ollama, OpenRouter, Claude, OpenAI, ...) reads it instead, for handwriting PaddleOCR can't
+- **Optional AI OCR**: tag a document `to_ocr_ai` and a [vision LLM](docs/CONFIGURATION.md#ai-ocr-vision-llm) (Ollama, OpenRouter, Claude, OpenAI, ...) reads it instead, for handwriting PaddleOCR can't; optionally also for [pages PaddleOCR is unsure of](docs/CONFIGURATION.md#low-confidence-paddleocr-pages)
 - **Multiple users**: one worker can [OCR for several paperless users](docs/CONFIGURATION.md#multiple-users), each with their own token and optional LLM key
 - **Optional webhook** so a paperless Workflow starts OCR the moment a document is tagged
 - **Self-healing**: a stopped or crashed worker resumes a document at the page it reached, and OCR text is cached so a failed update never redoes the OCR
 - **No poppler or system OCR binaries**: PDFs are rendered with PyMuPDF
-- **Runs as non-root** with a `HEALTHCHECK` that fails if a run stalls
+- **Runs as non-root** with a `HEALTHCHECK` that fails if a run stalls, and a [`/status` JSON endpoint](docs/CONFIGURATION.md#status-endpoint) for dashboards like Homepage
 
 ## Quickstart
 
@@ -98,8 +99,8 @@ The full reference is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 ## How it works
 
 Each run claims documents carrying the input tag, downloads them, renders PDF
-pages with PyMuPDF, runs PaddleOCR, and `PATCH`es the text back into the
-document's `content`. Tags are updated to mark the document done or failed.
+pages with PyMuPDF, runs PaddleOCR (or, for `to_ocr_ai`, the vision LLM), and
+`PATCH`es the text back into the document's `content`. Tags are updated to mark the document done or failed.
 To redo a document with the other engine, see
 [Re-running a document the other way](docs/CONFIGURATION.md#re-running-a-document-the-other-way)
 (PaddleOCR → AI: add `to_ocr_ai`; AI → PaddleOCR: remove `paddle_processed`, add `to_ocr`).
@@ -108,9 +109,9 @@ Step-by-step detail is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#run-flow).
 
 ## Limitations
 
-- CPU-only; no GPU support is wired up
+- GPU: Intel only, through the `:latest-openvino` image (no CUDA image)
+- Text over paperless' 2.5 MB request limit is only stored if you allow truncation ([`PAPERLESS_MAX_CONTENT_BYTES`](docs/CONFIGURATION.md#update-fails-with-an-oversized-document-bad-request--400)) or raise the limit in paperless
 - Run **one worker per paperless instance**. More than one isn't supported ([why](docs/CONFIGURATION.md#one-worker-per-paperless-instance))
-- A tag edit made in the instant between the worker re-reading a document's tags and writing them back can be lost ([details](docs/CONFIGURATION.md#tag-edits-made-at-the-moment-the-worker-writes))
 - Image files over about 179 megapixels can't be opened, so they fail with the error tag ([details](docs/CONFIGURATION.md#images-over-about-179-megapixels))
 - `linux/amd64` only: paddlepaddle stopped publishing Linux aarch64 wheels after 3.2.2. I have no arm64 hardware to test with; open an issue if you can help
 - Each document is OCR'd with one model, so documents mixing two non-Latin scripts read best in the script the chosen model covers

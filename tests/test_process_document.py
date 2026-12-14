@@ -10,7 +10,7 @@ import ocr_worker
 pytestmark = pytest.mark.usefixtures("listed_tags_are_current")
 
 # Cache files are keyed by the sha256 of the downloaded bytes.
-_FAKE_PDF_SHA256 = hashlib.sha256(b"%PDF-fake").hexdigest()
+_FAKE_PDF_SHA256 = hashlib.sha256(b"%PDF-1.7 fake").hexdigest()
 
 
 def _mock_response(content=b"", headers=None, status_code=200):
@@ -31,7 +31,7 @@ def test_process_document_dry_run_does_not_patch(monkeypatch):
     monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_ERROR_TAG", None)
 
     monkeypatch.setattr(
-        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-fake"))
+        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-1.7 fake"))
     )
     patch_mock = MagicMock()
     monkeypatch.setattr(ocr_worker.SESSION, "patch", patch_mock)
@@ -123,7 +123,7 @@ def test_process_document_claims_tracking_tag_before_ocr(monkeypatch):
     )
 
     monkeypatch.setattr(
-        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-fake"))
+        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-1.7 fake"))
     )
 
     call_order = []
@@ -163,7 +163,7 @@ def test_process_document_rolls_back_claim_on_ocr_failure(monkeypatch):
     monkeypatch.setattr(ocr_worker, "get_or_create_tag_id", _tag_id_lookup)
 
     monkeypatch.setattr(
-        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-fake"))
+        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-1.7 fake"))
     )
     claim_response = _mock_response()
     cleanup_response = _mock_response()
@@ -208,7 +208,7 @@ def test_process_document_removes_input_tag_on_ocr_failure(monkeypatch):
         lambda name: 7 if name == "to_ocr" else _tag_id_lookup(name),
     )
     monkeypatch.setattr(
-        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-fake"))
+        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-1.7 fake"))
     )
     patch_mock = MagicMock(side_effect=[_mock_response(), _mock_response()])
     monkeypatch.setattr(ocr_worker.SESSION, "patch", patch_mock)
@@ -242,7 +242,7 @@ def test_process_document_processed_tag_can_double_as_output_tag(monkeypatch):
         lambda name: 7 if name == "to_ocr" else _tag_id_lookup(name),
     )
     monkeypatch.setattr(
-        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-fake"))
+        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-1.7 fake"))
     )
     patch_mock = MagicMock(side_effect=[_mock_response(), _mock_response()])
     monkeypatch.setattr(ocr_worker.SESSION, "patch", patch_mock)
@@ -263,7 +263,7 @@ def test_process_document_removes_processing_tag_when_final_update_fails(monkeyp
     monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_ERROR_TAG", None)
     monkeypatch.setattr(ocr_worker, "get_or_create_tag_id", _tag_id_lookup)
     monkeypatch.setattr(
-        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-fake"))
+        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-1.7 fake"))
     )
     monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "hello world")
 
@@ -293,7 +293,7 @@ def test_process_document_aborts_before_ocr_if_claim_fails(monkeypatch):
     monkeypatch.setattr(ocr_worker, "get_or_create_tag_id", _tag_id_lookup)
 
     monkeypatch.setattr(
-        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-fake"))
+        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-1.7 fake"))
     )
 
     import requests
@@ -322,7 +322,7 @@ def test_process_document_caches_text_and_clears_it_on_success(monkeypatch, tmp_
     monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_ERROR_TAG", None)
     monkeypatch.setattr(ocr_worker, "get_or_create_tag_id", _tag_id_lookup)
     monkeypatch.setattr(
-        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-fake"))
+        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-1.7 fake"))
     )
     monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "hello world")
     monkeypatch.setattr(ocr_worker.SESSION, "patch", MagicMock(return_value=_mock_response()))
@@ -345,7 +345,7 @@ def test_process_document_keeps_cache_and_reuses_on_update_failure(monkeypatch, 
     monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_ERROR_TAG", None)
     monkeypatch.setattr(ocr_worker, "get_or_create_tag_id", _tag_id_lookup)
     monkeypatch.setattr(
-        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-fake"))
+        ocr_worker.SESSION, "get", MagicMock(return_value=_mock_response(content=b"%PDF-1.7 fake"))
     )
     extract_mock = MagicMock(return_value="hello world")
     monkeypatch.setattr(ocr_worker, "extract_text", extract_mock)
@@ -396,7 +396,7 @@ def _full_config(monkeypatch):
     monkeypatch.setattr(
         ocr_worker, "get_or_create_tag_id", lambda name: 7 if name == "to_ocr" else _tag_id_lookup(name)
     )
-    get_mock = MagicMock(return_value=_mock_response(content=b"%PDF-fake"))
+    get_mock = MagicMock(return_value=_mock_response(content=b"%PDF-1.7 fake"))
     monkeypatch.setattr(ocr_worker.SESSION, "get", get_mock)
     patch_mock = MagicMock(return_value=_mock_response())
     monkeypatch.setattr(ocr_worker.SESSION, "patch", patch_mock)

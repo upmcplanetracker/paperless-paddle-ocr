@@ -63,7 +63,7 @@ def cfg(monkeypatch):
     return _set
 
 
-def _mock_response(content=b"%PDF-fake", content_type="application/pdf"):
+def _mock_response(content=b"%PDF-1.7 fake", content_type="application/pdf"):
     resp = MagicMock()
     resp.status_code = 200
     resp.content = content

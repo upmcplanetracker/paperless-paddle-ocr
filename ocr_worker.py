@@ -249,6 +249,9 @@ AI_OCR_AZURE_API_VERSION
 Logging
 --------
 LOG_LEVEL           Python logging level (default: INFO)
+LOG_HEARTBEAT_SECONDS
+                    Log a heartbeat line after this many seconds with no log
+                    output; 0 = off (default: 3600)
 TZ                  Time zone of log timestamps, which also show the UTC
                      offset (default: the container's, UTC unless the
                      Quadlet's Timezone=local or compose's TZ sets it)
@@ -459,6 +462,7 @@ class Config:
     AI_OCR_AZURE_API_VERSION = _env_str("AI_OCR_AZURE_API_VERSION", vision_llm.DEFAULT_AZURE_API_VERSION)
 
     LOG_LEVEL = _env_str("LOG_LEVEL", "INFO").upper()
+    LOG_HEARTBEAT_SECONDS = _env_int("LOG_HEARTBEAT_SECONDS", 3600)
 
 
 # Point PaddleOCR/PaddleX/HF model caches at a writable, persistent dir
@@ -542,9 +546,33 @@ class OffsetFormatter(logging.Formatter):
         return f"{time.strftime('%Y-%m-%d %H:%M:%S', ct)},{int(record.msecs):03d} {time.strftime('%z', ct)}"
 
 
+class LogActivity(logging.Filter):
+    """Remembers when a log line was last written, for the log heartbeat.
+
+    Attached to the root handlers, so lines from any logger count. It never
+    drops a record.
+    """
+
+    def __init__(self, clock=time.monotonic) -> None:
+        super().__init__()
+        self._clock = clock
+        self._last = clock()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        self._last = self._clock()
+        return True
+
+    def quiet_for(self) -> float:
+        """Seconds since the last log line."""
+        return self._clock() - self._last
+
+
+LOG_ACTIVITY = LogActivity()
+
 logging.basicConfig(level=getattr(logging, Config.LOG_LEVEL, logging.INFO))
 for _handler in logging.getLogger().handlers:
     _handler.setFormatter(OffsetFormatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+    _handler.addFilter(LOG_ACTIVITY)
 logger = logging.getLogger("paperless-paddle-ocr")
 
 # Name of the paperless user the worker thread is acting for ("" = single-user mode).
@@ -1727,11 +1755,13 @@ class WorkerStatus:
         self.last_run: dict[str, object] | None = None
         self.run_started: str | None = None
         self.next_run: str | None = None
+        self.next_run_at: float | None = None  # next_run as epoch seconds
         self.runs = 0
 
     def begin_run(self) -> None:
         with self._lock:
             self.state, self.run_started, self.next_run, self.current = "running", _now_iso(), None, None
+            self.next_run_at = None
 
     def end_run(self, stats: RunStats, ok: bool) -> None:
         with self._lock:
@@ -1756,11 +1786,33 @@ class WorkerStatus:
 
     def set_next_run(self, seconds: float | None) -> None:
         with self._lock:
+            self.next_run_at = time.time() + seconds if seconds else None
             self.next_run = (
-                datetime.fromtimestamp(time.time() + seconds).astimezone().isoformat(timespec="seconds")
-                if seconds
+                datetime.fromtimestamp(self.next_run_at).astimezone().isoformat(timespec="seconds")
+                if self.next_run_at
                 else None
             )
+
+    def describe_next_run(self) -> str:
+        """The next scheduled check and the time left until it, for log lines."""
+        with self._lock:
+            due = self.next_run_at
+        if due is None:
+            return "no scheduled check, waiting for a webhook"
+        when = datetime.fromtimestamp(due).astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+        return f"next check {when} (in {_format_duration(due - time.time())})"
+
+    def describe_activity(self) -> str:
+        """What the worker is doing now and what comes next, for the heartbeat line."""
+        with self._lock:
+            state = self.state
+            current = dict(self.current) if self.current else None
+        if state == "idle":
+            return f"idle, {self.describe_next_run()}"
+        if current is None:
+            return state
+        pages = f", page {current['pages_done']}/{current['pages_total']}" if current["pages_total"] else ""
+        return f"{state}, document {current['document']}{pages}"
 
     def set_state(self, state: str) -> None:
         with self._lock:
@@ -1859,6 +1911,50 @@ def log_run_summary(stats: RunStats | None = None) -> None:
             low_conf,
             stats.ai_errors,
         )
+
+
+# A heartbeat this close to a scheduled run is skipped: the run logs anyway.
+_HEARTBEAT_RUN_MARGIN = 60.0
+
+
+def log_heartbeat_if_quiet(interval: float) -> float:
+    """Log a heartbeat if nothing has been logged for ``interval`` seconds.
+
+    Returns the seconds to wait before checking again. A busy worker that has
+    stopped making progress is reported as a warning, with the same detail
+    /health gives.
+    """
+    quiet = LOG_ACTIVITY.quiet_for()
+    if quiet < interval:
+        return interval - quiet
+    due = STATUS.next_run_at
+    if due is not None and 0 <= due - time.time() < _HEARTBEAT_RUN_MARGIN:
+        return _HEARTBEAT_RUN_MARGIN
+    healthy, detail = HEARTBEAT.status(Config.PAPERLESS_HEALTH_STALE_SECONDS)
+    logger.log(
+        logging.INFO if healthy else logging.WARNING,
+        "Heartbeat: no log output for %s; %s%s",
+        _format_duration(quiet),
+        STATUS.describe_activity(),
+        "" if healthy else f"; {detail}",
+    )
+    return interval
+
+
+def start_log_heartbeat() -> threading.Thread | None:
+    """Run the log heartbeat in a daemon thread; None if it is turned off."""
+    interval = Config.LOG_HEARTBEAT_SECONDS
+    if interval <= 0:
+        return None
+
+    def loop() -> None:
+        delay = float(interval)
+        while not SHUTDOWN.wait(delay):
+            delay = log_heartbeat_if_quiet(interval)
+
+    thread = threading.Thread(target=loop, name="log-heartbeat", daemon=True)
+    thread.start()
+    return thread
 
 
 class AIPageRecognizer:
@@ -4622,6 +4718,12 @@ def main() -> None:
         Config.PAPERLESS_HTTP_TIMEOUT,
         Config.PAPERLESS_HEALTH_STALE_SECONDS or "(disabled)",
     )
+    logger.info(
+        "LOG HEARTBEAT          : %s",
+        f"after {_format_duration(Config.LOG_HEARTBEAT_SECONDS)} without log output"
+        if Config.LOG_HEARTBEAT_SECONDS > 0
+        else "off",
+    )
     logger.info("======================")
 
     acquire_singleton_lock()
@@ -4630,6 +4732,7 @@ def main() -> None:
         # Serve /health before the slow startup steps (model downloads, waiting
         # for paperless), so the container healthcheck has something to hit.
         start_health_server()
+        start_log_heartbeat()
         prune_results_cache()
         preload_custom_ocr_engine()
         probes = start_ai_probe(USERS)
@@ -4664,6 +4767,7 @@ def main() -> None:
                 break
 
             STATUS.set_next_run(next_wait_timeout())
+            logger.info("Idle: %s", STATUS.describe_next_run())
             wait_for_next_run(run_ended_at=time.monotonic())
     except ShutdownRequested:
         STATUS.set_state("stopping")

@@ -686,7 +686,7 @@ LLM (and is billed) because it runs the OCR; it only skips the writes.
 | Variable | Default | Description |
 |---|---|---|
 | `LOG_LEVEL` | `INFO` | Python logging level: `DEBUG`, `INFO`, `WARNING`, `ERROR` |
-| `TZ` | `UTC` (set in compose and the Quadlet) | Time zone of the log timestamps, e.g. `America/New_York` (the image includes the time zone database). Timestamps carry no UTC offset, so keep it in step with paperless' `PAPERLESS_TIME_ZONE` when comparing logs. Nothing else depends on it: cache ages and timeouts don't |
+| `TZ` | the host's zone in the Quadlet (`Timezone=local`); `UTC` in compose unless `.env` sets `TZ` | Time zone of the log timestamps, e.g. `America/New_York` (the image includes the time zone database). Every timestamp also shows its UTC offset (`2026-12-14 06:57:01,123 -0500`), so lines line up with journald and paperless whatever zone each uses. In the Quadlet, set `Timezone=America/New_York` for a fixed zone; don't also set `Environment=TZ=`, which overrides it. Nothing else depends on the zone: cache ages and timeouts don't |
 
 ## Enabling the OpenVINO backend
 

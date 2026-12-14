@@ -85,7 +85,7 @@ services:
       # AI_OCR_API_KEY_<NAME> in .env (see .env.example), instead of
       # PAPERLESS_API_TOKEN. docs/CONFIGURATION.md#multiple-users
 
-      TZ: "UTC"
+      TZ: "${TZ:-UTC}"           # log time zone, e.g. TZ=America/New_York in .env
       LOG_LEVEL: "INFO"
 
     volumes:

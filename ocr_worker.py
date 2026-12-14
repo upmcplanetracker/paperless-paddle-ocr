@@ -224,7 +224,9 @@ AI_OCR_AZURE_API_VERSION
 Logging
 --------
 LOG_LEVEL           Python logging level (default: INFO)
-TZ                  Time zone of log timestamps (compose/Quadlet set UTC)
+TZ                  Time zone of log timestamps, which also show the UTC
+                     offset (default: the container's, UTC unless the
+                     Quadlet's Timezone=local or compose's TZ sets it)
 """
 
 from __future__ import annotations
@@ -495,13 +497,23 @@ OCR_TIERS = ("tiny", "small", "medium")
 # Detection model PaddleOCR itself pairs with every PP-OCRv5 recognition model.
 PPOCRV5_DEFAULT_DET_MODEL = "PP-OCRv5_server_det"
 
+
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
-logging.basicConfig(
-    level=getattr(logging, Config.LOG_LEVEL, logging.INFO),
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-)
+class OffsetFormatter(logging.Formatter):
+    """Log timestamps in local time (``TZ``) with the UTC offset, e.g.
+    ``2026-12-14 06:57:01,123 -0500``, so a line is unambiguous next to
+    journald's or paperless' own timestamps whatever zone each uses."""
+
+    def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:  # noqa: N802
+        ct = self.converter(record.created)
+        return f"{time.strftime('%Y-%m-%d %H:%M:%S', ct)},{int(record.msecs):03d} {time.strftime('%z', ct)}"
+
+
+logging.basicConfig(level=getattr(logging, Config.LOG_LEVEL, logging.INFO))
+for _handler in logging.getLogger().handlers:
+    _handler.setFormatter(OffsetFormatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
 logger = logging.getLogger("paperless-paddle-ocr")
 
 # Name of the paperless user the worker thread is acting for ("" = single-user mode).

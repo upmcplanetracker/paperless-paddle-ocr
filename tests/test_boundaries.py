@@ -615,3 +615,24 @@ def test_failed_release_on_stop_is_not_counted_later(monkeypatch, tags, tmp_path
     )
     ocr_worker.release_claim_for_shutdown(5, claimed=True)
     assert ocr_worker._load_recovery_ledger().released == {"5"}
+
+
+# --- log timestamps -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("tz", "expected"),
+    [("UTC", "2026-12-14 11:57:01,250 +0000"), ("America/New_York", "2026-12-14 06:57:01,250 -0500")],
+)
+def test_log_timestamps_use_tz_and_show_the_offset(monkeypatch, tz, expected):
+    import time
+
+    monkeypatch.setenv("TZ", tz)
+    time.tzset()
+    try:
+        record = logging.LogRecord("x", logging.INFO, __file__, 1, "msg", None, None)
+        record.created, record.msecs = 1797249421.25, 250.0  # 2026-12-14 11:57:01.25 UTC
+        assert ocr_worker.OffsetFormatter("%(asctime)s").format(record) == expected
+    finally:
+        monkeypatch.undo()
+        time.tzset()

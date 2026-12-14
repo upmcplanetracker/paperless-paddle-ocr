@@ -146,6 +146,11 @@ stop/restart):
   `%PDF-` followed by a version digit.
 - **A document list that never advances fails the run instead of hanging it.** A
   proxy that drops the query string served page 1 forever with `next` set.
+- **Log timestamps follow your time zone and show the UTC offset**
+  (`2026-12-14 06:57:01,123 -0500`). The Quadlet and compose hard-coded
+  `TZ=UTC`, so the worker's timestamps disagreed with journald's next to them.
+  The Quadlet now uses `Timezone=local` (the host's zone); compose takes `TZ` from
+  `.env` (default still UTC).
 - `mypy ocr_worker.py` passes again.
 - Docs: blank = default, `TZ`, what `OCR_CACHE_DIR` holds, the AI cache key (no
   `AI_OCR_DPI`), the crash-loop rules, SECURITY.md's "never sends data anywhere

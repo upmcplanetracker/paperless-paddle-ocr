@@ -103,7 +103,7 @@ The full reference is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 
 Each run claims documents carrying the input tag, downloads them, renders PDF
 pages with PyMuPDF, reuses [embedded text](docs/CONFIGURATION.md#embedded-pdf-text) where it can be trusted, runs PaddleOCR (or, for `to_ocr_ai`, the vision LLM), and
-`PATCH`es the text back into the document's `content`. Tags are updated to mark the document done or failed.
+`PATCH`es the text back into the document's `content`. Your PDF files are [never modified](docs/CONFIGURATION.md#where-the-text-is-stored). Tags are updated to mark the document done or failed.
 To redo a document with the other engine, see
 [Re-running a document the other way](docs/CONFIGURATION.md#re-running-a-document-the-other-way)
 (PaddleOCR → AI: add `to_ocr_ai`; AI → PaddleOCR: remove `paddle_processed`, add `to_ocr`).

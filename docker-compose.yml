@@ -31,6 +31,8 @@ services:
       # PAPERLESS_TRUNCATED_TAG: "ocr_truncated"
       PAPERLESS_PROCESSING_TAG: "paddle_processing"
       PAPERLESS_PROCESSED_TAG: "paddle_processed"
+      PAPERLESS_USE_EMBEDDED_TEXT: "true"      # don't OCR born-digital PDF pages
+      PAPERLESS_SKIPPED_TAG: "ocr_skipped"     # nothing needed OCR
       PAPERLESS_REPROCESS: "false"
       PAPERLESS_DRY_RUN: "false"
       PAPERLESS_RECOVER_STALE_CLAIMS: "true"   # re-queue docs an interrupted worker left claimed

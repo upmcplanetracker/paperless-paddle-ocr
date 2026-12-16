@@ -78,14 +78,14 @@ def test_fetch_candidate_documents_excludes_processed_and_processing_tags(monkey
     monkeypatch.setattr(
         ocr_worker,
         "get_or_create_tag_id",
-        lambda name: {"paddle_ocr": 10, "paddle_processing": 20}[name],
+        lambda name: {"paddle_ocr": 10, "paddle_processing": 20, "ocr_skipped": 30}[name],
     )
     get_mock = MagicMock(return_value=_mock_response({"results": [], "next": None}))
     monkeypatch.setattr(ocr_worker.SESSION, "get", get_mock)
 
     ocr_worker.fetch_candidate_documents()
 
-    assert get_mock.call_args.kwargs["params"]["tags__id__none"] == "10,20"
+    assert get_mock.call_args.kwargs["params"]["tags__id__none"] == "10,20,30"
     assert "tags__id__not" not in get_mock.call_args.kwargs["params"]
 
 

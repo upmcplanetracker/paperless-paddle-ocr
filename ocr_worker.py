@@ -71,6 +71,14 @@ PAPERLESS_PROCESSING_TAG  Temporary tag used while a document is being OCR'd
 PAPERLESS_PROCESSED_TAG   Tag used to mark docs as "already processed"
                            (default: paddle_processed). Set it to the same
                            value as PAPERLESS_OUTPUT_TAG to use one tag
+PAPERLESS_USE_EMBEDDED_TEXT
+                          Reuse the embedded text of born-digital PDF pages
+                          instead of OCR'ing them, page by page ("true"/
+                          "false", default: true). Scans are still OCR'd
+PAPERLESS_SKIPPED_TAG     Tag for documents where every page had usable
+                          embedded text, so content was left alone (default:
+                          ocr_skipped). Re-apply the input tag to such a
+                          document to force a full OCR
 PAPERLESS_REPROCESS       Re-OCR documents that already have the tracking
                            tag ("true"/"false", default: false)
 PAPERLESS_DRY_RUN         Log what would happen but don't write anything
@@ -402,6 +410,8 @@ class Config:
     PAPERLESS_MAX_CONTENT_BYTES = _env_int("PAPERLESS_MAX_CONTENT_BYTES", 0)
     PAPERLESS_PROCESSING_TAG = _env_str("PAPERLESS_PROCESSING_TAG", "paddle_processing")
     PAPERLESS_PROCESSED_TAG = _processed_tag_name()
+    PAPERLESS_USE_EMBEDDED_TEXT = _env_bool("PAPERLESS_USE_EMBEDDED_TEXT", True)
+    PAPERLESS_SKIPPED_TAG = _env_str("PAPERLESS_SKIPPED_TAG", "ocr_skipped")
     PAPERLESS_REPROCESS = _env_bool("PAPERLESS_REPROCESS", False)
     PAPERLESS_DRY_RUN = _env_bool("PAPERLESS_DRY_RUN", False)
     PAPERLESS_RECOVER_STALE_CLAIMS = _env_bool("PAPERLESS_RECOVER_STALE_CLAIMS", True)
@@ -983,6 +993,7 @@ def validate_ocr_model_config() -> str | None:
             ("PAPERLESS_TRUNCATED_TAG", Config.PAPERLESS_TRUNCATED_TAG),
             ("PAPERLESS_PROCESSING_TAG", Config.PAPERLESS_PROCESSING_TAG),
             ("PAPERLESS_PROCESSED_TAG", Config.PAPERLESS_PROCESSED_TAG),
+            ("PAPERLESS_SKIPPED_TAG", Config.PAPERLESS_SKIPPED_TAG),
         )
         if name
     }
@@ -1703,6 +1714,7 @@ class RunStats:
     docs_paddle: int = 0
     docs_ai: int = 0
     docs_cached: int = 0  # finished from a cached result of an earlier failed update
+    docs_skipped: int = 0  # every page had embedded text, so no OCR
     docs_failed: int = 0
     docs_held: int = 0  # AI documents left queued because the LLM was unreachable
     paddle_seconds: float = 0.0
@@ -1727,7 +1739,12 @@ class RunStats:
 
     def idle(self) -> bool:
         return not (
-            self.docs_paddle or self.docs_ai or self.docs_cached or self.docs_failed or self.docs_held
+            self.docs_paddle
+            or self.docs_ai
+            or self.docs_cached
+            or self.docs_skipped
+            or self.docs_failed
+            or self.docs_held
         )
 
 
@@ -1776,6 +1793,7 @@ class WorkerStatus:
                 "paddle": stats.docs_paddle,
                 "ai": stats.docs_ai,
                 "from_cache": stats.docs_cached,
+                "skipped": stats.docs_skipped,
                 "failed": stats.docs_failed,
                 "held": stats.docs_held,
                 "ai_pages": stats.ai_pages,
@@ -1874,6 +1892,7 @@ def log_run_summary(stats: RunStats | None = None) -> None:
         f"{n} {label}"
         for n, label in (
             (stats.docs_cached, "from cache"),
+            (stats.docs_skipped, "skipped (embedded text)"),
             (stats.docs_failed, "failed"),
             (stats.docs_held, "held (AI unreachable)"),
         )
@@ -2193,19 +2212,98 @@ def capped_scale(width: float, height: float, max_pixels: int) -> float:
     return (max_pixels / area) ** 0.5
 
 
-def iter_pdf_page_images(pdf_bytes: bytes, dpi: int, doc_id: int | None = None, start_page: int = 1):
+# Thresholds for trusting a page's embedded text. All of them err towards OCR.
+EMBEDDED_MIN_CHARS = 50  # non-whitespace characters
+EMBEDDED_MAX_IMAGE_COVERAGE = 0.15  # share of the page covered by images
+EMBEDDED_MAX_BAD_CHAR_RATIO = 0.05  # unmapped glyphs from broken font encodings
+EMBEDDED_MAX_CURVES = 200  # many curves usually means text drawn as outlines
+
+
+def embedded_page_text(page) -> str | None:
+    """Return a PDF page's embedded text if it can replace OCR, else None.
+
+    Accepts only born-digital-looking pages: enough visible, decodable text
+    and nothing that could hold more (images, outlined text, form fields,
+    annotations). Invisible text is a scanner's or Tesseract's OCR layer.
+    """
+    text = page.get_text("text", sort=True).strip()
+    chars = "".join(text.split())
+    if len(chars) < EMBEDDED_MIN_CHARS:
+        return None
+    # isprintable() is False for control and private-use characters.
+    bad = sum(1 for c in chars if c == "\ufffd" or not c.isprintable())
+    if bad / len(chars) > EMBEDDED_MAX_BAD_CHAR_RATIO:
+        return None
+    if any(span["type"] == 3 or span["opacity"] == 0 for span in page.get_texttrace()):
+        return None
+    if page.first_widget or page.first_annot:
+        return None
+    # Image boxes and cropbox share unrotated coordinates. Overlaps are
+    # counted twice, which only makes OCR more likely.
+    width, height = page.cropbox.width, page.cropbox.height
+    covered = 0.0
+    for info in page.get_image_info():
+        x0, y0, x1, y1 = info["bbox"]
+        covered += max(0.0, min(x1, width) - max(x0, 0.0)) * max(0.0, min(y1, height) - max(y0, 0.0))
+    if covered > EMBEDDED_MAX_IMAGE_COVERAGE * width * height:
+        return None
+    curves = sum(1 for path in page.get_drawings() for item in path["items"] if item[0] == "c")
+    if curves > EMBEDDED_MAX_CURVES:
+        return None
+    return text
+
+
+def find_embedded_text(pdf_bytes: bytes, doc_id: int | None = None) -> tuple[dict[int, str], int]:
+    """Return ({page_number: embedded text} for pages not needing OCR, page count).
+
+    Any failure returns ({}, 0), so the whole document is OCR'd as before.
+    """
+    found: dict[int, str] = {}
+    try:
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            total = doc.page_count
+            # A repaired (damaged) file may have lost text or pages.
+            if getattr(doc, "is_repaired", False):
+                return {}, total
+            for i in range(total):
+                if SHUTDOWN.is_set():
+                    raise ShutdownRequested
+                text = embedded_page_text(doc[i])
+                if text is not None:
+                    found[i + 1] = text
+                HEARTBEAT.beat()
+        finally:
+            doc.close()
+    except Exception as exc:  # noqa: BLE001 - detection is optional, OCR is the fallback
+        logger.warning("[DOC:%s] Couldn't check for embedded text, OCR'ing all pages: %s", doc_id, exc)
+        return {}, 0
+    return found, total
+
+
+def iter_pdf_page_images(
+    pdf_bytes: bytes,
+    dpi: int,
+    doc_id: int | None = None,
+    start_page: int = 1,
+    embedded: dict[int, str] | None = None,
+):
     """Yield (page_number, PIL.Image) one page at a time to keep memory low.
 
     Pages that would exceed OCR_MAX_PAGE_PIXELS at ``dpi`` (a PDF page can be
     200 inches on a side) are rendered at a lower resolution instead. The
     pixmap's raw RGB samples are wrapped directly, with no PNG round-trip.
     Pages before ``start_page`` (already OCR'd, from a checkpoint) aren't
-    rendered at all.
+    rendered at all. Pages listed in ``embedded`` yield their text (a str)
+    instead of an image.
     """
     base_zoom = dpi / 72
     doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     try:
         for i in range(max(0, start_page - 1), doc.page_count):
+            if embedded and i + 1 in embedded:
+                yield i + 1, embedded[i + 1]
+                continue
             page = doc[i]
             zoom = base_zoom * capped_scale(
                 page.rect.width * base_zoom, page.rect.height * base_zoom, Config.OCR_MAX_PAGE_PIXELS
@@ -2328,15 +2426,22 @@ def _ocr_pages(
         detail=getattr(recognize, "progress_detail", None),
     )
     for page_num, image in pages:
-        try:
+        if isinstance(image, str):  # embedded text, nothing to recognise
             if SHUTDOWN.is_set():
                 raise ShutdownRequested
-            if recognize is not None:
-                text, avg_conf = recognize(image)
-            else:
-                text, avg_conf = ocr_image(ocr, image)
-        finally:
-            image.close()
+            text, avg_conf = image, None
+        else:
+            try:
+                if SHUTDOWN.is_set():
+                    raise ShutdownRequested
+                if recognize is not None:
+                    # Keep its page number right when earlier pages were skipped.
+                    recognize.page = page_num - 1
+                    text, avg_conf = recognize(image)
+                else:
+                    text, avg_conf = ocr_image(ocr, image)
+            finally:
+                image.close()
         conf_str = f", avg conf {avg_conf:.2f}" if avg_conf is not None else ""
         logger.debug("[DOC:%s] Page %d: %d word(s)%s", doc_id, page_num, len(text.split()), conf_str)
         parts.append(text)
@@ -2383,6 +2488,7 @@ def extract_text(
     ai: bool = False,
     ai_stats: AIDocStats | None = None,
     ai_model: str | None = None,
+    embedded: dict[int, str] | None = None,
 ) -> str:
     """Extract text from a PDF or image using PaddleOCR, or a vision LLM with ``ai``.
 
@@ -2396,7 +2502,8 @@ def extract_text(
 
     With ``ai`` the pages go to the vision LLM at AI_OCR_DPI instead (see
     vision_llm.py); a document over AI_OCR_MAX_PAGES raises AIPageLimitError
-    before any page is sent. ``ai_model`` overrides AI_OCR_MODEL (tag routing)
+    before any page is sent. PDF pages listed in ``embedded`` use that text
+    instead of OCR. ``ai_model`` overrides AI_OCR_MODEL (tag routing)
     and ``ai_stats`` collects the document's LLM usage for the log.
     """
     recognize: AIPageRecognizer | LowConfidenceRecognizer | None
@@ -2422,7 +2529,8 @@ def extract_text(
         if recognize is not None:
             recognize.page = len(done)
         logger.info("[DOC:%s] OCR'ing %d page(s) at %d DPI", doc_id, total_pages, dpi)
-        pages = iter_pdf_page_images(file_content, dpi, doc_id, start_page=len(done) + 1)
+        skip = {"embedded": embedded} if embedded else {}
+        pages = iter_pdf_page_images(file_content, dpi, doc_id, start_page=len(done) + 1, **skip)
         parts = _ocr_pages(ocr, pages, total_pages, doc_id, done, on_page, recognize)
     else:
         try:
@@ -2831,6 +2939,11 @@ def fetch_candidate_documents() -> list[dict]:
         tracking_tag_id = get_or_create_tag_id(Config.PAPERLESS_PROCESSED_TAG)
         if tracking_tag_id:
             excluded_tag_ids.insert(0, tracking_tag_id)
+        # With an input tag, re-applying it to a skipped document forces OCR.
+        if Config.PAPERLESS_USE_EMBEDDED_TEXT and not Config.PAPERLESS_INPUT_TAG:
+            skipped_tag_id = get_or_create_tag_id(Config.PAPERLESS_SKIPPED_TAG)
+            if skipped_tag_id:
+                excluded_tag_ids.append(skipped_tag_id)
     if excluded_tag_ids:
         params["tags__id__none"] = ",".join(map(str, excluded_tag_ids))
 
@@ -3525,6 +3638,36 @@ def save_full_text(doc_id: int, text: str) -> Path | None:
     return path
 
 
+def _finish_skipped(doc_id: int, total_pages: int) -> None:
+    """Retag a document whose pages all have embedded text; content is untouched."""
+    add_tags: list[str | None] = [Config.PAPERLESS_SKIPPED_TAG]
+    remove_tags = [
+        Config.PAPERLESS_ERROR_TAG,
+        Config.PAPERLESS_PROCESSED_TAG,
+        Config.PAPERLESS_TRUNCATED_TAG,
+        *input_tag_names(),
+    ]
+    logger.info("[DOC:%s] All %d page(s) have embedded text; OCR not needed", doc_id, total_pages)
+    if Config.PAPERLESS_DRY_RUN:
+        logger.info(
+            "[DOC:%s] DRY RUN: would add tags %s and remove tags %s",
+            doc_id,
+            add_tags,
+            [t for t in remove_tags if t],
+        )
+        return
+    try:
+        update_document(doc_id, add=add_tags, remove=remove_tags)
+    except DocumentGoneError:
+        logger.info("[DOC:%s] Deleted from paperless before it could be tagged", doc_id)
+        return
+    except requests.RequestException as exc:
+        logger.error("[DOC:%s] Failed to tag as skipped, will retry: %s", doc_id, exc)
+        return
+    RUN_STATS.docs_skipped += 1
+    _clear_recovery_count(doc_id)
+
+
 def process_document(doc: dict) -> None:
     doc_id = doc.get("id")
     if not doc_id:
@@ -3560,6 +3703,17 @@ def process_document(doc: dict) -> None:
         if tracking_tag_id and tracking_tag_id in doc_tags:
             logger.info("[DOC:%s] Skipping %s: already processed since this run started", doc_id, title)
             return
+    skipped_tag_id = get_or_create_tag_id(Config.PAPERLESS_SKIPPED_TAG)
+    was_skipped = bool(skipped_tag_id and skipped_tag_id in doc_tags)
+    if (
+        was_skipped
+        and Config.PAPERLESS_USE_EMBEDDED_TEXT
+        and not input_tag_id
+        and not use_ai
+        and not Config.PAPERLESS_REPROCESS
+    ):
+        logger.info("[DOC:%s] Skipping %s: already has embedded text", doc_id, title)
+        return
 
     logger.info("[DOC:%s] Starting processing: %s", doc_id, title)
     HEARTBEAT.beat()
@@ -3619,6 +3773,23 @@ def process_document(doc: dict) -> None:
     # fields=id,title,tags, so paperless never supplies a checksum here;
     # hash the downloaded bytes instead.
     checksum = hashlib.sha256(file_content).hexdigest()
+    embedded: dict[int, str] = {}
+    if Config.PAPERLESS_USE_EMBEDDED_TEXT and mime_type == "application/pdf" and not use_ai:
+        if was_skipped and input_tag_id:
+            logger.info("[DOC:%s] Input tag re-applied to a skipped document; OCR'ing every page", doc_id)
+        else:
+            embedded, total_pages = find_embedded_text(file_content, doc_id)
+            if embedded and len(embedded) == total_pages:
+                _finish_skipped(doc_id, total_pages)
+                return
+            if embedded:
+                logger.info(
+                    "[DOC:%s] Using embedded text for %d of %d page(s), OCR'ing the rest",
+                    doc_id,
+                    len(embedded),
+                    total_pages,
+                )
+
     cache_key = _result_cache_key(
         checksum,
         {} if use_ai else (model_kwargs or resolve_ocr_model_kwargs()),
@@ -3626,11 +3797,17 @@ def process_document(doc: dict) -> None:
         # Pages may come from the LLM too, so text from a run without it
         # (or with another threshold or model) isn't reused. Unchanged key
         # when the feature is off.
-        extra=(
-            f"lowconf:{Config.AI_OCR_LOW_CONFIDENCE}|{ai_settings().signature()}"
-            if low_confidence_enabled() and not use_ai
-            else None
-        ),
+        extra="|".join(
+            part
+            for part in (
+                f"lowconf:{Config.AI_OCR_LOW_CONFIDENCE}|{ai_settings().signature()}"
+                if low_confidence_enabled() and not use_ai
+                else "",
+                f"embedded:{sorted(embedded)}" if embedded else "",
+            )
+            if part
+        )
+        or None,
     )
     cached_text = _load_cached_text(doc_id, cache_key)
 
@@ -3701,6 +3878,7 @@ def process_document(doc: dict) -> None:
                 ai=use_ai,
                 ai_stats=ai_stats,
                 ai_model=ai_model if use_ai else None,
+                **({"embedded": embedded} if embedded else {}),
             )
         except ShutdownRequested:
             release_claim_for_shutdown(doc_id, claimed)
@@ -3823,7 +4001,12 @@ def process_document(doc: dict) -> None:
                 )
 
     add_tags = [Config.PAPERLESS_PROCESSED_TAG, Config.PAPERLESS_OUTPUT_TAG]
-    remove_tags = [Config.PAPERLESS_ERROR_TAG, Config.PAPERLESS_PROCESSING_TAG, *input_tag_names()]
+    remove_tags = [
+        Config.PAPERLESS_ERROR_TAG,
+        Config.PAPERLESS_PROCESSING_TAG,
+        Config.PAPERLESS_SKIPPED_TAG,
+        *input_tag_names(),
+    ]
     # A later OCR whose text fits clears the mark from an earlier truncation.
     (add_tags if truncated else remove_tags).append(Config.PAPERLESS_TRUNCATED_TAG)
 
@@ -4165,6 +4348,7 @@ def validate_runtime_config() -> list[str]:
         "PAPERLESS_TRUNCATED_TAG": Config.PAPERLESS_TRUNCATED_TAG,
         "PAPERLESS_PROCESSING_TAG": Config.PAPERLESS_PROCESSING_TAG,
         "PAPERLESS_PROCESSED_TAG": Config.PAPERLESS_PROCESSED_TAG,
+        "PAPERLESS_SKIPPED_TAG": Config.PAPERLESS_SKIPPED_TAG,
         "PAPERLESS_AI_INPUT_TAG": ai_tag_name(),
     }
     for a, b in itertools.combinations(roles, 2):
@@ -4237,6 +4421,7 @@ def validate_ai_config() -> list[str]:
                 ("PAPERLESS_TRUNCATED_TAG", Config.PAPERLESS_TRUNCATED_TAG),
                 ("PAPERLESS_PROCESSING_TAG", Config.PAPERLESS_PROCESSING_TAG),
                 ("PAPERLESS_PROCESSED_TAG", Config.PAPERLESS_PROCESSED_TAG),
+                ("PAPERLESS_SKIPPED_TAG", Config.PAPERLESS_SKIPPED_TAG),
                 ("PAPERLESS_AI_INPUT_TAG", Config.PAPERLESS_AI_INPUT_TAG),
                 *(("OCR_TAG_MODELS", tag) for tag in paddle_tags),
             )
@@ -4384,6 +4569,7 @@ def required_tag_names() -> list[str]:
         *input_tag_names(),
         Config.PAPERLESS_PROCESSING_TAG,
         Config.PAPERLESS_PROCESSED_TAG,
+        Config.PAPERLESS_SKIPPED_TAG,
         Config.PAPERLESS_OUTPUT_TAG,
         Config.PAPERLESS_ERROR_TAG,
         Config.PAPERLESS_TRUNCATED_TAG,
@@ -4611,6 +4797,10 @@ def main() -> None:
     )
     logger.info("PAPERLESS_PROCESSING_TAG: %s", Config.PAPERLESS_PROCESSING_TAG)
     logger.info("PAPERLESS_PROCESSED_TAG : %s", Config.PAPERLESS_PROCESSED_TAG)
+    logger.info(
+        "EMBEDDED PDF TEXT      : %s",
+        f"reused (tag {Config.PAPERLESS_SKIPPED_TAG})" if Config.PAPERLESS_USE_EMBEDDED_TEXT else "ignored",
+    )
     logger.info("PAPERLESS_REPROCESS    : %s", Config.PAPERLESS_REPROCESS)
     logger.info("PAPERLESS_DRY_RUN      : %s", Config.PAPERLESS_DRY_RUN)
     logger.info(

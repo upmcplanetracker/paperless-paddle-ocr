@@ -8,6 +8,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Embedded PDF text is reused.** Born-digital pages are no longer OCR'd; the check is per page. A document needing no OCR keeps its content and gets `ocr_skipped` (`PAPERLESS_SKIPPED_TAG`). Re-add the input tag to force OCR. **On by default**; `PAPERLESS_USE_EMBEDDED_TEXT=false` restores the old behaviour.
 - **Log heartbeat.** After `LOG_HEARTBEAT_SECONDS` (default 3600, `0` = off) with no log output, one line reports the document and page in progress, or the next scheduled check and the time until it. The daemon also logs the next check after every run.
 - **Multiple users.** `PAPERLESS_USERS` plus `PAPERLESS_API_TOKEN_<NAME>` lets one worker OCR for several paperless users in turn; `AI_OCR_API_KEY_<NAME>` gives a user their own LLM key. Tags stay shared (create once as admin). Unset = unchanged single-token behaviour.
 - Multi-user logs: every line from a user's pass is prefixed `[name]`.

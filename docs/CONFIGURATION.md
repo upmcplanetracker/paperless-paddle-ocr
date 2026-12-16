@@ -103,6 +103,8 @@ Don't start one worker per user.
 | `PAPERLESS_ERROR_TAG` | *(none)* | Tag applied if OCR fails; the input tag is removed at the same time, so re-apply it to retry. Removed automatically on a later success |
 | `PAPERLESS_MAX_CONTENT_BYTES` | `0` (no limit) | Largest content update to send, in bytes of the JSON request. Longer text is cut at a line break, ends with a line saying it was cut, and the full text is kept in `OCR_CACHE_DIR/truncated/<document id>.txt`. `2500000` fits paperless' default 2.5 MB limit. See [Update fails with an oversized document](#update-fails-with-an-oversized-document-bad-request--400) |
 | `PAPERLESS_TRUNCATED_TAG` | *(none)* | Tag added to a document whose text was cut off by `PAPERLESS_MAX_CONTENT_BYTES`; removed again when a later OCR fits |
+| `PAPERLESS_USE_EMBEDDED_TEXT` | `true` | Reuse the embedded text of born-digital PDF pages instead of OCR'ing them. See [Embedded PDF text](#embedded-pdf-text) |
+| `PAPERLESS_SKIPPED_TAG` | `ocr_skipped` | Tag added when every page had usable embedded text and no OCR ran |
 | `PAPERLESS_PROCESSING_TAG` | `paddle_processing` | Temporary internal tag applied while a document is being OCR'd |
 | `PAPERLESS_PROCESSED_TAG` | `paddle_processed` | Tag used to mark a document as successfully processed; documents with it are skipped. May be the same tag as `PAPERLESS_OUTPUT_TAG` (see [One done tag](#one-done-tag-instead-of-two)) |
 | `PAPERLESS_TRACKING_TAG` | `paddle_processed` | Legacy alias for `PAPERLESS_PROCESSED_TAG`; used only when the preferred variable is unset |
@@ -123,6 +125,7 @@ workflows that remove the input tag afterwards.
 | Outcome | Input tag | Processing tag | Other tags |
 |---|---|---|---|
 | Success | removed | removed | processed + output tags added, error tag removed |
+| Every page has [usable embedded text](#embedded-pdf-text) | removed | never applied | skipped tag added; processed, error and truncated tags removed; content unchanged |
 | OCR error | removed | removed | error tag added |
 | Stopped (`podman stop`, image update, reboot) | kept, retried | removed before exit | none; OCR resumes at the next page ([Stopping and restarts](#stopping-and-restarts)) |
 | Killed (OOM kill, crash, stop timeout exceeded) | kept, retried | released on the next poll | after `PAPERLESS_MAX_RECOVERIES` interruptions *without progress*: error tag added, input tag removed. OCR resumes at the next page ([details](#documents-stuck-with-the-processing-tag)) |
@@ -155,6 +158,40 @@ Tags at a glance:
 | `PAPERLESS_PROCESSING_TAG` | worker | claimed, being OCR'd right now |
 | `ocr_done` / processed tag | worker | finished, whichever engine did it |
 | error tag | worker | failed; re-apply a queue tag to retry |
+| `ocr_skipped` (`PAPERLESS_SKIPPED_TAG`) | worker | embedded text was good enough; add `to_ocr` again to force OCR |
+
+### Embedded PDF text
+
+Exported and "print to PDF" files already carry exact text, which OCR can only
+match or make worse. With `PAPERLESS_USE_EMBEDDED_TEXT=true` (default) each PDF
+page is checked, and its embedded text is used only if **all** of these hold:
+
+- at least 50 non-space characters
+- no more than 5% unreadable characters (broken font encoding)
+- no invisible text (how scanners and Tesseract add their OCR layer)
+- images cover no more than 15% of the page
+- no form fields or annotations
+- no more than 200 curves (text drawn as outlines)
+
+Any other page is OCR'd. Results:
+
+| Document | `content` | Tags |
+|---|---|---|
+| Every page passes | left as paperless extracted it | input tag removed, `PAPERLESS_SKIPPED_TAG` added |
+| Some pages pass | embedded and OCR text merged in page order | as after any OCR |
+| No page passes | OCR text | as after any OCR |
+
+- **Force OCR:** add the input tag to a document that has the skipped tag.
+  Without `PAPERLESS_INPUT_TAG`, skipped documents are not revisited; set
+  `PAPERLESS_USE_EMBEDDED_TEXT=false` to OCR them.
+- **AI tag:** `to_ocr_ai` always sends every page to the LLM. Images are
+  always OCR'd.
+- **Heuristic:** text that is visible but simply wrong passes these checks, and
+  a small picture of text on a digital page (under 15%) is not read. Force OCR
+  if you spot either.
+- **Restoring overwritten text:** documents OCR'd by an earlier version keep
+  that text. **Reprocess** in paperless re-extracts the embedded text
+  (`PAPERLESS_OCR_MODE` must not be `redo` or `force`).
 
 ### One done tag instead of two
 

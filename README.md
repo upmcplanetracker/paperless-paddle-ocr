@@ -24,6 +24,7 @@ document, or when you want PaddleOCR's accuracy on scans or non-Latin scripts.
 
 - **PP-OCRv6**, CPU-friendly, with an optional [`:latest-openvino` image](docs/CONFIGURATION.md#intel-gpu--openvino) that runs it on an Intel iGPU/Arc
 - **Tag-driven**: queue documents with an input tag, get output/error tags back
+- **Skips OCR it doesn't need**: born-digital PDF pages keep their [embedded text](docs/CONFIGURATION.md#embedded-pdf-text), decided page by page
 - **Many languages**, set globally or [per document with a tag](docs/CONFIGURATION.md#choosing-a-model-per-document)
 - **Optional AI OCR**: tag a document `to_ocr_ai` and a [vision LLM](docs/CONFIGURATION.md#ai-ocr-vision-llm) (Ollama, OpenRouter, Claude, OpenAI, ...) reads it instead, for handwriting PaddleOCR can't; optionally also for [pages PaddleOCR is unsure of](docs/CONFIGURATION.md#low-confidence-paddleocr-pages)
 - **Multiple users**: one worker can [OCR for several paperless users](docs/CONFIGURATION.md#multiple-users), each with their own token and optional LLM key
@@ -82,6 +83,8 @@ reported, not silently ignored). The ones you'll most likely touch:
 | `PAPERLESS_INPUT_TAG` | *(all docs)* | Only OCR documents with this tag |
 | `PAPERLESS_OUTPUT_TAG` | *(none)* | Tag added after a successful OCR |
 | `PAPERLESS_ERROR_TAG` | *(none)* | Tag added when OCR fails |
+| `PAPERLESS_USE_EMBEDDED_TEXT` | `true` | Reuse embedded PDF text instead of OCR'ing those pages |
+| `PAPERLESS_SKIPPED_TAG` | `ocr_skipped` | Tag added when no page needed OCR |
 | `OCR_LANG` | `en` | Default language code |
 | `OCR_TIER` | `small` | `tiny`, `small` or `medium` (speed vs accuracy) |
 | `PAPERLESS_DRY_RUN` | `false` | Log what would change without writing |
@@ -99,7 +102,7 @@ The full reference is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 ## How it works
 
 Each run claims documents carrying the input tag, downloads them, renders PDF
-pages with PyMuPDF, runs PaddleOCR (or, for `to_ocr_ai`, the vision LLM), and
+pages with PyMuPDF, reuses [embedded text](docs/CONFIGURATION.md#embedded-pdf-text) where it can be trusted, runs PaddleOCR (or, for `to_ocr_ai`, the vision LLM), and
 `PATCH`es the text back into the document's `content`. Tags are updated to mark the document done or failed.
 To redo a document with the other engine, see
 [Re-running a document the other way](docs/CONFIGURATION.md#re-running-a-document-the-other-way)

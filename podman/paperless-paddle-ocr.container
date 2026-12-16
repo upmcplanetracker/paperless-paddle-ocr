@@ -39,6 +39,9 @@ Environment=PAPERLESS_ERROR_TAG=ocr_failed
 # Environment=PAPERLESS_TRUNCATED_TAG=ocr_truncated
 Environment=PAPERLESS_PROCESSING_TAG=paddle_processing
 Environment=PAPERLESS_PROCESSED_TAG=paddle_processed
+# Born-digital PDF pages keep their embedded text instead of being OCR'd.
+Environment=PAPERLESS_USE_EMBEDDED_TEXT=true
+Environment=PAPERLESS_SKIPPED_TAG=ocr_skipped
 Environment=PAPERLESS_REPROCESS=false
 Environment=PAPERLESS_DRY_RUN=false
 # Re-queue docs an interrupted worker left claimed; then apply the error tag.

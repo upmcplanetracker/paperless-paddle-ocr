@@ -51,13 +51,16 @@ can't block it.
    PDF or image, `skip_non_ocr_download()` asks paperless what the document
    is: only a genuinely unsupported type loses its input tag; a proxy or
    login page leaves it queued
-4. Make sure the OCR engine can be built (unless the OCR text is already
-   cached). If it can't, the run stops with every document still queued
+4. For a PDF on the PaddleOCR route, `find_embedded_text()` picks the pages
+   that need no OCR. If that is all of them, `_finish_skipped()` retags the
+   document and stops. Then make sure the OCR engine can be built (unless the
+   OCR text is already cached). If it can't, the run stops with every document still queued
    (`OCREngineUnavailableError`)
 5. Apply `PAPERLESS_PROCESSING_TAG` to claim the document before OCR
 6. If it's a PDF, render each page to an image with PyMuPDF; otherwise use
    the image directly. Run PaddleOCR over each page/image with the default
    model, or with the model picked by the document's `OCR_TAG_MODELS` tag.
+   Pages with trusted embedded text use it as is.
    Each finished page is appended to a checkpoint (`PageCheckpoint`), and
    pages a checkpoint already holds are skipped
 7. Cache the full text, drop the checkpoint, then `PATCH` the document's `content` field with the extracted text, remove the

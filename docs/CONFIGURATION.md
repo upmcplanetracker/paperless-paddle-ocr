@@ -160,7 +160,18 @@ Tags at a glance:
 | error tag | worker | failed; re-apply a queue tag to retry |
 | `ocr_skipped` (`PAPERLESS_SKIPPED_TAG`) | worker | embedded text was good enough; add `to_ocr` again to force OCR |
 
-### Embedded PDF text
+### Where the text is stored
+
+The worker writes OCR text **only to the document's `content` field** in the
+paperless database (the Content tab, used by search). It never modifies or
+re-uploads the original or archive file, so:
+
+- `content` is overwritten; the worker keeps no copy of the previous text there.
+- Selecting or copying text in the PDF still uses the file's own text layer,
+  which can differ from `content`. Scans without a text layer don't gain one.
+- **Reprocess** in paperless rebuilds `content` from the file and discards the
+  worker's text.
+
 
 Exported and "print to PDF" files already carry exact text, which OCR can only
 match or make worse. With `PAPERLESS_USE_EMBEDDED_TEXT=true` (default) each PDF

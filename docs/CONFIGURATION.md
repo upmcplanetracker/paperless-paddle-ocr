@@ -241,6 +241,8 @@ that still have the input tag would be OCR'd again.
 
 ## Webhook trigger
 
+See [docs/PIPELINE.md](PIPELINE.md) for where this fits in paperless ingestion.
+
 By default the worker polls every `PAPERLESS_INTERVAL_SECONDS` (1 hour), so
 a newly tagged document can wait up to an hour. To start right away, switch
 on the webhook trigger and have a paperless-ngx Workflow call it whenever a

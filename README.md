@@ -109,6 +109,7 @@ To redo a document with the other engine, see
 (PaddleOCR → AI: add `to_ocr_ai`; AI → PaddleOCR: remove `paddle_processed`, add `to_ocr`).
 With the webhook trigger, add a workflow trigger for `to_ocr_ai` too.
 Step-by-step detail is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#run-flow).
+How it fits with paperless ingestion, workflows and suggestions: [docs/PIPELINE.md](docs/PIPELINE.md).
 
 ## Limitations
 

@@ -143,3 +143,18 @@ def test_update_document_400_with_unchanged_tag_ids_is_not_retried(paperless):
 def test_fetch_document_tags_reads_the_document(paperless):
     paperless(doc_tags=[4, 5], tag_ids={})
     assert ocr_worker.fetch_document_tags(1) == [4, 5]
+
+
+def test_created_tag_has_no_owner(monkeypatch):
+    """An owned tag is hidden from other paperless users."""
+    ocr_worker._TAG_ID_CACHE.clear()
+    lookup = MagicMock()
+    lookup.json.return_value = {"results": []}
+    created = MagicMock()
+    created.json.return_value = {"id": 5}
+    post = MagicMock(return_value=created)
+    monkeypatch.setattr(ocr_worker.SESSION, "get", MagicMock(return_value=lookup))
+    monkeypatch.setattr(ocr_worker.SESSION, "post", post)
+
+    assert ocr_worker.get_or_create_tag_id("ocr_skipped") == 5
+    assert post.call_args.kwargs["json"] == {"name": "ocr_skipped", "owner": None}

@@ -2627,7 +2627,11 @@ def get_or_create_tag_id(tag_name: str | None) -> int | None:
     if results:
         tag_id = _pick_tag_id(tag_name, results)
     else:
-        create_resp = SESSION.post(f"{Config.PAPERLESS_BASE_URL}/api/tags/", json={"name": tag_name})
+        # An explicit null owner: otherwise paperless makes the token's user the
+        # owner and the tag can show as hidden to everyone else.
+        create_resp = SESSION.post(
+            f"{Config.PAPERLESS_BASE_URL}/api/tags/", json={"name": tag_name, "owner": None}
+        )
         create_resp.raise_for_status()
         tag_id = _json_dict(create_resp, f"creating tag {tag_name!r}").get("id")
         if _is_id(tag_id):
@@ -3657,13 +3661,14 @@ def _finish_skipped(doc_id: int, total_pages: int) -> None:
         )
         return
     try:
-        update_document(doc_id, add=add_tags, remove=remove_tags)
+        new_tags = update_document(doc_id, add=add_tags, remove=remove_tags)
     except DocumentGoneError:
         logger.info("[DOC:%s] Deleted from paperless before it could be tagged", doc_id)
         return
     except requests.RequestException as exc:
         logger.error("[DOC:%s] Failed to tag as skipped, will retry: %s", doc_id, exc)
         return
+    logger.info("[DOC:%s] Updated (content unchanged, tags=%s)", doc_id, new_tags)
     RUN_STATS.docs_skipped += 1
     _clear_recovery_count(doc_id)
 

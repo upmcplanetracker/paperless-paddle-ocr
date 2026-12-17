@@ -204,6 +204,10 @@ Any other page is OCR'd. Results:
   that text. **Reprocess** in paperless re-extracts the embedded text
   (`PAPERLESS_OCR_MODE` must not be `redo` or `force`).
 
+**Tag shows as hidden?** The worker creates missing tags on first use. If
+paperless shows a new tag as hidden, give your user view permission on it
+(**Tags → Edit**), or create the tags yourself beforehand to avoid this.
+
 ### One done tag instead of two
 
 `PAPERLESS_PROCESSED_TAG` (default `paddle_processed`) is the tag the worker

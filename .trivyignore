@@ -1,0 +1,6 @@
+# CVE-2025-47273: setuptools 70.3.0 is listed in pip/_vendor/vendor.txt (pip's
+# own vendored pkg_resources dependency), not installed as a package. pip drops
+# the vulnerable setuptools.package_index code when vendoring, and the
+# installed setuptools is 84.2.1. No fixed pip exists that vendors a newer
+# setuptools; remove this entry once pip bumps its vendored setuptools.
+CVE-2025-47273

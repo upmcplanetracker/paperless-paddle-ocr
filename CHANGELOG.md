@@ -7,6 +7,9 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+- Pin pip 26.3 in the lockfiles (its vendored msgpack and urllib3 were flagged HIGH by Trivy) and ignore the CVE-2025-47273 false positive from pip's vendored setuptools listing (`.trivyignore`).
+
 ### Fixed
 - Tags the worker creates have no owner, so every user can see them.
 - Skipped (embedded text) documents now log their resulting tags.

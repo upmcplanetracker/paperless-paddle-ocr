@@ -24,4 +24,4 @@ paddleocr>=3.8,<4
 # pip is pinned (and hashed in the lockfiles) so the image does not depend on
 # the base image's pip. pip 26.2.2 vendored vulnerable msgpack and urllib3
 # copies (fixed in pip 26.3), which Trivy reports as HIGH.
-pip>=26.3
+pip>=26.3.1

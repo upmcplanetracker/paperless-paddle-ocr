@@ -189,6 +189,12 @@ mark it done without its text. `bulk_edit` answers 400 (not 404) for a
 deleted document, so a 400 re-reads the document to raise
 `DocumentGoneError`; a 404/405 from paperless itself (an old version) switches the process to whole-list PATCHes.
 
+Since paperless 3.5 `bulk_edit` answers `OK` when the change is queued, not
+made. `_check_paperless_version()` reads the `X-Version` header of every
+document read and switches such versions to whole-list PATCHes before the
+first write. If the header is missing, a `task_id` in the answer does the
+same, after `_wait_for_queued_tags()` has seen that one change arrive.
+
 In whole-list mode `PATCH` replaces the entire tag list, so the re-read must be exact:
 `fetch_document_tags()` uses `parse_tag_ids_strict()`, which raises
 `UnexpectedResponseError` (a `requests.RequestException`) for a missing

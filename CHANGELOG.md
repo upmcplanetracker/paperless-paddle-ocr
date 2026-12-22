@@ -12,6 +12,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - **Text lost behind a redirect.** With `PAPERLESS_BASE_URL` on an address that answers 301/302/303, updates arrived without their text and still counted as saved. Such writes now fail with the address to set, and every update must be confirmed by paperless before the cached text is deleted.
+- **Tags on paperless 3.5 and later.** These versions only queue `bulk_edit` tag changes, so tags could change late: a finished document could keep or regain the processing tag, or stay queued. The worker now detects them and writes tags with `PATCH`, which takes effect at once.
 - **Finished OCR discarded on a proxy's 404** (Traefik while paperless restarts). Only paperless' own 404 means the document was deleted.
 - **A container stopped during the first model download** could leave half a model that was never downloaded again. Downloads now appear in the cache in one step.
 - Broken Unicode in an LLM answer crashed the cache write after the pages were paid for, and the document was sent again.

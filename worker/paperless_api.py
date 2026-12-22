@@ -11,7 +11,7 @@ import requests
 from worker import accounts, paddle_engine, runtime, tag_config
 from worker.configuration import Config
 from worker.paddle_engine import ModelKwargs, ModelTagConflictError
-from worker.runtime import PaperlessAuthError, UnexpectedResponseError, logger
+from worker.runtime import SHUTDOWN, PaperlessAuthError, UnexpectedResponseError, logger
 
 HTTP_CONNECT_TIMEOUT = 10.0
 
@@ -280,6 +280,7 @@ def _fetch_document_fields(doc_id: int, fields: str) -> dict:
     if resp.status_code == 404:
         _raise_not_found(resp, doc_id)
     resp.raise_for_status()
+    _check_paperless_version(resp)
     return _json_dict(resp, f"document {doc_id}")
 
 
@@ -342,9 +343,47 @@ def _resolve_tag_names(names: list[str | None]) -> set[int]:
     return {tag_id for name in names if (tag_id := get_or_create_tag_id(name))}
 
 
-# Set when paperless (or a proxy in front of it) has no bulk_edit endpoint;
-# tag changes then fall back to PATCHing the whole list.
+# Set when paperless has no bulk_edit endpoint, or only queues what it is sent;
+# tag changes then PATCH the whole list.
 _BULK_EDIT_UNAVAILABLE = False
+# First paperless release whose bulk_edit answers before the change is made.
+_BULK_EDIT_QUEUED_SINCE = (3, 5)
+# How long to wait for a tag change that turned out to be queued.
+QUEUED_TAGS_TIMEOUT = 120.0
+
+
+def _stop_using_bulk_edit(why: str) -> None:
+    """PATCH the whole tag list from now on.
+
+    A queued change is no use here: it runs whenever paperless' task queue
+    gets to it (after a long import, say), so the worker would act on tags
+    that aren't there yet, and a late claim could land on a finished document.
+    """
+    global _BULK_EDIT_UNAVAILABLE
+    if not _BULK_EDIT_UNAVAILABLE:
+        _BULK_EDIT_UNAVAILABLE = True
+        logger.info("%s; changing tags by PATCHing the whole list instead", why)
+
+
+def _check_paperless_version(resp: requests.Response) -> None:
+    """Leave bulk_edit alone if the X-Version header names a release that queues it."""
+    found = re.match(r"v?(\d+)\.(\d+)", str(resp.headers.get("X-Version", "")))
+    if found and Config.PAPERLESS_ATOMIC_TAGS and (int(found[1]), int(found[2])) >= _BULK_EDIT_QUEUED_SINCE:
+        _stop_using_bulk_edit(f"paperless {found[0]} queues bulk tag changes")
+
+
+def _wait_for_queued_tags(doc_id: int, added: set[int], removed: set[int]) -> None:
+    """Wait until a queued tag change shows on the document, or raise."""
+    deadline = time.monotonic() + QUEUED_TAGS_TIMEOUT
+    while True:
+        tags = set(fetch_document_tags(doc_id))
+        if added <= tags and not removed & tags:
+            return
+        if time.monotonic() >= deadline or SHUTDOWN.is_set():
+            raise UnexpectedResponseError(
+                f"document {doc_id}: paperless queued the tag change but hasn't made it"
+            )
+        time.sleep(0.5)
 
 
 def _patch_document(url: str, doc_id: int, body: Mapping[str, object]) -> requests.Response:
@@ -415,8 +454,13 @@ def _write_document(
     if bulk.status_code == 400:
         # bulk_edit answers 400, not 404, for a document that no longer exists.
         fetch_document_tags(doc_id)  # raises DocumentGoneError if it's gone
-    if bulk.ok and _json_dict(bulk, "bulk_edit").get("result") != "OK":
-        raise UnexpectedResponseError(f"document {doc_id}: bulk_edit didn't confirm the tag change")
+    if bulk.ok:
+        answer = _json_dict(bulk, "bulk_edit")
+        if answer.get("result") != "OK":
+            raise UnexpectedResponseError(f"document {doc_id}: bulk_edit didn't confirm the tag change")
+        if answer.get("task_id"):  # accepted, not done
+            _stop_using_bulk_edit("paperless queues bulk tag changes")
+            _wait_for_queued_tags(doc_id, set(to_add), set(to_remove))
     return bulk
 
 

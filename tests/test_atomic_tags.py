@@ -6,7 +6,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from worker import configuration, paperless_api
+from worker import paperless_api, runtime
+from worker.configuration import Config
 
 INPUT, PROCESSING, DONE, OTHER, USER_EDIT = 7, 11, 20, 99, 55
 TAG_IDS = {"to_ocr": INPUT, "paddle_processing": PROCESSING, "ocr_done": DONE}
@@ -32,7 +33,7 @@ def _resp(status=200, body=None):
 
 @pytest.fixture
 def atomic(monkeypatch):
-    monkeypatch.setattr(configuration.Config, "PAPERLESS_ATOMIC_TAGS", True)
+    monkeypatch.setattr(Config, "PAPERLESS_ATOMIC_TAGS", True)
     monkeypatch.setattr(
         paperless_api, "get_or_create_tag_id", lambda name: TAG_IDS.get(name) if name else None
     )
@@ -111,6 +112,44 @@ def test_missing_bulk_edit_endpoint_falls_back_to_patch_once(atomic, caplog):
     paperless_api.update_document(2, remove=["paddle_processing"])
     post.assert_not_called()  # remembered for the rest of the process
     assert caplog.text.count("no usable bulk_edit endpoint") == 1
+
+
+def test_queued_change_is_waited_for_and_bulk_edit_is_not_used_again(atomic, monkeypatch):
+    """Since paperless 3.5 "OK" only means the change was queued."""
+    patch, post = atomic
+    post.return_value = _resp(200, {"result": "OK", "task_id": "abc"})
+    reads = iter([[INPUT, OTHER], [INPUT, OTHER], [INPUT, OTHER], [INPUT, OTHER, PROCESSING]])
+    monkeypatch.setattr(paperless_api, "fetch_document_tags", lambda _id: next(reads))
+    monkeypatch.setattr(paperless_api.time, "sleep", lambda _s: None)
+    paperless_api.update_document(1, add=["paddle_processing"])
+    assert next(reads, None) is None
+
+    monkeypatch.setattr(paperless_api, "fetch_document_tags", lambda _id: [INPUT, OTHER, PROCESSING])
+    post.reset_mock()
+    paperless_api.update_document(1, remove=["paddle_processing"])
+    post.assert_not_called()
+    assert patch.call_args.kwargs["json"] == {"tags": [INPUT, OTHER]}
+
+
+def test_queued_change_that_never_happens_is_an_error(atomic, monkeypatch):
+    _, post = atomic
+    post.return_value = _resp(200, {"result": "OK", "task_id": "abc"})
+    monkeypatch.setattr(paperless_api, "QUEUED_TAGS_TIMEOUT", 0)
+    with pytest.raises(runtime.UnexpectedResponseError, match="queued"):
+        paperless_api.update_document(1, add=["ocr_done"])
+
+
+@pytest.mark.parametrize(
+    "version,queued",
+    [("3.6.3", True), ("3.5.0", True), ("v4.0", True), ("3.4.9", False), ("2.20.0", False), ("", False)],
+)
+def test_version_header_decides_before_the_first_write(monkeypatch, version, queued):
+    monkeypatch.setattr(Config, "PAPERLESS_ATOMIC_TAGS", True)
+    resp = _resp(200, {"id": 1, "tags": []})
+    resp.headers = {"X-Version": version}
+    monkeypatch.setattr(paperless_api.SESSION, "get", lambda *_a, **_k: resp)
+    paperless_api.fetch_document_tags(1)
+    assert paperless_api._BULK_EDIT_UNAVAILABLE is queued
 
 
 def test_view_only_document_still_surfaces_403(atomic):

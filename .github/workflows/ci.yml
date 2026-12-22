@@ -39,10 +39,16 @@ jobs:
       - run: pytest
 
   integration:
-    name: Integration (real paperless-ngx)
+    name: Integration (paperless-ngx ${{ matrix.paperless }})
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # "current" is the version in docker-compose.yml. 2.x applies bulk tag
+        # changes at once, 3.5+ queues them; the worker handles each differently.
+        paperless: [current, "2.20.0"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,6 +58,10 @@ jobs:
           python-version: "3.13"
           cache: pip
           cache-dependency-path: requirements-dev.txt
+      - if: matrix.paperless != 'current'
+        env:
+          VERSION: ${{ matrix.paperless }}
+        run: sed -i -E "s|(paperless-ngx/paperless-ngx:).*|\1$VERSION|" tests/integration/docker-compose.yml
       - run: docker compose -f tests/integration/docker-compose.yml up -d
       # PyMuPDF at the version the image uses; PaddleOCR is faked here.
       - run: pip install -r requirements-dev.txt "$(grep -oE '^pymupdf==[0-9.]+' requirements.txt)"

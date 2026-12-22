@@ -57,6 +57,11 @@ def _tag(api, name):
     return resp.json()["id"]
 
 
+def _version(api):
+    major, minor = api.get(f"{URL}/api/tags/").headers["X-Version"].lstrip("v").split(".")[:2]
+    return int(major), int(minor)
+
+
 def _doc(api, doc_id):
     resp = api.get(f"{URL}/api/documents/{doc_id}/")
     resp.raise_for_status()
@@ -146,6 +151,9 @@ def test_document_is_ocrd_and_retagged(api, queued, run_worker, atomic):
     assert _doc(api, doc_id)["content"] == "page text\n\npage text", log
     assert _tags(api, doc_id) == {"keep-me", "paddle_processed", "ocr_done"}, log
     assert "no usable bulk_edit" not in log
+    if atomic == "true":
+        # 2.x changes tags at once; 3.5+ only queues it, which must be noticed.
+        assert ("queues bulk tag changes" in log) is (_version(api) >= (3, 5)), log
 
 
 def test_unreadable_page_is_marked_and_tagged(api, queued, run_worker):

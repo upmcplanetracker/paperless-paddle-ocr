@@ -40,7 +40,8 @@ PAPERLESS_HTTP_TIMEOUT    Read timeout in seconds for every paperless API
                            worker forever.
 PAPERLESS_ATOMIC_TAGS     Change tags with paperless' bulk_edit "modify_tags",
                            which adds/removes single tags server-side, so a
-                           tag edit made at the same moment isn't lost
+                           tag edit made at the same moment isn't lost;
+                           paperless 3.5+ only queues it, so PATCH is used there
                            ("true"/"false", default: true). "false" writes the
                            whole tag list with PATCH, as older releases did.
 PAPERLESS_DOWNLOAD_ORIGINAL
@@ -532,7 +533,9 @@ def main() -> None:
     logger.info("DOWNLOAD ORIGINAL      : %s", Config.PAPERLESS_DOWNLOAD_ORIGINAL)
     logger.info(
         "TAG WRITES             : %s",
-        "atomic (bulk_edit modify_tags)" if Config.PAPERLESS_ATOMIC_TAGS else "whole list (PATCH)",
+        "atomic (bulk_edit modify_tags; PATCH on paperless 3.5+)"
+        if Config.PAPERLESS_ATOMIC_TAGS
+        else "whole list (PATCH)",
     )
     logger.info(
         "HTTP timeout / stale   : %ss / %ss",

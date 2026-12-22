@@ -32,7 +32,7 @@ before the worker exits, so a typo can't quietly change behaviour:
 | `PAPERLESS_API_TOKEN` | *(required, unless `PAPERLESS_USERS` is set)* | API token (Settings → My Profile → API Token in paperless-ngx). If paperless rejects it (401/403) the worker exits at startup with that error instead of waiting out `PAPERLESS_STARTUP_TIMEOUT` (with `PAPERLESS_USERS`, only when every user's token is rejected) |
 | `PAPERLESS_VERIFY_SSL` | `true` | Set `false` to skip TLS cert verification (e.g. self-signed certs) |
 | `PAPERLESS_HTTP_TIMEOUT` | `300` | Read timeout in seconds for every paperless API call (connect timeout is fixed at 10s). Raise it if paperless is slow to accept very large content updates |
-| `PAPERLESS_ATOMIC_TAGS` | `true` | Change tags with paperless' `bulk_edit` (`modify_tags`), which adds and removes single tags on the server, so a tag you change at the same moment as the worker is never lost. `false` writes the whole tag list with `PATCH`, as older releases did. If paperless (or a proxy) has no `bulk_edit` endpoint the worker falls back to `PATCH` by itself and logs it once |
+| `PAPERLESS_ATOMIC_TAGS` | `true` | Change tags with paperless' `bulk_edit` (`modify_tags`), which adds and removes single tags on the server, so a tag you change at the same moment as the worker is never lost. Only used up to paperless 3.4: later versions [queue such changes](#tag-edits-made-at-the-moment-the-worker-writes), so there the worker uses `PATCH`. `false` writes the whole tag list with `PATCH`, as older releases did. If paperless (or a proxy) has no `bulk_edit` endpoint the worker falls back to `PATCH` by itself and logs it once |
 | `PAPERLESS_DOWNLOAD_ORIGINAL` | `false` | OCR the originally uploaded file (`/download/?original=true`) instead of the archived PDF paperless made from it. The archived PDF is the default because paperless also creates one for types the worker can't read itself (Office documents, e-mails); with `true` those are skipped as unsupported |
 
 ### Multiple users
@@ -1142,11 +1142,17 @@ kept. The content goes in a separate `PATCH` just before (if the tag step
 then fails, the document stays queued and the retry rewrites the same
 cached text).
 
-With `PAPERLESS_ATOMIC_TAGS=false`, or when paperless has no `bulk_edit`
-endpoint, the worker sets tags the old way: it reads the current list,
+paperless 3.5 and later only *queue* a `bulk_edit` and make the change
+whenever their task queue gets to it, which can be minutes later during an
+import. The worker can't build on that, so it recognises these versions and
+changes tags the other way.
+
+With those versions, with `PAPERLESS_ATOMIC_TAGS=false`, or when paperless has
+no `bulk_edit` endpoint, the worker sets tags the old way: it reads the current list,
 changes its own tags and writes the whole list back. An edit made in
 paperless *between that read and the write* is then lost. That window is
 normally a few milliseconds, but can be as long as `PAPERLESS_HTTP_TIMEOUT`.
+Text and tags are written together in that case.
 
 Separately and by design, the worker *replaces* a document's content with
 the OCR text. A content edit made in paperless while the document is being

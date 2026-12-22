@@ -17,12 +17,13 @@ pip install -r requirements-dev.txt
 ```bash
 ruff check .          # lint
 ruff format --check . # formatting
-mypy ocr_worker.py    # type check
+mypy ocr_worker.py vision_llm.py  # type check
 pytest                # unit tests
 ```
 
-There is no automated test CI (the only workflow builds the image); run all
-four locally before merging.
+CI (`.github/workflows/ci.yml`) runs the same four on every pull request. If
+the Dockerfile, a lockfile or the worker changed, it also builds both images
+and imports the worker in them, without pushing anything.
 
 ## Making changes
 

@@ -54,6 +54,7 @@ class FakePaperless:
             resp.status_code = self.doc_status
             resp.json.return_value = {"id": 1, "tags": list(self.doc_tags)}
             if self.doc_status >= 400:
+                resp.json.return_value = {"detail": "No Document matches the given query."}
                 resp.raise_for_status.side_effect = requests.HTTPError(f"{self.doc_status}")
         return resp
 
@@ -63,6 +64,7 @@ class FakePaperless:
         resp = MagicMock()
         resp.status_code = status
         if status >= 400:
+            resp.json.return_value = {"detail": "No Document matches the given query."}
             resp.raise_for_status.side_effect = requests.HTTPError(f"{status}", response=resp)
         else:
             self.doc_tags = list(json["tags"])

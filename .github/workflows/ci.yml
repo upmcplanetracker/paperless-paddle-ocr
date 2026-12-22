@@ -1,0 +1,106 @@
+name: CI
+
+# Lint, types and tests on every pull request and push to main. When something
+# that ends up in the image changed (Dockerfile, lockfiles, the worker), both
+# image variants are also built and imported, but not pushed: the unit tests
+# stub PaddleOCR and PyMuPDF, so a bad dependency bump only shows up there.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Lint, types, tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: mypy ocr_worker.py vision_llm.py
+      - run: pytest
+
+  changes:
+    name: Image inputs changed?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      image: ${{ steps.diff.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # No usable base (manual run, new branch): build to be safe.
+          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "image=true" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet "$BASE" HEAD -- Dockerfile .dockerignore 'requirements*.txt' '*.py' ':!tests' .github/workflows/ci.yml; then
+            echo "image=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "image=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  image:
+    name: Build image (${{ matrix.variant }}, not pushed)
+    needs: [test, changes]
+    if: needs.changes.outputs.image == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [cpu, openvino]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: ci:${{ matrix.variant }}
+          build-args: VARIANT=${{ matrix.variant }}
+          cache-from: type=gha,scope=${{ matrix.variant }}
+      - name: Import the worker and render a PDF page with the real libraries
+        run: |
+          docker run --rm -i -e PAPERLESS_BASE_URL=http://paperless.test -e PAPERLESS_API_TOKEN=x \
+            "ci:${{ matrix.variant }}" python - <<'PY'
+          import sys
+          sys.path.insert(0, "/app")
+          import ocr_worker as w
+          import pymupdf
+
+          doc = pymupdf.open()
+          doc.new_page().insert_text((72, 72), "smoke test")
+          data = doc.tobytes()
+          assert w.sniff_mime_type(data) == "application/pdf"
+          assert w.pdf_page_count(data) == 1
+          [(number, image)] = w.iter_pdf_page_images(data, 72)
+          assert number == 1 and image.width > 500, image
+          assert not w.CONFIG_ERRORS, w.CONFIG_ERRORS
+          assert w.PPOCRV6_LANGS_FROM_PADDLEOCR, "PaddleOCR moved _PPOCRV6_LANGS"
+          print("ok")
+          PY

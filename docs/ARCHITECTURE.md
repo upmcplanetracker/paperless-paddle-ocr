@@ -144,8 +144,7 @@ overwritten. Content goes first: a failed tag step leaves the document
 queued and the retry rewrites the same cached text, while tags first could
 mark it done without its text. `bulk_edit` answers 400 (not 404) for a
 deleted document, so a 400 re-reads the document to raise
-`DocumentGoneError`; a 404/405 from the endpoint itself (old paperless, a
-proxy) switches the process to whole-list PATCHes.
+`DocumentGoneError`; a 404/405 from paperless itself (an old version) switches the process to whole-list PATCHes.
 
 In whole-list mode `PATCH` replaces the entire tag list, so the re-read must be exact:
 `fetch_document_tags()` uses `parse_tag_ids_strict()`, which raises
@@ -190,6 +189,21 @@ the threshold; any LLM failure keeps PaddleOCR's text.
   Downloads are identified by `sniff_mime_type()` with strict signatures
   (`%PDF-<digit>`, a BMP's DIB header size), so a text document starting
   "BM" isn't opened as a bitmap.
+- **Writes are confirmed.** A PATCH must return the document and `bulk_edit`
+  must return `OK`, or the cached text is kept. `TimeoutSession` refuses a
+  301/302/303 on a write, because requests would resend it without its body.
+  A 404 means "deleted" only in paperless' own JSON (`_is_api_error()`).
+- **Downloads.** If neither `Content-Length` nor chunked encoding frames the
+  body, `_check_download_size()` compares it with paperless' recorded size.
+- **Whose fault.** After an OCR exception `ocr_engine_error()` tries a test
+  image, on a rebuilt engine if needed; after an LLM timeout
+  `confirm_llm_answers()` sends a blank page. If those fail too, the
+  documents stay queued instead of getting the error tag.
+- **Work left queued.** `RunStats.retry_later()` / `hold()` record it. It
+  shows as `retry` / `held`, protects those documents' cache files from
+  pruning, and makes a webhook-only worker run again after an hour.
+- **Model downloads.** `use_cache_tmpdir()` puts the temp dir on the cache
+  volume, so PaddleX's move of a finished download is one rename.
 - **Files.** Cached text and the recovery ledger are written with
   `_atomic_write_text()` (temp file, fsync, rename, fsync the directory).
   Checkpoints are append-only JSON lines, fsync'd per page; `load()` keeps
@@ -274,4 +288,4 @@ instance, not the default `pytest` run.
   `PaddleOCR(engine=...)`; add the name to `OCR_ENGINES` (the startup
   check) when PaddleOCR gains a new one
 - **Multiple paperless instances / configs**: run multiple containers with
-  different env vars and (recommended) different `OCR_CACHE_DIR` volumes
+  different env vars and different `OCR_CACHE_DIR` volumes (required)

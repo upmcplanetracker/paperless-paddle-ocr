@@ -16,7 +16,7 @@ def _resp(status=200, body=None):
     resp = MagicMock()
     resp.status_code = status
     resp.ok = status < 400
-    resp.json.return_value = body or {}
+    resp.json.return_value = {"result": "OK"} if body is None else body
 
     def raise_for_status():
         if status >= 400:
@@ -102,7 +102,7 @@ def test_deleted_document_is_reported_as_gone(atomic, monkeypatch):
 
 def test_missing_bulk_edit_endpoint_falls_back_to_patch_once(atomic, caplog):
     patch, post = atomic
-    post.return_value = _resp(405)
+    post.return_value = _resp(405, {"detail": 'Method "POST" not allowed.'})
     ocr_worker.update_document(1, remove=["paddle_processing"])
     assert patch.call_args.kwargs["json"] == {"tags": [INPUT, OTHER]}
     post.reset_mock()

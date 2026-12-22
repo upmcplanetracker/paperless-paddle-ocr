@@ -483,6 +483,10 @@ def test_empty_ocr_result_keeps_existing_content(monkeypatch, listed_tags_are_cu
     assert final["tags"] == [10, 20]
 
 
+def _download_call(get_mock):
+    return next(c for c in get_mock.call_args_list if c.args[0].endswith("/download/"))
+
+
 def test_original_file_is_downloaded_when_configured(monkeypatch, listed_tags_are_current):
     get_mock, _patch = _full_config(monkeypatch)
     monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DOWNLOAD_ORIGINAL", True)
@@ -490,7 +494,7 @@ def test_original_file_is_downloaded_when_configured(monkeypatch, listed_tags_ar
 
     ocr_worker.process_document({"id": 506, "title": "Orig", "tags": [7]})
 
-    assert get_mock.call_args.kwargs["params"] == {"original": "true"}
+    assert _download_call(get_mock).kwargs["params"] == {"original": "true"}
 
 
 def test_archived_file_is_downloaded_by_default(monkeypatch, listed_tags_are_current):
@@ -500,7 +504,7 @@ def test_archived_file_is_downloaded_by_default(monkeypatch, listed_tags_are_cur
 
     ocr_worker.process_document({"id": 507, "title": "Archive", "tags": [7]})
 
-    assert get_mock.call_args.kwargs["params"] is None
+    assert _download_call(get_mock).kwargs["params"] is None
 
 
 # --- run_once: one document's failure doesn't end the run ---------------------

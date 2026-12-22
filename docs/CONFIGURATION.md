@@ -233,7 +233,7 @@ that still have the input tag would be OCR'd again.
 | Variable | Default | Description |
 |---|---|---|
 | `PAPERLESS_RUN_MODE` | `daemon` | `daemon` (loop forever) or `oneshot` (run once, exit). In `oneshot` mode the exit code is 1 if the run failed (e.g. paperless unreachable), so a systemd timer or cron job sees the failure |
-| `PAPERLESS_INTERVAL_SECONDS` | `3600` | Seconds between polling runs in daemon mode. With `PAPERLESS_TRIGGER_MODE=webhook` this is the fallback poll; `0` disables it (webhook only). `0` is rejected in `poll` mode |
+| `PAPERLESS_INTERVAL_SECONDS` | `3600` | Seconds between polling runs in daemon mode. With `PAPERLESS_TRIGGER_MODE=webhook` this is the fallback poll; `0` disables it (webhook only), except that a run that failed or left documents queued is retried after an hour. `0` is rejected in `poll` mode |
 | `PAPERLESS_TRIGGER_MODE` | `poll` | What starts a run in daemon mode: `poll` (timer only) or `webhook` (`POST /trigger` on `PAPERLESS_HEALTH_PORT` starts one immediately, timer as fallback). See [Webhook trigger](#webhook-trigger) for the paperless Workflow setup |
 | `PAPERLESS_WEBHOOK_TOKEN` | *(none)* | Shared secret for `POST /trigger`: requests must send `Authorization: Bearer <token>` or `X-Webhook-Token: <token>`, otherwise 401. Required in webhook mode unless `PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED=true` |
 | `PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED` | `false` | Start in webhook mode without a token. Anyone who can reach the port can then start runs; only use it on a network you trust |
@@ -346,7 +346,7 @@ configuration docs.
 | `OCR_DOC_UNWARPING` | `true` | Straighten curved/warped pages (phone photos of books, folded receipts) before OCR using the `UVDoc` model. Adds noticeable time per page and can slightly degrade flat scans and digital PDFs, so consider `false` for scanner/born-digital input |
 | `OCR_PROGRESS_PERCENT` | `25` | Log an INFO progress line each time a multi-page PDF crosses this percentage of its pages (25 → 25/50/75/100%), with pages done, elapsed time and a running-average ETA. `0` disables it. Single-page documents never log progress |
 | `OCR_CACHE_DIR` | `/app/.paddle_cache` | Where model weights are downloaded/cached, where extracted OCR text is cached (under `results/`) before a paperless update, and where per-page checkpoints of a running OCR are kept (`results/*.pages`). Also holds the crash-loop ledger (`recoveries.json`), the AI outage-note markers (`ai-outage-noted*`), full texts cut off by `PAPERLESS_MAX_CONTENT_BYTES` (`truncated/`) and compiled OpenVINO models (`openvino/`). Mount this as a volume so models survive restarts/rebuilds, OCR results survive a failed update and an interrupted OCR can resume — see [Troubleshooting](#troubleshooting). Must be writable by uid 1000 in the container; the worker checks at startup |
-| `OCR_RESULTS_CACHE_MAX_AGE_DAYS` | `30` | Cached OCR text and checkpoints under `results/` not used for this many days are deleted at startup, along with any half-written file from an interrupted write. Reusing a cached result (a retried update) resets its age. Cached files are readable only by the worker's user (0600). `0` keeps them forever |
+| `OCR_RESULTS_CACHE_MAX_AGE_DAYS` | `30` | Cached OCR text and checkpoints under `results/` not used for this many days are deleted after a run, except those of documents still queued. Half-written files from an interrupted write are deleted at startup. Reusing a cached result (a retried update) resets its age. Cached files are readable only by the worker's user (0600). `0` keeps them forever |
 
 ### Image files
 
@@ -997,7 +997,7 @@ interrupt a long OCR run that was still progressing.
   "next_run": null,
   "current": {"document": 868, "user": "default", "engine": "paddle", "pages_done": 731, "pages_total": 1600, "started": "2026-12-14T06:02:11-05:00"},
   "last_run": {"started": "...", "finished": "2026-12-14T05:01:40-05:00", "seconds": 98.2, "ok": true,
-               "found": 4, "ocrd": 3, "paddle": 2, "ai": 1, "from_cache": 0, "failed": 1, "held": 0,
+               "found": 4, "ocrd": 3, "paddle": 2, "ai": 1, "from_cache": 0, "failed": 1, "held": 0, "retry": 0,
                "ai_pages": 3, "ai_tokens_in": 4210, "ai_tokens_out": 980, "llm_errors": 0},
   "ai": {"enabled": true, "backend_down": false, "models_down": []},
   "runs": 12, "started": "2026-12-14T00:00:05-05:00", "health_detail": "busy, last progress 4s ago"
@@ -1006,7 +1006,8 @@ interrupt a long OCR run that was still progressing.
 
 `state` is `starting`, `running`, `idle` or `stopping`; `current` is the
 document being OCR'd (`null` between documents); times carry their UTC
-offset. It holds counts and document IDs only (no titles, text or keys) and
+offset. `retry` counts documents an error left queued (a failed download or
+update); `ocrd` can include them, since the OCR itself succeeded. It holds counts and document IDs only (no titles, text or keys) and
 needs no token. Like `/health`, it doesn't need a host port: reach it over the
 container network.
 
@@ -1092,9 +1093,13 @@ supported**:
   document, both write its content, and its count toward
   `PAPERLESS_MAX_RECOVERIES` goes up, so a healthy document can end up with
   the error tag.
-- The guard against running twice (a lock file in `/tmp`) only covers one
-  container. It doesn't see a second container, a second host, or the same
-  image started from both Compose and a Quadlet.
+- A lock file in `OCR_CACHE_DIR` stops a second worker that shares the cache
+  volume, but not one with its own volume or on another host.
+
+Workers for *different* paperless instances each need their own
+`OCR_CACHE_DIR` volume: cached text and crash counts are stored by document
+ID, which both instances use. A worker refuses to start on a cache that
+another one is using.
 
 Setting `PAPERLESS_RECOVER_STALE_CLAIMS=false` on every worker stops the
 first problem, but then nothing releases a document left claimed by a crash;
@@ -1310,6 +1315,21 @@ download failed (no internet, DNS, a full disk). The run stops before
 claiming anything, so every document stays queued, and the next run tries
 again. Model downloads go to `OCR_CACHE_DIR`; check it is a writable volume
 with free space.
+
+If it fails the same way on every run, a model download was probably
+interrupted (releases before this fix could leave half a model behind).
+Stop the worker and delete `paddlex/official_models` in `OCR_CACHE_DIR`; the
+next start downloads the models again.
+
+"PaddleOCR stopped working on document N" is the same situation in the middle
+of a run (a GPU reset, for example): a small test image failed too, so the
+run stops with everything still queued.
+
+### "was redirected ... and nothing was written"
+
+`PAPERLESS_BASE_URL` points at an address that redirects (usually `http://`
+to `https://` with a 301 or 302), which drops the text from the update. Set
+it to the final address. A 307 or 308 keeps the text and is followed.
 
 ### "OCR_CACHE_DIR ... is not writable"
 

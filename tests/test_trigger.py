@@ -258,7 +258,7 @@ def test_requests_during_cooldown_fold_into_the_next_run(monkeypatch, wake, fake
 
 def test_timer_expiry_skips_cooldown(monkeypatch, wake, fake_time):
     _cfg(monkeypatch, "webhook", 3600)
-    monkeypatch.setattr(ocr_worker, "next_wait_timeout", lambda: 0.01)
+    monkeypatch.setattr(ocr_worker, "next_wait_timeout", lambda _retry: 0.01)
     assert ocr_worker.wait_for_next_run(run_ended_at=1000.0) is False
     assert fake_time["sleeps"] == []
 

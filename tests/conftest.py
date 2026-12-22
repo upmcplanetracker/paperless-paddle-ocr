@@ -90,6 +90,27 @@ def _whole_list_tag_writes(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _unconfirmed_patches(monkeypatch):
+    """Most fakes answer a PATCH with an empty body, which the real worker
+    rejects. That check is tested in test_boundaries_3.py."""
+    import ocr_worker
+
+    monkeypatch.setattr(
+        ocr_worker, "_patch_document", lambda url, _doc_id, body: ocr_worker.SESSION.patch(url, json=body)
+    )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_process_state(monkeypatch):
+    """main() moves the temp dir and locks the cache; runs collect stats."""
+    import ocr_worker
+
+    monkeypatch.setattr(tempfile, "tempdir", tempfile.tempdir)
+    monkeypatch.setattr(ocr_worker, "_cache_lock_fh", None)
+    monkeypatch.setattr(ocr_worker, "RUN_STATS", ocr_worker.RunStats())
+
+
+@pytest.fixture(autouse=True)
 def _reset_shutdown_state():
     """main() installs SIGTERM/SIGINT handlers and tests may request a
     shutdown; restore the handlers and clear the flags after every test."""

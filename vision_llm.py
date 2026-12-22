@@ -61,6 +61,9 @@ DEFAULT_PROMPT = (
 )
 USER_TURN = "Transcribe this page."
 NO_TEXT_SENTINEL = "[[NO_TEXT]]"
+# The sentinel as models really send it: the prompt's own full stop, quotes,
+# markdown escapes. Taken for text, it would replace the document's content.
+_NO_TEXT = re.compile(r"[\s`\"'*]*\[\[\s*NO\\?_TEXT\s*\]\][\s`\"'*.]*", re.IGNORECASE)
 
 ANTHROPIC_VERSION = "2023-06-01"
 JPEG_QUALITY = 90
@@ -103,6 +106,13 @@ class LLMUnavailableError(LLMError):
 
 class LLMRequestError(LLMError):
     """This page couldn't be transcribed; the document should be error-tagged."""
+
+
+class LLMTimeoutError(LLMRequestError):
+    """No answer within the timeout: a slow page, or a server that hangs.
+
+    One request can't tell which; the worker checks with ``probe()``.
+    """
 
 
 @dataclass(frozen=True)
@@ -260,7 +270,7 @@ def clean_transcription(text: str) -> str:
     fenced = _FENCE.match(text)
     if fenced:
         text = fenced.group(1).strip()
-    if text == NO_TEXT_SENTINEL:
+    if _NO_TEXT.fullmatch(text):
         return ""
     return text
 
@@ -275,6 +285,20 @@ def _error_text(resp: requests.Response) -> str:
     if isinstance(err, dict):
         err = err.get("message") or err
     return str(err if err else data)[:ERROR_BODY_CHARS]
+
+
+def _embedded_error_code(data: dict[str, Any]) -> int | None:
+    """The status code of an ``error`` inside a 200 body (top level or first choice)."""
+    choices = data.get("choices")
+    first = choices[0] if isinstance(choices, list) and choices else None
+    for holder in (data, first):
+        err = holder.get("error") if isinstance(holder, dict) else None
+        code = err.get("code") if isinstance(err, dict) else None
+        if isinstance(code, str) and code.isascii() and code.isdigit():
+            code = int(code)
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+    return None
 
 
 class VisionLLMClient:
@@ -407,7 +431,7 @@ class VisionLLMClient:
             except requests.exceptions.ReadTimeout as exc:
                 # Retrying a request that already ran for the full timeout
                 # would only repeat it; slow models need a bigger timeout.
-                raise LLMRequestError(
+                raise LLMTimeoutError(
                     f"{s.host} didn't answer within {s.timeout:.0f}s; raise AI_OCR_TIMEOUT for slow models"
                 ) from exc
             except requests.exceptions.SSLError as exc:
@@ -458,6 +482,17 @@ class VisionLLMClient:
                 ) from exc
             if not isinstance(data, dict):
                 raise LLMUnavailableError(f"{s.host} answered with unexpected JSON ({type(data).__name__})")
+            code = _embedded_error_code(data)
+            if code in RETRY_STATUSES or code in (401, 402):
+                # A gateway relaying upstream trouble inside a 200. The same
+                # codes as an HTTP status would hold the document, not fail it.
+                # 403 isn't included: OpenRouter uses it for a page its
+                # moderation flagged, which is about that page only.
+                detail = f"{s.host} relayed error {code}: {_error_text(resp)}"
+                if last or code in (401, 402):
+                    raise LLMUnavailableError(detail)
+                self._backoff(attempt, resp.headers.get("Retry-After"), detail)
+                continue
             return data
         raise AssertionError("unreachable")  # pragma: no cover - the loop returns or raises
 
@@ -503,10 +538,13 @@ class VisionLLMClient:
             raise LLMRequestError(self._truncated())
         if finish == "content_filter":
             raise LLMRequestError(f"{self.settings.host} filtered the response (content_filter)")
+        if finish == "error" or choice.get("error"):
+            # The provider failed mid-answer; what arrived is part of the page.
+            raise LLMRequestError(f"{self.settings.host}: the provider failed before finishing the page")
         message = choice.get("message")
         content = message.get("content") if isinstance(message, dict) else None
         if isinstance(content, list):  # multi-part content
-            content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+            content = "".join(p.get("text") or "" for p in content if isinstance(p, dict))
         if content is None:
             refusal = message.get("refusal") if isinstance(message, dict) else None
             if refusal:
@@ -539,6 +577,8 @@ class VisionLLMClient:
         stop = data.get("stop_reason")
         if stop == "max_tokens":
             raise LLMRequestError(self._truncated())
+        if stop == "model_context_window_exceeded":
+            raise LLMRequestError("the model's answer was cut off by its context window")
         if stop == "refusal":
             raise LLMRequestError("model refused to transcribe the page (stop_reason=refusal)")
         blocks = data.get("content")

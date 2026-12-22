@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import ocr_worker
+from worker import configuration, imaging, paddle_engine, recognition, runtime
 
 
 class FakeClock:
@@ -27,12 +27,12 @@ def _progress_lines(caplog) -> list[str]:
     [(0, "0s"), (42, "42s"), (185, "3m05s"), (7629, "2h07m09s"), (-5, "0s")],
 )
 def test_format_duration(seconds, expected):
-    assert ocr_worker._format_duration(seconds) == expected
+    assert runtime._format_duration(seconds) == expected
 
 
 def test_logs_each_milestone_once(caplog):
     caplog.set_level(logging.INFO, logger="paperless-paddle-ocr")
-    tracker = ocr_worker.ProgressTracker(7, total_pages=8, percent=25, clock=FakeClock())
+    tracker = runtime.ProgressTracker(7, total_pages=8, percent=25, clock=FakeClock())
     for page in range(1, 9):
         tracker.page_done(page)
 
@@ -45,7 +45,7 @@ def test_logs_each_milestone_once(caplog):
 def test_elapsed_and_eta_use_running_average(caplog):
     caplog.set_level(logging.INFO, logger="paperless-paddle-ocr")
     clock = FakeClock()
-    tracker = ocr_worker.ProgressTracker(1, total_pages=8, percent=50, clock=clock)
+    tracker = runtime.ProgressTracker(1, total_pages=8, percent=50, clock=clock)
     for page in range(1, 5):
         clock.now += 10
         tracker.page_done(page)
@@ -55,7 +55,7 @@ def test_elapsed_and_eta_use_running_average(caplog):
 
 def test_crossing_several_milestones_logs_one_line(caplog):
     caplog.set_level(logging.INFO, logger="paperless-paddle-ocr")
-    tracker = ocr_worker.ProgressTracker(1, total_pages=3, percent=25, clock=FakeClock())
+    tracker = runtime.ProgressTracker(1, total_pages=3, percent=25, clock=FakeClock())
     for page in range(1, 4):
         tracker.page_done(page)
 
@@ -66,7 +66,7 @@ def test_crossing_several_milestones_logs_one_line(caplog):
 @pytest.mark.parametrize(("percent", "pages"), [(0, 100), (-10, 100), (25, 1), (25, 0)])
 def test_disabled_cases_log_nothing(caplog, percent, pages):
     caplog.set_level(logging.INFO, logger="paperless-paddle-ocr")
-    tracker = ocr_worker.ProgressTracker(1, total_pages=pages, percent=percent, clock=FakeClock())
+    tracker = runtime.ProgressTracker(1, total_pages=pages, percent=percent, clock=FakeClock())
     assert not tracker.enabled
     for page in range(1, pages + 1):
         tracker.page_done(page)
@@ -75,7 +75,7 @@ def test_disabled_cases_log_nothing(caplog, percent, pages):
 
 def test_percent_above_100_is_clamped(caplog):
     caplog.set_level(logging.INFO, logger="paperless-paddle-ocr")
-    tracker = ocr_worker.ProgressTracker(1, total_pages=4, percent=250, clock=FakeClock())
+    tracker = runtime.ProgressTracker(1, total_pages=4, percent=250, clock=FakeClock())
     for page in range(1, 5):
         tracker.page_done(page)
     assert len(_progress_lines(caplog)) == 1
@@ -83,22 +83,22 @@ def test_percent_above_100_is_clamped(caplog):
 
 def _stub_pdf_pipeline(monkeypatch, pages: int) -> None:
     """Replace rendering and OCR so extract_text runs without paddle/pymupdf."""
-    monkeypatch.setattr(ocr_worker, "get_ocr_engine", lambda *_args: None)
-    monkeypatch.setattr(ocr_worker, "pdf_page_count", lambda _b, *_args: pages)
+    monkeypatch.setattr(paddle_engine, "get_ocr_engine", lambda *_args: None)
+    monkeypatch.setattr(imaging, "pdf_page_count", lambda _b, *_args: pages)
     monkeypatch.setattr(
-        ocr_worker,
+        imaging,
         "iter_pdf_page_images",
         lambda _b, _dpi, *_args, **_kwargs: ((n, MagicMock()) for n in range(1, pages + 1)),
     )
-    monkeypatch.setattr(ocr_worker, "ocr_image", lambda _ocr, _img: ("text", 0.9))
+    monkeypatch.setattr(paddle_engine, "ocr_image", lambda _ocr, _img: ("text", 0.9))
 
 
 def test_extract_text_logs_progress_with_doc_id(monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="paperless-paddle-ocr")
-    monkeypatch.setattr(ocr_worker.Config, "OCR_PROGRESS_PERCENT", 50)
+    monkeypatch.setattr(configuration.Config, "OCR_PROGRESS_PERCENT", 50)
     _stub_pdf_pipeline(monkeypatch, pages=4)
 
-    result = ocr_worker.extract_text(b"%PDF", "application/pdf", doc_id=42)
+    result = recognition.extract_text(b"%PDF", "application/pdf", doc_id=42)
 
     assert result == "text\n\ntext\n\ntext\n\ntext"
     lines = _progress_lines(caplog)
@@ -108,10 +108,10 @@ def test_extract_text_logs_progress_with_doc_id(monkeypatch, caplog):
 
 def test_extract_text_progress_disabled(monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="paperless-paddle-ocr")
-    monkeypatch.setattr(ocr_worker.Config, "OCR_PROGRESS_PERCENT", 0)
+    monkeypatch.setattr(configuration.Config, "OCR_PROGRESS_PERCENT", 0)
     _stub_pdf_pipeline(monkeypatch, pages=10)
 
-    ocr_worker.extract_text(b"%PDF", "application/pdf", doc_id=42)
+    recognition.extract_text(b"%PDF", "application/pdf", doc_id=42)
 
     assert _progress_lines(caplog) == []
 
@@ -119,8 +119,8 @@ def test_extract_text_progress_disabled(monkeypatch, caplog):
 def test_extract_text_beats_heartbeat_per_page(monkeypatch):
     _stub_pdf_pipeline(monkeypatch, pages=5)
     heartbeat = MagicMock()
-    monkeypatch.setattr(ocr_worker, "HEARTBEAT", heartbeat)
+    monkeypatch.setattr(runtime, "HEARTBEAT", heartbeat)
 
-    ocr_worker.extract_text(b"%PDF", "application/pdf", doc_id=1)
+    recognition.extract_text(b"%PDF", "application/pdf", doc_id=1)
 
     assert heartbeat.beat.call_count == 5

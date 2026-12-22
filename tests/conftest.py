@@ -65,16 +65,16 @@ if "pymupdf" not in sys.modules:
 def _clear_ocr_results_cache():
     """Wipe the on-disk OCR results cache so tests don't leak cached text
     between each other (e.g. two tests using the same doc id/checksum)."""
-    import ocr_worker
+    from worker import configuration
 
     def wipe():
-        shutil.rmtree(ocr_worker.OCR_RESULTS_CACHE_DIR, ignore_errors=True)
+        shutil.rmtree(configuration.OCR_RESULTS_CACHE_DIR, ignore_errors=True)
         # AI outage-note markers live next to results/ and outlast a process.
-        for marker in ocr_worker.Config.OCR_CACHE_DIR.glob("ai-outage-noted*"):
+        for marker in configuration.Config.OCR_CACHE_DIR.glob("ai-outage-noted*"):
             marker.unlink(missing_ok=True)
 
     wipe()
-    ocr_worker.OCR_RESULTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    configuration.OCR_RESULTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     yield
     wipe()
 
@@ -83,31 +83,33 @@ def _clear_ocr_results_cache():
 def _whole_list_tag_writes(monkeypatch):
     """Most tests assert on the single PATCH body of the whole-list write mode.
     Atomic bulk_edit writes (the default) are tested in test_atomic_tags.py."""
-    import ocr_worker
+    from worker import configuration, paperless_api
 
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_ATOMIC_TAGS", False)
-    monkeypatch.setattr(ocr_worker, "_BULK_EDIT_UNAVAILABLE", False)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_ATOMIC_TAGS", False)
+    monkeypatch.setattr(paperless_api, "_BULK_EDIT_UNAVAILABLE", False)
 
 
 @pytest.fixture(autouse=True)
 def _unconfirmed_patches(monkeypatch):
     """Most fakes answer a PATCH with an empty body, which the real worker
     rejects. That check is tested in test_boundaries_3.py."""
-    import ocr_worker
+    from worker import paperless_api
 
     monkeypatch.setattr(
-        ocr_worker, "_patch_document", lambda url, _doc_id, body: ocr_worker.SESSION.patch(url, json=body)
+        paperless_api,
+        "_patch_document",
+        lambda url, _doc_id, body: paperless_api.SESSION.patch(url, json=body),
     )
 
 
 @pytest.fixture(autouse=True)
 def _fresh_process_state(monkeypatch):
     """main() moves the temp dir and locks the cache; runs collect stats."""
-    import ocr_worker
+    from worker import runtime, startup
 
     monkeypatch.setattr(tempfile, "tempdir", tempfile.tempdir)
-    monkeypatch.setattr(ocr_worker, "_cache_lock_fh", None)
-    monkeypatch.setattr(ocr_worker, "RUN_STATS", ocr_worker.RunStats())
+    monkeypatch.setattr(startup, "_cache_lock_fh", None)
+    monkeypatch.setattr(runtime, "RUN_STATS", runtime.RunStats())
 
 
 @pytest.fixture(autouse=True)
@@ -116,14 +118,14 @@ def _reset_shutdown_state():
     shutdown; restore the handlers and clear the flags after every test."""
     import signal
 
-    import ocr_worker
+    from worker import http_api, runtime
 
     saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
     yield
     for sig, handler in saved.items():
         signal.signal(sig, handler)
-    ocr_worker.SHUTDOWN.clear()
-    ocr_worker.WAKE.wait(0)
+    runtime.SHUTDOWN.clear()
+    http_api.WAKE.wait(0)
 
 
 @pytest.fixture
@@ -140,29 +142,29 @@ def listed_tags_are_current(monkeypatch):
     not in it are reported as deleted (DocumentGoneError). Tags written by a
     successful update_document() call are recorded in it too.
     """
-    import ocr_worker
+    from worker import paperless_api, pipeline
 
     current: dict[int, list[int]] = {}
-    real_process_document = ocr_worker.process_document
+    real_process_document = pipeline.process_document
 
     def process_document(doc):
         if doc.get("id"):
-            current[doc["id"]] = ocr_worker.get_tag_ids_from_doc(doc)
+            current[doc["id"]] = paperless_api.get_tag_ids_from_doc(doc)
         return real_process_document(doc)
 
     def fetch_document_tags(doc_id):
         if doc_id not in current:
-            raise ocr_worker.DocumentGoneError(doc_id)
+            raise paperless_api.DocumentGoneError(doc_id)
         return list(current[doc_id])
 
-    real_update_document = ocr_worker.update_document
+    real_update_document = paperless_api.update_document
 
     def update_document(doc_id, *args, **kwargs):
         written = real_update_document(doc_id, *args, **kwargs)
         current[doc_id] = list(written)
         return written
 
-    monkeypatch.setattr(ocr_worker, "process_document", process_document)
-    monkeypatch.setattr(ocr_worker, "fetch_document_tags", fetch_document_tags)
-    monkeypatch.setattr(ocr_worker, "update_document", update_document)
+    monkeypatch.setattr(pipeline, "process_document", process_document)
+    monkeypatch.setattr(paperless_api, "fetch_document_tags", fetch_document_tags)
+    monkeypatch.setattr(paperless_api, "update_document", update_document)
     return current

@@ -17,7 +17,7 @@ pip install -r requirements-dev.txt
 ```bash
 ruff check .          # lint
 ruff format --check . # formatting
-mypy ocr_worker.py vision_llm.py  # type check
+mypy ocr_worker.py vision_llm.py worker  # type check
 pytest                # unit tests
 ```
 

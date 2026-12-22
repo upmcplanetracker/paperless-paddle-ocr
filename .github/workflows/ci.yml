@@ -34,7 +34,7 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: ruff check .
       - run: ruff format --check .
-      - run: mypy ocr_worker.py vision_llm.py
+      - run: mypy ocr_worker.py vision_llm.py worker
       - run: pytest
 
   changes:

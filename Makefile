@@ -25,7 +25,7 @@ format:
 	ruff format .
 
 typecheck:
-	mypy ocr_worker.py vision_llm.py
+	mypy ocr_worker.py vision_llm.py worker
 
 test:
 	pytest -v

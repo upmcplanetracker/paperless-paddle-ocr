@@ -5,6 +5,7 @@ worker used to lose text, drain its queue or redo finished OCR.
 
 from __future__ import annotations
 
+import fcntl
 import http.server
 import json
 import logging
@@ -20,9 +21,23 @@ from PIL import Image
 
 import ocr_worker
 import vision_llm
+from worker import (
+    configuration,
+    http_api,
+    imaging,
+    ocr_cache,
+    paddle_engine,
+    paperless_api,
+    pipeline,
+    recognition,
+    runtime,
+    startup,
+    vision,
+    worker_status,
+)
 
 # conftest swaps in an unchecked version for the other test files.
-REAL_PATCH_DOCUMENT = ocr_worker._patch_document
+REAL_PATCH_DOCUMENT = paperless_api._patch_document
 
 INPUT, PROCESSING, PROCESSED, ERROR = 7, 11, 10, 30
 TAG_IDS = {
@@ -55,7 +70,7 @@ HTML = requests.exceptions.JSONDecodeError("not JSON", "<html>", 0)
 
 @pytest.fixture
 def tags(monkeypatch):
-    cfg = ocr_worker.Config
+    cfg = configuration.Config
     for name, value in {
         "PAPERLESS_DRY_RUN": False,
         "PAPERLESS_INPUT_TAG": "to_ocr",
@@ -67,13 +82,15 @@ def tags(monkeypatch):
         "PAPERLESS_DELAY_SECONDS": 0,
     }.items():
         monkeypatch.setattr(cfg, name, value)
-    monkeypatch.setattr(ocr_worker, "get_or_create_tag_id", lambda name: TAG_IDS.get(name) if name else None)
+    monkeypatch.setattr(
+        paperless_api, "get_or_create_tag_id", lambda name: TAG_IDS.get(name) if name else None
+    )
 
 
 @pytest.fixture
 def ledger(monkeypatch, tmp_path):
-    monkeypatch.setattr(ocr_worker, "RECOVERY_LEDGER_PATH", tmp_path / "recoveries.json")
-    return ocr_worker.RECOVERY_LEDGER_PATH
+    monkeypatch.setattr(configuration, "RECOVERY_LEDGER_PATH", tmp_path / "recoveries.json")
+    return configuration.RECOVERY_LEDGER_PATH
 
 
 @pytest.fixture
@@ -91,10 +108,10 @@ def paperless(monkeypatch, tags, ledger):
         state["content"] = json.get("content", state["content"])
         return _response({"id": 1})
 
-    monkeypatch.setattr(ocr_worker, "_patch_document", REAL_PATCH_DOCUMENT)
+    monkeypatch.setattr(paperless_api, "_patch_document", REAL_PATCH_DOCUMENT)
     state["get"], state["patch"] = MagicMock(side_effect=get), MagicMock(side_effect=patch)
-    monkeypatch.setattr(ocr_worker.SESSION, "get", state["get"])
-    monkeypatch.setattr(ocr_worker.SESSION, "patch", state["patch"])
+    monkeypatch.setattr(paperless_api.SESSION, "get", state["get"])
+    monkeypatch.setattr(paperless_api.SESSION, "patch", state["patch"])
     return state
 
 
@@ -102,7 +119,7 @@ DOC = {"id": 1, "title": "x", "tags": [INPUT]}
 
 
 def _cached_files():
-    return sorted(p.name for p in ocr_worker.OCR_RESULTS_CACHE_DIR.iterdir())
+    return sorted(p.name for p in configuration.OCR_RESULTS_CACHE_DIR.iterdir())
 
 
 # --- writes that looked saved ---------------------------------------------------
@@ -143,16 +160,16 @@ def redirecting_server():
 def test_redirected_write_is_an_error_not_a_success(redirecting_server, method, status):
     """requests drops the body on these; the 200 that follows confirmed nothing."""
     url, seen = redirecting_server
-    session = ocr_worker.TimeoutSession(5)
+    session = paperless_api.TimeoutSession(5)
     session.trust_env = False
-    with pytest.raises(ocr_worker.UnexpectedResponseError, match="PAPERLESS_BASE_URL"):
+    with pytest.raises(runtime.UnexpectedResponseError, match="PAPERLESS_BASE_URL"):
         session.request(method, f"{url}/r{status}", json={"content": "text"})
     assert [path for _, path, _ in seen] == [f"/r{status}"]
 
 
 def test_redirects_that_keep_the_body_and_reads_are_followed(redirecting_server):
     url, seen = redirecting_server
-    session = ocr_worker.TimeoutSession(5)
+    session = paperless_api.TimeoutSession(5)
     session.trust_env = False
     assert session.patch(f"{url}/r308", json={"content": "text"}).ok  # Caddy's http -> https
     assert seen[-1] == ("PATCH", "/final", b'{"content": "text"}')
@@ -161,25 +178,25 @@ def test_redirects_that_keep_the_body_and_reads_are_followed(redirecting_server)
 
 @pytest.mark.parametrize("answer", [HTML, {}, {"id": 2}, ["x"]])
 def test_unconfirmed_content_update_keeps_the_cached_text(monkeypatch, paperless, answer):
-    monkeypatch.setattr(ocr_worker, "extract_text", lambda *_a, **_k: "hours of OCR")
+    monkeypatch.setattr(recognition, "extract_text", lambda *_a, **_k: "hours of OCR")
     claim = paperless["patch"].side_effect
 
     def patch(url, json=None, **k):
         return _response(answer) if "content" in json else claim(url, json=json, **k)
 
     paperless["patch"].side_effect = patch
-    ocr_worker.process_document(dict(DOC))
+    pipeline.process_document(dict(DOC))
 
     assert [n for n in _cached_files() if n.endswith(".txt")]
     assert paperless["tags"] == [INPUT]  # still queued, claim released
-    assert ocr_worker.RUN_STATS.docs_retry == 1
+    assert runtime.RUN_STATS.docs_retry == 1
 
 
 def test_unconfirmed_bulk_edit_is_an_error(monkeypatch, paperless):
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_ATOMIC_TAGS", True)
-    monkeypatch.setattr(ocr_worker.SESSION, "post", MagicMock(return_value=_response(HTML)))
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_ATOMIC_TAGS", True)
+    monkeypatch.setattr(paperless_api.SESSION, "post", MagicMock(return_value=_response(HTML)))
     with pytest.raises(requests.RequestException):
-        ocr_worker.update_document(1, add=["paddle_processing"])
+        paperless_api.update_document(1, add=["paddle_processing"])
 
 
 # --- 404s that aren't paperless' --------------------------------------------------
@@ -192,23 +209,23 @@ def test_proxy_404_does_not_discard_finished_ocr(monkeypatch, paperless):
         paperless["get"].side_effect = lambda *_a, **_k: _response(HTML, 404)
         return "hours of OCR"
 
-    monkeypatch.setattr(ocr_worker, "extract_text", ocr)
-    ocr_worker.process_document(dict(DOC))
+    monkeypatch.setattr(recognition, "extract_text", ocr)
+    pipeline.process_document(dict(DOC))
     assert [n for n in _cached_files() if n.endswith(".txt")]
 
 
 def test_paperless_404_still_means_deleted(paperless):
     paperless["get"].side_effect = lambda *_a, **_k: _response(DRF_404, 404)
-    with pytest.raises(ocr_worker.DocumentGoneError):
-        ocr_worker.fetch_document_tags(1)
+    with pytest.raises(paperless_api.DocumentGoneError):
+        paperless_api.fetch_document_tags(1)
 
 
 def test_proxy_404_does_not_switch_off_atomic_tags(monkeypatch, paperless):
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_ATOMIC_TAGS", True)
-    monkeypatch.setattr(ocr_worker.SESSION, "post", MagicMock(return_value=_response(HTML, 404)))
-    with pytest.raises(ocr_worker.UnexpectedResponseError):
-        ocr_worker.update_document(1, add=["paddle_processing"])
-    assert ocr_worker._BULK_EDIT_UNAVAILABLE is False
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_ATOMIC_TAGS", True)
+    monkeypatch.setattr(paperless_api.SESSION, "post", MagicMock(return_value=_response(HTML, 404)))
+    with pytest.raises(runtime.UnexpectedResponseError):
+        paperless_api.update_document(1, add=["paddle_processing"])
+    assert paperless_api._BULK_EDIT_UNAVAILABLE is False
 
 
 def test_list_that_shrinks_between_pages_ends_normally(monkeypatch):
@@ -216,8 +233,8 @@ def test_list_that_shrinks_between_pages_ends_normally(monkeypatch):
         _response({"results": [{"id": 1}], "next": "p2"}),
         _response({"detail": "Invalid page."}, 404),
     ]
-    monkeypatch.setattr(ocr_worker.SESSION, "get", MagicMock(side_effect=pages))
-    assert [d["id"] for d in ocr_worker._paginate_documents({})] == [1]
+    monkeypatch.setattr(paperless_api.SESSION, "get", MagicMock(side_effect=pages))
+    assert [d["id"] for d in paperless_api._paginate_documents({})] == [1]
 
 
 # --- downloads ----------------------------------------------------------------------
@@ -246,54 +263,54 @@ def _serve(paperless, content, headers, metadata):
 )
 def test_short_download_without_framing_is_not_ocrd(monkeypatch, paperless, size, metadata, ocrd):
     extract = MagicMock(return_value="text")
-    monkeypatch.setattr(ocr_worker, "extract_text", extract)
+    monkeypatch.setattr(recognition, "extract_text", extract)
     metadata = metadata or _response({"has_archive_version": True, "archive_size": size, "original_size": 1})
     _serve(paperless, PDF, {}, metadata)
-    ocr_worker.process_document(dict(DOC))
+    pipeline.process_document(dict(DOC))
     assert extract.called is ocrd
     assert paperless["tags"] == ([PROCESSED] if ocrd else [INPUT])
 
 
 def test_framed_download_makes_no_metadata_call(monkeypatch, paperless):
-    monkeypatch.setattr(ocr_worker, "extract_text", lambda *_a, **_k: "text")
-    ocr_worker.process_document(dict(DOC))
+    monkeypatch.setattr(recognition, "extract_text", lambda *_a, **_k: "text")
+    pipeline.process_document(dict(DOC))
     assert not [c for c in paperless["get"].call_args_list if "metadata" in c.args[0]]
 
 
 def test_pdf_without_pages_fails_instead_of_finishing_as_blank(monkeypatch, paperless):
-    monkeypatch.setattr(ocr_worker, "pdf_page_count", lambda *_a: 0)
-    ocr_worker.process_document(dict(DOC))
+    monkeypatch.setattr(imaging, "pdf_page_count", lambda *_a: 0)
+    pipeline.process_document(dict(DOC))
     assert paperless["tags"] == [ERROR]
 
 
 @pytest.mark.parametrize("magic", [b"II+\x00", b"MM\x00+"])
 def test_bigtiff_is_recognised(magic):
-    assert ocr_worker.sniff_mime_type(magic + b"\x08\x00" * 20) == "image/tiff"
+    assert imaging.sniff_mime_type(magic + b"\x08\x00" * 20) == "image/tiff"
 
 
 # --- text that can't be stored ----------------------------------------------------------
 
 
 def test_lone_surrogate_is_replaced_before_checkpoint_and_cache(tmp_path):
-    checkpoint = ocr_worker.PageCheckpoint(tmp_path / "1-k.pages", 1)
+    checkpoint = ocr_cache.PageCheckpoint(tmp_path / "1-k.pages", 1)
     pages = [(1, Image.new("RGB", (4, 4))), (2, Image.new("RGB", (4, 4)))]
     recognize = MagicMock(return_value=("bad \ud83d\x00 text", None))
     recognize.progress_detail = None
-    parts = ocr_worker._ocr_pages(None, pages, 2, 1, on_page=checkpoint.append, recognize=recognize)
+    parts = recognition._ocr_pages(None, pages, 2, 1, on_page=checkpoint.append, recognize=recognize)
     assert parts == ["bad \ufffd text"] * 2
     assert checkpoint.load() == parts
 
 
 def test_single_page_with_a_surrogate_finishes(monkeypatch, paperless):
-    monkeypatch.setattr(ocr_worker, "extract_text", lambda *_a, **_k: "caf\ud800 ok")
-    ocr_worker.process_document(dict(DOC))
+    monkeypatch.setattr(recognition, "extract_text", lambda *_a, **_k: "caf\ud800 ok")
+    pipeline.process_document(dict(DOC))
     assert paperless["content"] == "caf\ufffd ok"
     assert paperless["tags"] == [PROCESSED]
 
 
 def test_failed_encode_leaves_no_temp_file(tmp_path):
     with pytest.raises(UnicodeEncodeError):
-        ocr_worker._atomic_write_text(tmp_path / "f", "\ud800")
+        ocr_cache._atomic_write_text(tmp_path / "f", "\ud800")
     assert list(tmp_path.iterdir()) == []
 
 
@@ -303,7 +320,7 @@ def test_failed_encode_leaves_no_temp_file(tmp_path):
 def _engine(monkeypatch, works):
     """PaddleOCR engines that fail or work per build; returns the build log."""
     builds = []
-    ocr_worker._OCR_ENGINES.clear()
+    paddle_engine._OCR_ENGINES.clear()
 
     class Engine:
         def __init__(self, **_k):
@@ -315,18 +332,18 @@ def _engine(monkeypatch, works):
                 raise RuntimeError("CL_OUT_OF_RESOURCES")
             return []
 
-    monkeypatch.setattr(ocr_worker, "PaddleOCR", Engine)
-    monkeypatch.setattr(ocr_worker, "extract_text", MagicMock(side_effect=RuntimeError("inference failed")))
+    monkeypatch.setattr(paddle_engine, "PaddleOCR", Engine)
+    monkeypatch.setattr(recognition, "extract_text", MagicMock(side_effect=RuntimeError("inference failed")))
     return builds
 
 
 def test_dead_ocr_runtime_keeps_the_queue(monkeypatch, paperless, request):
-    request.addfinalizer(ocr_worker._OCR_ENGINES.clear)
+    request.addfinalizer(paddle_engine._OCR_ENGINES.clear)
     _engine(monkeypatch, [False])
-    with pytest.raises(ocr_worker.OCREngineUnavailableError, match="stopped working"):
-        ocr_worker.process_document(dict(DOC))
+    with pytest.raises(runtime.OCREngineUnavailableError, match="stopped working"):
+        pipeline.process_document(dict(DOC))
     assert paperless["tags"] == [INPUT]
-    assert ocr_worker._OCR_ENGINES == {}  # rebuilt on the next run
+    assert paddle_engine._OCR_ENGINES == {}  # rebuilt on the next run
 
 
 @pytest.mark.parametrize("works,builds", [([True], 1), ([False, True], 2)])
@@ -334,9 +351,9 @@ def test_document_is_error_tagged_when_the_engine_works_or_recovers(
     monkeypatch, paperless, request, works, builds
 ):
     """Otherwise one document that breaks the GPU context would block the queue forever."""
-    request.addfinalizer(ocr_worker._OCR_ENGINES.clear)
+    request.addfinalizer(paddle_engine._OCR_ENGINES.clear)
     built = _engine(monkeypatch, works)
-    ocr_worker.process_document(dict(DOC))
+    pipeline.process_document(dict(DOC))
     assert paperless["tags"] == [ERROR]
     assert len(built) == builds
 
@@ -353,13 +370,13 @@ def test_document_is_error_tagged_when_the_engine_works_or_recovers(
 def test_llm_timeout_blames_the_page_only_if_the_server_answers(monkeypatch, probe, held):
     client = MagicMock()
     client.probe.side_effect = probe
-    monkeypatch.setattr(ocr_worker, "get_ai_client", lambda _m=None: client)
+    monkeypatch.setattr(vision, "get_ai_client", lambda _m=None: client)
     timeout = vision_llm.LLMTimeoutError("no answer in 120s")
     if held:
         with pytest.raises(vision_llm.LLMUnavailableError):
-            ocr_worker.confirm_llm_answers(1, None, timeout)
+            vision.confirm_llm_answers(1, None, timeout)
     else:
-        ocr_worker.confirm_llm_answers(1, None, timeout)
+        vision.confirm_llm_answers(1, None, timeout)
 
 
 def test_claim_that_timed_out_is_released_and_not_counted(monkeypatch, paperless, ledger):
@@ -376,8 +393,8 @@ def test_claim_that_timed_out_is_released_and_not_counted(monkeypatch, paperless
 
     paperless["patch"].side_effect = patch
     extract = MagicMock()
-    monkeypatch.setattr(ocr_worker, "extract_text", extract)
-    ocr_worker.process_document(dict(DOC))
+    monkeypatch.setattr(recognition, "extract_text", extract)
+    pipeline.process_document(dict(DOC))
     extract.assert_not_called()
     assert paperless["tags"] == [INPUT]
     assert not ledger.exists()
@@ -387,7 +404,7 @@ def test_claim_that_timed_out_is_released_and_not_counted(monkeypatch, paperless
 
 
 def _old_file(name):
-    path = ocr_worker.OCR_RESULTS_CACHE_DIR / name
+    path = configuration.OCR_RESULTS_CACHE_DIR / name
     path.write_text("finished OCR")
     os.utime(path, (time.time() - 90 * 86400,) * 2)
     return path
@@ -395,23 +412,23 @@ def _old_file(name):
 
 def test_old_results_survive_startup_and_queued_documents(monkeypatch):
     """A worker off for 90 days deleted finished OCR just before using it."""
-    for name in (
-        "acquire_singleton_lock",
-        "acquire_cache_lock",
-        "wait_for_paperless",
-        "start_health_server",
-        "ensure_model_tags_exist",
+    for module, name in (
+        (startup, "acquire_singleton_lock"),
+        (startup, "acquire_cache_lock"),
+        (paperless_api, "wait_for_paperless"),
+        (http_api, "start_health_server"),
+        (startup, "ensure_model_tags_exist"),
     ):
-        monkeypatch.setattr(ocr_worker, name, lambda: None)
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_RUN_MODE", "oneshot")
+        monkeypatch.setattr(module, name, lambda: None)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_RUN_MODE", "oneshot")
     mine, queued, gone = _old_file("1-a.txt"), _old_file("12-a.txt"), _old_file("120-a.txt")
 
     def run_once():
         assert mine.exists() and queued.exists() and gone.exists()
-        ocr_worker.RUN_STATS.retry_later(1)
-        ocr_worker.RUN_STATS.hold(12)
+        runtime.RUN_STATS.retry_later(1)
+        runtime.RUN_STATS.hold(12)
 
-    monkeypatch.setattr(ocr_worker, "run_once", run_once)
+    monkeypatch.setattr(pipeline, "run_once", run_once)
     ocr_worker.main()
     assert mine.exists() and queued.exists()
     assert not gone.exists()
@@ -419,9 +436,9 @@ def test_old_results_survive_startup_and_queued_documents(monkeypatch):
 
 def test_temp_files_live_on_the_cache_volume_and_leftovers_go(monkeypatch, tmp_path):
     """PaddleX moves a model from the temp dir into the cache; only a rename is atomic."""
-    monkeypatch.setattr(ocr_worker.Config, "OCR_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(configuration.Config, "OCR_CACHE_DIR", tmp_path)
     (tmp_path / "tmp" / "half-a-model").mkdir(parents=True)
-    ocr_worker.use_cache_tmpdir()
+    startup.use_cache_tmpdir()
     with tempfile.TemporaryDirectory() as td:
         assert os.path.dirname(td) == str(tmp_path / "tmp")
         assert os.stat(td).st_dev == os.stat(tmp_path).st_dev
@@ -431,18 +448,18 @@ def test_temp_files_live_on_the_cache_volume_and_leftovers_go(monkeypatch, tmp_p
 def test_second_worker_on_the_same_cache_refuses_to_start(monkeypatch, tmp_path):
     import fcntl
 
-    monkeypatch.setattr(ocr_worker.Config, "OCR_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(configuration.Config, "OCR_CACHE_DIR", tmp_path)
     with open(tmp_path / ".worker.lock", "a+") as other:
         fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pytest.raises(SystemExit):
-            ocr_worker.acquire_cache_lock()
-    ocr_worker.acquire_cache_lock()
+            startup.acquire_cache_lock()
+    startup.acquire_cache_lock()
 
 
 def test_cache_without_flock_support_only_warns(monkeypatch, tmp_path, caplog):
-    monkeypatch.setattr(ocr_worker.Config, "OCR_CACHE_DIR", tmp_path)
-    monkeypatch.setattr(ocr_worker.fcntl, "flock", MagicMock(side_effect=OSError(95, "not supported")))
-    ocr_worker.acquire_cache_lock()
+    monkeypatch.setattr(configuration.Config, "OCR_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(fcntl, "flock", MagicMock(side_effect=OSError(95, "not supported")))
+    startup.acquire_cache_lock()
     assert "won't be noticed" in caplog.text
 
 
@@ -451,39 +468,39 @@ def test_unreadable_ledger_is_not_overwritten(monkeypatch, ledger):
     path_type = type(ledger)
     with monkeypatch.context() as m:
         m.setattr(path_type, "read_text", MagicMock(side_effect=OSError(5, "I/O error")))
-        ocr_worker._note_released_claim(9)
+        ocr_cache._note_released_claim(9)
     assert json.loads(ledger.read_text()) == {"5": 2}
 
 
 def test_cache_key_follows_render_settings_but_defaults_keep_old_keys(monkeypatch):
-    cfg = ocr_worker.Config
-    assert ocr_worker._render_signature(False) == ocr_worker._render_signature(True) == ""
+    cfg = configuration.Config
+    assert ocr_cache._render_signature(False) == ocr_cache._render_signature(True) == ""
     monkeypatch.setattr(cfg, "OCR_DPI", 300)
     monkeypatch.setattr(cfg, "OCR_DOC_UNWARPING", False)
     monkeypatch.setattr(cfg, "AI_OCR_DPI", 200)
-    assert ocr_worker._render_signature(False) == "dpi:300|no-unwarping"
-    assert ocr_worker._render_signature(True) == "dpi:200"
+    assert ocr_cache._render_signature(False) == "dpi:300|no-unwarping"
+    assert ocr_cache._render_signature(True) == "dpi:200"
 
 
 # --- work nobody came back for -------------------------------------------------------------
 
 
 def test_webhook_only_worker_retries_what_a_run_left_queued(monkeypatch):
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_INTERVAL_SECONDS", 0)
     assert ocr_worker.next_wait_timeout() is None
     assert ocr_worker.next_wait_timeout(retry=True) == ocr_worker.WEBHOOK_ONLY_RETRY_SECONDS
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_INTERVAL_SECONDS", 60)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_INTERVAL_SECONDS", 60)
     assert ocr_worker.next_wait_timeout(retry=True) == 60
 
 
 def test_documents_left_queued_show_in_status_and_summary(caplog):
     caplog.set_level(logging.INFO, logger="paperless-paddle-ocr")
-    stats = ocr_worker.RunStats()
+    stats = runtime.RunStats()
     stats.retry_later(1)
     stats.retry_later(1)
-    status = ocr_worker.WorkerStatus()
+    status = worker_status.WorkerStatus()
     status.end_run(stats, ok=True)
-    ocr_worker.log_run_summary(stats)
+    worker_status.log_run_summary(stats)
     assert status.last_run["retry"] == 1
     assert "1 left queued after an error" in caplog.text
 
@@ -492,31 +509,31 @@ def test_documents_left_queued_show_in_status_and_summary(caplog):
 
 
 def test_dry_run_creates_no_tags_and_lists_nothing_for_a_missing_input_tag(monkeypatch):
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DRY_RUN", True)
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_INPUT_TAG", "to_ocr")
-    ocr_worker._TAG_ID_CACHE.clear()
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_DRY_RUN", True)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_INPUT_TAG", "to_ocr")
+    paperless_api._TAG_ID_CACHE.clear()
     get = MagicMock(return_value=_response({"results": []}))
     post = MagicMock()
-    monkeypatch.setattr(ocr_worker.SESSION, "get", get)
-    monkeypatch.setattr(ocr_worker.SESSION, "post", post)
-    assert ocr_worker.fetch_candidate_documents() == []
+    monkeypatch.setattr(paperless_api.SESSION, "get", get)
+    monkeypatch.setattr(paperless_api.SESSION, "post", post)
+    assert paperless_api.fetch_candidate_documents() == []
     post.assert_not_called()
     assert all(c.args[0].endswith("/api/tags/") for c in get.call_args_list)
 
 
 def test_unknown_log_level_is_a_config_error(monkeypatch):
-    monkeypatch.setattr(ocr_worker, "CONFIG_ERRORS", [])
+    monkeypatch.setattr(configuration, "CONFIG_ERRORS", [])
     monkeypatch.setenv("LOG_LEVEL", "verbose")
-    assert ocr_worker._env_log_level("LOG_LEVEL", "INFO") == "INFO"
-    assert "LOG_LEVEL" in ocr_worker.CONFIG_ERRORS[0]
+    assert configuration._env_log_level("LOG_LEVEL", "INFO") == "INFO"
+    assert "LOG_LEVEL" in configuration.CONFIG_ERRORS[0]
 
 
 def test_startup_timeout_names_the_last_problem(monkeypatch):
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_STARTUP_TIMEOUT", 0.05)
-    monkeypatch.setattr(ocr_worker, "_interruptible_sleep", lambda _s: time.sleep(0.1))
-    monkeypatch.setattr(ocr_worker.SESSION, "get", MagicMock(return_value=_response(HTML, 502)))
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_STARTUP_TIMEOUT", 0.05)
+    monkeypatch.setattr(runtime, "_interruptible_sleep", lambda _s: time.sleep(0.1))
+    monkeypatch.setattr(paperless_api.SESSION, "get", MagicMock(return_value=_response(HTML, 502)))
     with pytest.raises(RuntimeError, match="HTTP 502"):
-        ocr_worker.wait_for_paperless()
+        paperless_api.wait_for_paperless()
 
 
 # --- LLM answers ---------------------------------------------------------------------------

@@ -27,8 +27,11 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Skipped (embedded text) documents now log their resulting tags.
 
 ### Added
+- **PaddleOCR runs in its own process.** A page that hangs is stopped after `OCR_PAGE_TIMEOUT` (default 600s), and a crash or an out-of-memory kill costs that page instead of the worker.
+- **One bad page no longer fails a document.** Every failed page is tried twice; up to `OCR_MAX_FAILED_PAGES` (default 5) unreadable ones are marked in the text and the document gets `PAPERLESS_PARTIAL_TAG` (`ocr_partial`). Applies to PaddleOCR and AI OCR. `OCR_MAX_FAILED_PAGES=0` restores the old behaviour.
+- `partial` in `GET /status` and the run summary.
 - `retry` in `GET /status` and the run summary: documents an error left queued.
-- CI on pull requests: lint, format, types, tests and, when the image's inputs change, a build of both images.
+- CI on pull requests: lint, format, types, unit tests, the worker against a real paperless-ngx and, when the image's inputs change, a build of both images that OCRs a page in each.
 - **Embedded PDF text is reused.** Born-digital pages are no longer OCR'd; the check is per page. A document needing no OCR keeps its content and gets `ocr_skipped` (`PAPERLESS_SKIPPED_TAG`). Re-add the input tag to force OCR. **On by default**; `PAPERLESS_USE_EMBEDDED_TEXT=false` restores the old behaviour.
 - **Log heartbeat.** After `LOG_HEARTBEAT_SECONDS` (default 3600, `0` = off) with no log output, one line reports the document and page in progress, or the next scheduled check and the time until it. The daemon also logs the next check after every run.
 - **Multiple users.** `PAPERLESS_USERS` plus `PAPERLESS_API_TOKEN_<NAME>` lets one worker OCR for several paperless users in turn; `AI_OCR_API_KEY_<NAME>` gives a user their own LLM key. Tags stay shared (create once as admin). Unset = unchanged single-token behaviour.
@@ -128,6 +131,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
   The startup log now shows the resolved models on an `OCR MODELS` line.
 
 ### Changed
+- `ocr_worker.py` is split into the `worker/` package. The entry point and every setting stay the same.
 - A worker refuses to start on an `OCR_CACHE_DIR` that another worker is using. Workers for different paperless instances need separate cache volumes.
 - An unknown `LOG_LEVEL` is a configuration error instead of silently `INFO`.
 - **Breaking:** settings are validated at startup and every problem is

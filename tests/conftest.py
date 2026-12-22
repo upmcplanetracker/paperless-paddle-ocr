@@ -1,12 +1,12 @@
 """
 Shared pytest setup.
 
-ocr_worker.py imports `paddleocr` and `pymupdf`, and reads several
-environment variables, at *module import time*. To unit test the plumbing
+The worker imports `pymupdf`, and reads several environment variables, at
+*module import time*; PaddleOCR only runs in a child process. To unit test the plumbing
 logic (tag handling, config parsing, paperless API helpers) without
 installing the heavy paddlepaddle/paddleocr/pymupdf binary packages, this
-file installs fake stand-in modules and sets the required env vars before
-any test module gets to `import ocr_worker`.
+file installs fake stand-ins and sets the required env vars before
+any test module imports the worker.
 
 pytest always imports a directory's conftest.py before collecting test
 files in that directory, so the module-level code below runs first.
@@ -38,27 +38,38 @@ os.environ.setdefault("PAPERLESS_API_TOKEN", "test-token")
 # path isn't writable, so point it at a temp dir before ocr_worker imports.
 os.environ.setdefault("OCR_CACHE_DIR", str(Path(tempfile.gettempdir()) / "paddle_ocr_test_cache"))
 
+
 # --- Fake heavy dependencies -------------------------------------------
-if "paddleocr" not in sys.modules:
-    _fake_paddleocr = types.ModuleType("paddleocr")
+class _FakeEngine:
+    """Stand-in for ocr_process.OcrEngine; records init kwargs only."""
 
-    class _FakePaddleOCR:
-        """Stand-in for paddleocr.PaddleOCR; records init kwargs only."""
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
 
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
+    def predict(self, _image, timeout=None):  # pragma: no cover - not exercised
+        return []
 
-        def predict(self, _image):  # pragma: no cover - not exercised
-            return []
-
-    _fake_paddleocr.PaddleOCR = _FakePaddleOCR
-    sys.modules["paddleocr"] = _fake_paddleocr
 
 if "pymupdf" not in sys.modules:
     _fake_pymupdf = types.ModuleType("pymupdf")
     _fake_pymupdf.Matrix = lambda *a, **k: None
     _fake_pymupdf.open = lambda *a, **k: None
     sys.modules["pymupdf"] = _fake_pymupdf
+
+
+@pytest.fixture(autouse=True)
+def _no_ocr_process(monkeypatch):
+    """No test starts PaddleOCR's process unless it asks to (test_ocr_process.py)."""
+    from worker import ocr_process, paddle_engine
+
+    def refuse():
+        raise AssertionError("a unit test tried to start the OCR process")
+
+    monkeypatch.setattr(paddle_engine, "OcrEngine", _FakeEngine)
+    monkeypatch.setattr(paddle_engine, "PPOCRV6_LANGS", paddle_engine.CORE_PPOCRV6_LANGS)
+    monkeypatch.setattr(ocr_process.OCR_PROCESS, "ensure_started", refuse)
+    yield
+    ocr_process.OCR_PROCESS.stop()
 
 
 @pytest.fixture(autouse=True)
@@ -104,10 +115,9 @@ def _unconfirmed_patches(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _fresh_process_state(monkeypatch):
-    """main() moves the temp dir and locks the cache; runs collect stats."""
+    """main() locks the cache; runs collect stats."""
     from worker import runtime, startup
 
-    monkeypatch.setattr(tempfile, "tempdir", tempfile.tempdir)
     monkeypatch.setattr(startup, "_cache_lock_fh", None)
     monkeypatch.setattr(runtime, "RUN_STATS", runtime.RunStats())
 

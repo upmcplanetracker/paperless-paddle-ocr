@@ -10,7 +10,6 @@ import http.server
 import json
 import logging
 import os
-import tempfile
 import threading
 import time
 from unittest.mock import MagicMock
@@ -318,7 +317,7 @@ def test_failed_encode_leaves_no_temp_file(tmp_path):
 
 
 def _engine(monkeypatch, works):
-    """PaddleOCR engines that fail or work per build; returns the build log."""
+    """OCR engines that fail or work per build; returns the build log."""
     builds = []
     paddle_engine._OCR_ENGINES.clear()
 
@@ -327,13 +326,18 @@ def _engine(monkeypatch, works):
             self.ok = works[min(len(builds), len(works) - 1)]
             builds.append(self.ok)
 
-        def predict(self, _image):
+        def predict(self, image, timeout=None):
             if not self.ok:
                 raise RuntimeError("CL_OUT_OF_RESOURCES")
+            if image.shape[0] == 666:
+                raise RuntimeError("bad page")
             return []
 
-    monkeypatch.setattr(paddle_engine, "PaddleOCR", Engine)
-    monkeypatch.setattr(recognition, "extract_text", MagicMock(side_effect=RuntimeError("inference failed")))
+    monkeypatch.setattr(paddle_engine, "OcrEngine", Engine)
+    monkeypatch.setattr(imaging, "pdf_page_count", lambda *_a: 1)
+    monkeypatch.setattr(
+        imaging, "iter_pdf_page_images", lambda *_a, **_k: iter([(1, Image.new("RGB", (10, 666)))])
+    )
     return builds
 
 
@@ -434,14 +438,10 @@ def test_old_results_survive_startup_and_queued_documents(monkeypatch):
     assert not gone.exists()
 
 
-def test_temp_files_live_on_the_cache_volume_and_leftovers_go(monkeypatch, tmp_path):
-    """PaddleX moves a model from the temp dir into the cache; only a rename is atomic."""
-    monkeypatch.setattr(configuration.Config, "OCR_CACHE_DIR", tmp_path)
+def test_leftover_model_downloads_are_cleared(monkeypatch, tmp_path):
+    monkeypatch.setattr(configuration, "OCR_TMP_DIR", tmp_path / "tmp")
     (tmp_path / "tmp" / "half-a-model").mkdir(parents=True)
-    startup.use_cache_tmpdir()
-    with tempfile.TemporaryDirectory() as td:
-        assert os.path.dirname(td) == str(tmp_path / "tmp")
-        assert os.stat(td).st_dev == os.stat(tmp_path).st_dev
+    startup.clear_ocr_tmpdir()
     assert list((tmp_path / "tmp").iterdir()) == []
 
 

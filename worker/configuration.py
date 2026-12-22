@@ -129,6 +129,7 @@ class Config:
     PAPERLESS_OUTPUT_TAG = _env_str("PAPERLESS_OUTPUT_TAG") or None
     PAPERLESS_ERROR_TAG = _env_str("PAPERLESS_ERROR_TAG") or None
     PAPERLESS_TRUNCATED_TAG = _env_str("PAPERLESS_TRUNCATED_TAG") or None
+    PAPERLESS_PARTIAL_TAG = _env_str("PAPERLESS_PARTIAL_TAG", "ocr_partial")
     PAPERLESS_MAX_CONTENT_BYTES = _env_int("PAPERLESS_MAX_CONTENT_BYTES", 0)
     PAPERLESS_PROCESSING_TAG = _env_str("PAPERLESS_PROCESSING_TAG", "paddle_processing")
     PAPERLESS_PROCESSED_TAG = _processed_tag_name()
@@ -162,6 +163,8 @@ class Config:
     OCR_OPENVINO_DEVICE = _env_str("OCR_OPENVINO_DEVICE", "GPU").upper()
     OCR_ENABLE_MKLDNN = _env_bool("OCR_ENABLE_MKLDNN", False)
     OCR_THREADS = _env_int("OCR_THREADS", 4)
+    OCR_PAGE_TIMEOUT = _env_float("OCR_PAGE_TIMEOUT", 600)
+    OCR_MAX_FAILED_PAGES = _env_int("OCR_MAX_FAILED_PAGES", 5)
     OCR_DOC_ORIENTATION = _env_bool("OCR_DOC_ORIENTATION", True)
     OCR_DOC_UNWARPING = _env_bool("OCR_DOC_UNWARPING", True)
     OCR_PROGRESS_PERCENT = _env_int("OCR_PROGRESS_PERCENT", 25)
@@ -213,6 +216,10 @@ os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 # hours of OCR work — see docs/CONFIGURATION.md#troubleshooting. Per-page
 # checkpoints of a running OCR live here too, see PageCheckpoint.
 OCR_RESULTS_CACHE_DIR = Config.OCR_CACHE_DIR / "results"
+
+
+# Temp dir of the OCR process, see ocr_process.py and startup.clear_ocr_tmpdir().
+OCR_TMP_DIR = Config.OCR_CACHE_DIR / "tmp"
 
 
 def _prepare_cache_dirs() -> str | None:

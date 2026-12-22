@@ -46,6 +46,16 @@ updates:
       # once cp314/cp315 wheels exist on PyPI.
       - dependency-name: "python"
         versions: [">=3.14"]
+  # paperless-ngx and its broker for the integration tests.
+  - package-ecosystem: "docker-compose"
+    directory: "/tests/integration"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "America/New_York"
+    commit-message:
+      prefix: "deps(integration)"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

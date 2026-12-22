@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import itertools
 import os
 import shutil
 import sys
-import tempfile
 from urllib.parse import urlsplit
 
 import requests
 
 import vision_llm
-from worker import accounts, paddle_engine, paperless_api, tag_config, vision
+from worker import accounts, configuration, paddle_engine, paperless_api, tag_config, vision
 from worker.accounts import PaperlessUser
 from worker.configuration import Config
 from worker.http_api import TRIGGER_MODES
@@ -87,23 +87,11 @@ def acquire_cache_lock() -> None:
         logger.warning("Can't lock %s, so a second worker on this cache won't be noticed: %s", path, exc)
 
 
-def use_cache_tmpdir() -> None:
-    """Put temporary files on the cache volume, and clear what a killed worker left.
-
-    PaddleX downloads a model to the temp dir and moves it into the cache.
-    From /tmp, on another file system, that move is a file-by-file copy: a
-    container stopped halfway left an incomplete model directory, which
-    PaddleX trusts because it exists, so the engine never loaded again. On
-    one file system the move is a single rename. Call with the cache lock held.
-    """
-    tmp = Config.OCR_CACHE_DIR / "tmp"
-    try:
-        shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(mode=0o700, exist_ok=True)
-    except OSError as exc:
-        logger.warning("Can't use %s for temporary files: %s", tmp, exc)
-        return
-    tempfile.tempdir = str(tmp)
+def clear_ocr_tmpdir() -> None:
+    """Delete what an OCR process killed mid-download left. Call with the cache lock held."""
+    shutil.rmtree(configuration.OCR_TMP_DIR, ignore_errors=True)
+    with contextlib.suppress(OSError):  # the OCR process falls back to /tmp
+        configuration.OCR_TMP_DIR.mkdir(mode=0o700, exist_ok=True)
 
 
 def validate_trigger_config() -> str | None:
@@ -177,6 +165,8 @@ def validate_runtime_config() -> list[str]:
         ("PAPERLESS_DELAY_SECONDS", Config.PAPERLESS_DELAY_SECONDS, 0),
         ("PAPERLESS_STARTUP_TIMEOUT", Config.PAPERLESS_STARTUP_TIMEOUT, 0),
         ("PAPERLESS_MAX_CONTENT_BYTES", Config.PAPERLESS_MAX_CONTENT_BYTES, 0),
+        ("OCR_PAGE_TIMEOUT", Config.OCR_PAGE_TIMEOUT, 0),
+        ("OCR_MAX_FAILED_PAGES", Config.OCR_MAX_FAILED_PAGES, 0),
     ):
         if minimum is None and value <= 0:
             errors.append(f"{name} must be greater than 0 (got {value}).")
@@ -195,6 +185,7 @@ def validate_runtime_config() -> list[str]:
         "PAPERLESS_OUTPUT_TAG": Config.PAPERLESS_OUTPUT_TAG,
         "PAPERLESS_ERROR_TAG": Config.PAPERLESS_ERROR_TAG,
         "PAPERLESS_TRUNCATED_TAG": Config.PAPERLESS_TRUNCATED_TAG,
+        "PAPERLESS_PARTIAL_TAG": Config.PAPERLESS_PARTIAL_TAG,
         "PAPERLESS_PROCESSING_TAG": Config.PAPERLESS_PROCESSING_TAG,
         "PAPERLESS_PROCESSED_TAG": Config.PAPERLESS_PROCESSED_TAG,
         "PAPERLESS_SKIPPED_TAG": Config.PAPERLESS_SKIPPED_TAG,
@@ -268,6 +259,7 @@ def validate_ai_config() -> list[str]:
                 ("PAPERLESS_OUTPUT_TAG", Config.PAPERLESS_OUTPUT_TAG),
                 ("PAPERLESS_ERROR_TAG", Config.PAPERLESS_ERROR_TAG),
                 ("PAPERLESS_TRUNCATED_TAG", Config.PAPERLESS_TRUNCATED_TAG),
+                ("PAPERLESS_PARTIAL_TAG", Config.PAPERLESS_PARTIAL_TAG),
                 ("PAPERLESS_PROCESSING_TAG", Config.PAPERLESS_PROCESSING_TAG),
                 ("PAPERLESS_PROCESSED_TAG", Config.PAPERLESS_PROCESSED_TAG),
                 ("PAPERLESS_SKIPPED_TAG", Config.PAPERLESS_SKIPPED_TAG),
@@ -360,6 +352,7 @@ def required_tag_names() -> list[str]:
         Config.PAPERLESS_OUTPUT_TAG,
         Config.PAPERLESS_ERROR_TAG,
         Config.PAPERLESS_TRUNCATED_TAG,
+        Config.PAPERLESS_PARTIAL_TAG,
         *paddle_engine.get_tag_models(),
     ]
     return sorted({n for n in names if n})

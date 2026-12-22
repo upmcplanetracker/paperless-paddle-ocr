@@ -102,6 +102,7 @@ Don't start one worker per user.
 | `PAPERLESS_OUTPUT_TAG` | *(none)* | Tag applied after a successful OCR |
 | `PAPERLESS_ERROR_TAG` | *(none)* | Tag applied if OCR fails; the input tag is removed at the same time, so re-apply it to retry. Removed automatically on a later success |
 | `PAPERLESS_MAX_CONTENT_BYTES` | `0` (no limit) | Largest content update to send, in bytes of the JSON request. Longer text is cut at a line break, ends with a line saying it was cut, and the full text is kept in `OCR_CACHE_DIR/truncated/<document id>.txt`. `2500000` fits paperless' default 2.5 MB limit. See [Update fails with an oversized document](#update-fails-with-an-oversized-document-bad-request--400) |
+| `PAPERLESS_PARTIAL_TAG` | `ocr_partial` | Tag added to a document finished with [unreadable pages](#pages-that-cant-be-read); removed again when a later OCR reads them all |
 | `PAPERLESS_TRUNCATED_TAG` | *(none)* | Tag added to a document whose text was cut off by `PAPERLESS_MAX_CONTENT_BYTES`; removed again when a later OCR fits |
 | `PAPERLESS_USE_EMBEDDED_TEXT` | `true` | Reuse the embedded text of born-digital PDF pages instead of OCR'ing them. See [Embedded PDF text](#embedded-pdf-text) |
 | `PAPERLESS_SKIPPED_TAG` | `ocr_skipped` | Tag added when every page had usable embedded text and no OCR ran |
@@ -127,6 +128,7 @@ workflows that remove the input tag afterwards.
 | Success | removed | removed | processed + output tags added, error tag removed |
 | Every page has [usable embedded text](#embedded-pdf-text) | removed | never applied | skipped tag added; processed, error and truncated tags removed; content unchanged |
 | OCR error | removed | removed | error tag added |
+| Up to `OCR_MAX_FAILED_PAGES` [unreadable pages](#pages-that-cant-be-read) | removed | removed | like success, plus the partial tag |
 | Stopped (`podman stop`, image update, reboot) | kept, retried | removed before exit | none; OCR resumes at the next page ([Stopping and restarts](#stopping-and-restarts)) |
 | Killed (OOM kill, crash, stop timeout exceeded) | kept, retried | released on the next poll | after `PAPERLESS_MAX_RECOVERIES` interruptions *without progress*: error tag added, input tag removed. OCR resumes at the next page ([details](#documents-stuck-with-the-processing-tag)) |
 | Conflicting model tags | removed | never applied | error tag added |
@@ -158,6 +160,7 @@ Tags at a glance:
 | `PAPERLESS_PROCESSING_TAG` | worker | claimed, being OCR'd right now |
 | `ocr_done` / processed tag | worker | finished, whichever engine did it |
 | error tag | worker | failed; re-apply a queue tag to retry |
+| `ocr_partial` (`PAPERLESS_PARTIAL_TAG`) | worker | finished, but some pages couldn't be read; add `to_ocr` again to retry |
 | `ocr_skipped` (`PAPERLESS_SKIPPED_TAG`) | worker | embedded text was good enough; add `to_ocr` again to force OCR |
 
 ### Where the text is stored
@@ -341,12 +344,35 @@ configuration docs.
 | `OCR_ENGINE` | `paddle` | Inference backend: `paddle` \| `onnxruntime` \| `openvino`. The last two run PaddleOCR's official ONNX models through ONNX Runtime (`openvino` with Intel's OpenVINO provider, on an Intel GPU or CPU) and need the `:latest-openvino` image. See [Intel GPU / OpenVINO](#intel-gpu--openvino) |
 | `OCR_OPENVINO_DEVICE` | `GPU` | OpenVINO device for `OCR_ENGINE=openvino`: `GPU` (integrated or Arc), `CPU`, `NPU`, `GPU.1` for a second GPU, or `AUTO:GPU,CPU`. Checked at startup against the devices OpenVINO can see |
 | `OCR_ENABLE_MKLDNN` | `false` | Enable the oneDNN CPU backend (`OCR_ENGINE=paddle` only). Off by default — it can crash on some CPU/model combinations |
+| `OCR_PAGE_TIMEOUT` | `600` | Seconds PaddleOCR may take for one page before it is stopped and the page tried once more. `0` = no limit |
+| `OCR_MAX_FAILED_PAGES` | `5` | Pages that may stay [unreadable](#pages-that-cant-be-read) before the whole document fails. `0` = any unreadable page fails it |
 | `OCR_THREADS` | `4` | CPU threads PaddleOCR uses for inference (ONNX Runtime's thread count with the other engines) |
 | `OCR_DOC_ORIENTATION` | `true` | Classify and correct whole-page rotation (0/90/180/270°) before OCR using the `PP-LCNet_x1_0_doc_ori` model. Turn off if your pages are always upright to save a little time per page |
 | `OCR_DOC_UNWARPING` | `true` | Straighten curved/warped pages (phone photos of books, folded receipts) before OCR using the `UVDoc` model. Adds noticeable time per page and can slightly degrade flat scans and digital PDFs, so consider `false` for scanner/born-digital input |
 | `OCR_PROGRESS_PERCENT` | `25` | Log an INFO progress line each time a multi-page PDF crosses this percentage of its pages (25 → 25/50/75/100%), with pages done, elapsed time and a running-average ETA. `0` disables it. Single-page documents never log progress |
 | `OCR_CACHE_DIR` | `/app/.paddle_cache` | Where model weights are downloaded/cached, where extracted OCR text is cached (under `results/`) before a paperless update, and where per-page checkpoints of a running OCR are kept (`results/*.pages`). Also holds the crash-loop ledger (`recoveries.json`), the AI outage-note markers (`ai-outage-noted*`), full texts cut off by `PAPERLESS_MAX_CONTENT_BYTES` (`truncated/`) and compiled OpenVINO models (`openvino/`). Mount this as a volume so models survive restarts/rebuilds, OCR results survive a failed update and an interrupted OCR can resume — see [Troubleshooting](#troubleshooting). Must be writable by uid 1000 in the container; the worker checks at startup |
 | `OCR_RESULTS_CACHE_MAX_AGE_DAYS` | `30` | Cached OCR text and checkpoints under `results/` not used for this many days are deleted after a run, except those of documents still queued. Half-written files from an interrupted write are deleted at startup. Reusing a cached result (a retried update) resets its age. Cached files are readable only by the worker's user (0600). `0` keeps them forever |
+
+### Pages that can't be read
+
+A page that fails is tried once more, with PaddleOCR or the LLM. If it fails
+again, the document's text gets this line in its place, and the other pages
+are kept:
+
+```
+[paperless-paddle-ocr: page 12 could not be read]
+```
+
+The document finishes as usual and also gets `PAPERLESS_PARTIAL_TAG`
+(`ocr_partial`). Add the input tag again to retry it; that reads every page
+again. It gets the error tag instead, and keeps its old text, if more than
+`OCR_MAX_FAILED_PAGES` pages fail or none can be read.
+
+PaddleOCR runs in its own process. A page that hangs longer than
+`OCR_PAGE_TIMEOUT`, crashes PaddleOCR or runs it out of memory therefore
+counts as a failed page, and PaddleOCR is started again for the next one. If
+even a small test image fails, the engine is broken rather than the page: the
+run stops and every document stays queued.
 
 ### Image files
 
@@ -927,7 +953,8 @@ The next run picks the document up again and resumes at the next page
 (`Resuming OCR at page 731/1600 from a checkpoint`), so a long PDF isn't
 started over. A second SIGTERM/Ctrl-C exits immediately.
 
-Give the container enough time to finish one PaddleOCR page:
+A PaddleOCR page still running 60 seconds after the stop request is abandoned
+too. Give the container enough time for that:
 `stop_grace_period: 2m` in `docker-compose.yml` and `--stop-timeout=120` in
 the Quadlet (both set already). If the stop timeout runs out, the worker is
 SIGKILLed: the document keeps its processing tag, is [released on the next
@@ -997,7 +1024,7 @@ interrupt a long OCR run that was still progressing.
   "next_run": null,
   "current": {"document": 868, "user": "default", "engine": "paddle", "pages_done": 731, "pages_total": 1600, "started": "2026-12-14T06:02:11-05:00"},
   "last_run": {"started": "...", "finished": "2026-12-14T05:01:40-05:00", "seconds": 98.2, "ok": true,
-               "found": 4, "ocrd": 3, "paddle": 2, "ai": 1, "from_cache": 0, "failed": 1, "held": 0, "retry": 0,
+               "found": 4, "ocrd": 3, "paddle": 2, "ai": 1, "from_cache": 0, "failed": 1, "held": 0, "retry": 0, "partial": 0,
                "ai_pages": 3, "ai_tokens_in": 4210, "ai_tokens_out": 980, "llm_errors": 0},
   "ai": {"enabled": true, "backend_down": false, "models_down": []},
   "runs": 12, "started": "2026-12-14T00:00:05-05:00", "health_detail": "busy, last progress 4s ago"

@@ -133,6 +133,32 @@ def find_embedded_text(pdf_bytes: bytes, doc_id: int | None = None) -> tuple[dic
     return found, total
 
 
+def _render_page(doc, i: int, dpi: int, doc_id: int | None) -> Image.Image:
+    """Render page ``i`` (from 0), at a lower DPI if OCR_MAX_PAGE_PIXELS requires it."""
+    base_zoom = dpi / 72
+    page = doc[i]
+    zoom = base_zoom * capped_scale(
+        page.rect.width * base_zoom, page.rect.height * base_zoom, Config.OCR_MAX_PAGE_PIXELS
+    )
+    if zoom < base_zoom:
+        logger.info(
+            "[DOC:%s] Page %d is %.0fx%.0f pt; rendering at %.0f DPI instead of %d "
+            "to stay under OCR_MAX_PAGE_PIXELS",
+            doc_id,
+            i + 1,
+            page.rect.width,
+            page.rect.height,
+            zoom * 72,
+            dpi,
+        )
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+    mode = "RGB" if pix.n == 3 else "L"
+    # frombytes copies the samples, so the pixmap can be freed now.
+    img = Image.frombytes(mode, (pix.width, pix.height), pix.samples)
+    del pix
+    return img
+
+
 def iter_pdf_page_images(
     pdf_bytes: bytes,
     dpi: int,
@@ -147,36 +173,19 @@ def iter_pdf_page_images(
     pixmap's raw RGB samples are wrapped directly, with no PNG round-trip.
     Pages before ``start_page`` (already OCR'd, from a checkpoint) aren't
     rendered at all. Pages listed in ``embedded`` yield their text (a str)
-    instead of an image.
+    instead of an image, and a page that can't be rendered yields the exception.
     """
-    base_zoom = dpi / 72
     doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     try:
         for i in range(max(0, start_page - 1), doc.page_count):
             if embedded and i + 1 in embedded:
                 yield i + 1, embedded[i + 1]
                 continue
-            page = doc[i]
-            zoom = base_zoom * capped_scale(
-                page.rect.width * base_zoom, page.rect.height * base_zoom, Config.OCR_MAX_PAGE_PIXELS
-            )
-            if zoom < base_zoom:
-                logger.info(
-                    "[DOC:%s] Page %d is %.0fx%.0f pt; rendering at %.0f DPI instead of %d "
-                    "to stay under OCR_MAX_PAGE_PIXELS",
-                    doc_id,
-                    i + 1,
-                    page.rect.width,
-                    page.rect.height,
-                    zoom * 72,
-                    dpi,
-                )
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
-            mode = "RGB" if pix.n == 3 else "L"
-            # frombytes copies the samples, so the pixmap can be freed now.
-            img = Image.frombytes(mode, (pix.width, pix.height), pix.samples)
-            del pix
-            yield i + 1, img
+            try:
+                rendered: Image.Image | Exception = _render_page(doc, i, dpi, doc_id)
+            except Exception as exc:  # noqa: BLE001 - one damaged page mustn't end the document
+                rendered = exc
+            yield i + 1, rendered
     finally:
         doc.close()
 
@@ -242,8 +251,12 @@ def iter_image_frames(image: Image.Image, mime_type: str, doc_id: int | None = N
     """Yield (page_number, PIL.Image) for each page of an image file,
     starting at ``start_page``."""
     for index in range(max(0, start_page - 1), image_frame_count(image, mime_type)):
-        image.seek(index)
-        yield index + 1, fit_image(image, doc_id)
+        try:
+            image.seek(index)
+            frame: Image.Image | Exception = fit_image(image, doc_id)
+        except Exception as exc:  # noqa: BLE001 - one damaged frame mustn't end the document
+            frame = exc
+        yield index + 1, frame
 
 
 _PDF_HEADER = re.compile(rb"%PDF-\d")

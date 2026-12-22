@@ -26,6 +26,7 @@ from worker.accounts import PaperlessUser
 from worker.configuration import Config
 from worker.imaging import OCR_MIME_TYPES
 from worker.ocr_cache import PageCheckpoint
+from worker.ocr_process import OCRProcessError
 from worker.paddle_engine import ModelKwargs, ModelTagConflictError
 from worker.paperless_api import _TAG_ID_CACHE, SESSION, AITagConflictError, DocumentGoneError
 from worker.runtime import (
@@ -38,6 +39,7 @@ from worker.runtime import (
     OCREngineUnavailableError,
     RunStats,
     ShutdownRequested,
+    TooManyFailedPagesError,
     logger,
 )
 
@@ -322,6 +324,7 @@ def _finish_skipped(doc_id: int, total_pages: int) -> None:
         Config.PAPERLESS_ERROR_TAG,
         Config.PAPERLESS_PROCESSED_TAG,
         Config.PAPERLESS_TRUNCATED_TAG,
+        Config.PAPERLESS_PARTIAL_TAG,
         *tag_config.input_tag_names(),
     ]
     logger.info("[DOC:%s] All %d page(s) have embedded text; OCR not needed", doc_id, total_pages)
@@ -563,24 +566,27 @@ def process_document(doc: dict) -> None:
         ai_stats = AIDocStats(model=ai_model or Config.AI_OCR_MODEL, tag=ai_tag_used)
         ocr_started = time.monotonic()
         try:
-            try:
-                extracted_text = recognition.extract_text(
-                    file_content,
-                    mime_type,
-                    doc_id=doc_id,
-                    model_kwargs=model_kwargs,
-                    checkpoint=checkpoint,
-                    ai=use_ai,
-                    ai_stats=ai_stats,
-                    ai_model=ai_model if use_ai else None,
-                    **({"embedded": embedded} if embedded else {}),
-                )
-            except vision_llm.LLMTimeoutError as exc:
-                vision.confirm_llm_answers(doc_id, ai_model, exc)
-                raise
+            extracted_text = recognition.extract_text(
+                file_content,
+                mime_type,
+                doc_id=doc_id,
+                model_kwargs=model_kwargs,
+                checkpoint=checkpoint,
+                ai=use_ai,
+                ai_stats=ai_stats,
+                ai_model=ai_model if use_ai else None,
+                **({"embedded": embedded} if embedded else {}),
+            )
             extracted_text = recognition.storable_text(extracted_text)
         except ShutdownRequested:
             release_claim_for_shutdown(doc_id, claimed)
+            raise
+        except OCREngineUnavailableError:
+            # The runtime died (a GPU reset, say), so the next document would
+            # fail too. End the run with them queued, this one included.
+            runtime.RUN_STATS.retry_later(doc_id)
+            if claimed:
+                remove_processing_tag(doc_id, "OCR engine failure")
             raise
         except vision_llm.LLMUnavailableError as exc:
             # Not this document's fault, and the next AI document would fail
@@ -605,23 +611,15 @@ def process_document(doc: dict) -> None:
             accounts.AI_HEALTH.mark_down()
             raise AIBackendUnavailableError(f"AI OCR backend unavailable: {exc}") from exc
         except Exception as exc:  # noqa: BLE001 - one bad doc shouldn't kill the run
-            explained = isinstance(exc, ImageTooLargeError | AIPageLimitError | vision_llm.LLMRequestError)
-            if (
-                not (use_ai or explained)
-                and (engine_error := paddle_engine.ocr_engine_error(model_kwargs)) is not None
-            ):
-                # The runtime died (a GPU reset, say), so the next document
-                # would fail too. Stop and leave them queued, this one included.
-                runtime.RUN_STATS.retry_later(doc_id)
-                if claimed:
-                    remove_processing_tag(doc_id, "OCR engine failure")
-                raise OCREngineUnavailableError(
-                    f"PaddleOCR stopped working on document {doc_id} ({exc}) and fails on a test image "
-                    f"too: {engine_error}"
-                ) from exc
+            explained = isinstance(
+                exc,
+                ImageTooLargeError
+                | AIPageLimitError
+                | TooManyFailedPagesError
+                | OCRProcessError
+                | vision_llm.LLMRequestError,
+            )
             runtime.RUN_STATS.docs_failed += 1
-            if isinstance(exc, vision_llm.LLMRequestError):
-                runtime.RUN_STATS.ai_errors += 1
             runtime.RUN_STATS.add_ai(ai_stats)
             # A known, explained failure doesn't need a traceback.
             logger.error(
@@ -681,6 +679,16 @@ def process_document(doc: dict) -> None:
 
     extracted_text = recognition.storable_text(extracted_text)  # also covers text cached by an older release
 
+    unreadable = recognition.failed_pages(extracted_text)
+    if unreadable:
+        runtime.RUN_STATS.docs_partial += 1
+        logger.warning(
+            "[DOC:%s] Page(s) %s could not be read and are marked in the text; apply the input tag "
+            "again to retry the document",
+            doc_id,
+            ", ".join(map(str, unreadable)),
+        )
+
     # An empty result (blank page, unreadable photo) must not overwrite the
     # text paperless already has for the document; only the tags change.
     content = extracted_text if extracted_text.strip() else None
@@ -721,6 +729,7 @@ def process_document(doc: dict) -> None:
     ]
     # A later OCR whose text fits clears the mark from an earlier truncation.
     (add_tags if truncated else remove_tags).append(Config.PAPERLESS_TRUNCATED_TAG)
+    (add_tags if unreadable else remove_tags).append(Config.PAPERLESS_PARTIAL_TAG)
 
     if Config.PAPERLESS_DRY_RUN:
         logger.info(

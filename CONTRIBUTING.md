@@ -23,17 +23,19 @@ pytest                # unit tests
 
 CI (`.github/workflows/ci.yml`) runs the same four on every pull request. If
 the Dockerfile, a lockfile or the worker changed, it also builds both images
-and imports the worker in them, without pushing anything.
+and OCRs a page in them, without pushing anything. A separate job runs the
+worker against a real paperless-ngx; to run that yourself, see
+`tests/integration/docker-compose.yml`.
 
 ## Making changes
 
-- Keep `ocr_worker.py` a single, readable file unless there's a strong
-  reason to split it up — this project favors "read the whole worker in
-  five minutes" over premature modularization. The one exception is
-  `vision_llm.py`, the optional AI OCR client: it knows nothing about
-  paperless or `Config`, so it reads and tests on its own.
+- `ocr_worker.py` is the entry point; the code lives in `worker/`, one topic
+  per module, with imports only going down the
+  [module list](docs/ARCHITECTURE.md#modules). Don't import PaddleOCR in the
+  worker: it runs in a child process. `vision_llm.py`, the optional AI OCR
+  client, knows nothing about paperless or `Config`.
 - New behavior controlled by an environment variable should be documented
-  in three places: the `Config` class docstring in `ocr_worker.py`,
+  in three places: the docstring of `ocr_worker.py`,
   `docs/CONFIGURATION.md`, and the table in `README.md` if it's a
   commonly-used option.
 - Add or update unit tests for any new logic in `tests/`. Heavy OCR/PDF

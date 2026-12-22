@@ -5,23 +5,26 @@ from __future__ import annotations
 import io
 import re
 import time
+from collections.abc import Callable
 
 import numpy as np
-from paddleocr import PaddleOCR
 from PIL import Image
 
 import vision_llm
 from worker import accounts, imaging, paddle_engine, runtime, tag_config, vision, worker_status
 from worker.configuration import Config
 from worker.ocr_cache import PageCheckpoint
+from worker.ocr_process import OcrEngine
 from worker.paddle_engine import ModelKwargs
 from worker.runtime import (
     SHUTDOWN,
     AIDocStats,
     AIPageLimitError,
     ImageTooLargeError,
+    OCREngineUnavailableError,
     ProgressTracker,
     ShutdownRequested,
+    TooManyFailedPagesError,
     logger,
 )
 
@@ -108,7 +111,7 @@ class LowConfidenceRecognizer:
     rest of the document stays with PaddleOCR.
     """
 
-    def __init__(self, engine: PaddleOCR, stats: AIDocStats, doc_id: int | None = None) -> None:
+    def __init__(self, engine: OcrEngine, stats: AIDocStats, doc_id: int | None = None) -> None:
         self.engine = engine
         self.stats = stats
         self.doc_id = doc_id
@@ -181,14 +184,32 @@ def storable_text(text: str) -> str:
     return _UNSTORABLE.sub("\ufffd", text.replace("\x00", ""))
 
 
+_FAILED_PAGE = re.compile(r"^\[paperless-paddle-ocr: page (\d+) could not be read\]$", re.MULTILINE)
+
+
+def failed_page_marker(page_num: int) -> str:
+    """What stands in the document's text for a page that couldn't be read."""
+    return f"[paperless-paddle-ocr: page {page_num} could not be read]"
+
+
+def failed_pages(text: str) -> list[int]:
+    """Page numbers marked unreadable in ``text``.
+
+    The text is the only record, so checkpoints, cached results and a
+    restart in between need nothing extra to keep track of them.
+    """
+    return [int(n) for n in _FAILED_PAGE.findall(text)]
+
+
 def _ocr_pages(
-    ocr: PaddleOCR | None,
+    ocr: OcrEngine | None,
     pages,
     total_pages: int,
     doc_id: int | None,
     done: list[str] | None = None,
     on_page=None,
     recognize=None,
+    check_backend: Callable[[Exception], None] | None = None,
 ) -> list[str]:
     """OCR an iterable of (page_number, PIL.Image), closing each image after use.
 
@@ -201,10 +222,38 @@ def _ocr_pages(
     ``recognize(image) -> (text, avg_confidence)`` replaces PaddleOCR (``ocr``
     may then be None); the AI route passes the vision-LLM recognizer.
 
+    A page that fails is tried once more, after ``check_backend(exc)`` had the
+    chance to raise because the engine or the LLM, not the page, is broken.
+    If it fails again, a marker (failed_page_marker()) takes its place. More
+    than OCR_MAX_FAILED_PAGES of those, or no readable page at all, fail the
+    document.
+
     Beats the health heartbeat after every page and logs progress
     milestones for multi-page documents.
     """
+
+    def read(page_num: int, image: Image.Image) -> tuple[str, float | None]:
+        if recognize is None:
+            return paddle_engine.ocr_image(ocr, image)  # type: ignore[arg-type]
+        # Keep its page number right when earlier pages were skipped.
+        recognize.page = page_num - 1
+        return recognize(image)
+
+    def read_twice(page_num: int, image: Image.Image) -> tuple[str, float | None]:
+        try:
+            return read(page_num, image)
+        except vision_llm.LLMUnavailableError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - any failure is worth one more try
+            if check_backend is not None:
+                check_backend(exc)
+            logger.warning("[DOC:%s] Page %d failed, trying it once more: %s", doc_id, page_num, exc)
+            runtime.HEARTBEAT.beat()
+            return read(page_num, image)
+
     parts: list[str] = list(done or [])
+    failed = len(failed_pages("\n".join(parts)))
+    first_error: Exception | None = None
     progress = ProgressTracker(
         doc_id,
         total_pages,
@@ -221,14 +270,28 @@ def _ocr_pages(
             try:
                 if SHUTDOWN.is_set():
                     raise ShutdownRequested
-                if recognize is not None:
-                    # Keep its page number right when earlier pages were skipped.
-                    recognize.page = page_num - 1
-                    text, avg_conf = recognize(image)
-                else:
-                    text, avg_conf = paddle_engine.ocr_image(ocr, image)
+                if isinstance(image, Exception):  # couldn't be rendered; a second try wouldn't differ
+                    raise image
+                text, avg_conf = read_twice(page_num, image)
+            except (vision_llm.LLMUnavailableError, OCREngineUnavailableError):
+                raise
+            except Exception as exc:  # noqa: BLE001 - one bad page shouldn't fail the document
+                failed += 1
+                first_error = first_error or exc
+                if isinstance(exc, vision_llm.LLMRequestError):
+                    runtime.RUN_STATS.ai_errors += 1
+                logger.error("[DOC:%s] Page %d could not be read: %s", doc_id, page_num, exc)
+                if failed > Config.OCR_MAX_FAILED_PAGES:
+                    if failed == 1:
+                        raise
+                    raise TooManyFailedPagesError(
+                        f"{failed} pages could not be read, more than OCR_MAX_FAILED_PAGES="
+                        f"{Config.OCR_MAX_FAILED_PAGES}; the last one (page {page_num}): {exc}"
+                    ) from exc
+                text, avg_conf = failed_page_marker(page_num), None
             finally:
-                image.close()
+                if not isinstance(image, Exception):
+                    image.close()
         text = storable_text(text)
         conf_str = f", avg conf {avg_conf:.2f}" if avg_conf is not None else ""
         logger.debug("[DOC:%s] Page %d: %d word(s)%s", doc_id, page_num, len(text.split()), conf_str)
@@ -238,6 +301,8 @@ def _ocr_pages(
         runtime.HEARTBEAT.beat()
         worker_status.STATUS.page(page_num, total_pages)
         progress.page_done(page_num)
+    if first_error is not None and failed == len(parts):
+        raise first_error
     return parts
 
 
@@ -302,6 +367,30 @@ def extract_text(
         if tag_config.low_confidence_enabled() and ai_stats is not None:
             recognize = LowConfidenceRecognizer(ocr, ai_stats, doc_id)
 
+    def check_backend(exc: Exception) -> None:
+        if ai:
+            if isinstance(exc, vision_llm.LLMTimeoutError):
+                vision.confirm_llm_answers(doc_id, ai_model, exc)
+        elif (engine_error := paddle_engine.ocr_engine_error(model_kwargs)) is not None:
+            raise OCREngineUnavailableError(
+                f"PaddleOCR stopped working on document {doc_id} ({exc}) and fails on a test image "
+                f"too: {engine_error}"
+            ) from exc
+
+    def ocr_pages(pages, total_pages: int, done: list[str], on_page) -> list[str]:
+        try:
+            return _ocr_pages(ocr, pages, total_pages, doc_id, done, on_page, recognize, check_backend)
+        except (vision_llm.LLMUnavailableError, OCREngineUnavailableError):
+            raise
+        except Exception:
+            # The document fails. Keep its good pages up to the first bad one,
+            # so applying the input tag again tries that page again.
+            if checkpoint is not None:
+                texts = checkpoint.load()
+                good = next((i for i, text in enumerate(texts) if failed_pages(text)), len(texts))
+                checkpoint.truncate_to(good)
+            raise
+
     def check_page_limit(total_pages: int) -> None:
         limit = Config.AI_OCR_MAX_PAGES
         if ai and limit and total_pages > limit:
@@ -323,7 +412,7 @@ def extract_text(
         logger.info("[DOC:%s] OCR'ing %d page(s) at %d DPI", doc_id, total_pages, dpi)
         skip = {"embedded": embedded} if embedded else {}
         pages = imaging.iter_pdf_page_images(file_content, dpi, doc_id, start_page=len(done) + 1, **skip)
-        parts = _ocr_pages(ocr, pages, total_pages, doc_id, done, on_page, recognize)
+        parts = ocr_pages(pages, total_pages, done, on_page)
     else:
         try:
             opened = Image.open(io.BytesIO(file_content))
@@ -343,6 +432,6 @@ def extract_text(
             if total_pages > 1:
                 logger.info("[DOC:%s] OCR'ing %d image page(s)", doc_id, total_pages)
             frames = imaging.iter_image_frames(image, mime_type, doc_id, start_page=len(done) + 1)
-            parts = _ocr_pages(ocr, frames, total_pages, doc_id, done, on_page, recognize)
+            parts = ocr_pages(frames, total_pages, done, on_page)
 
     return "\n\n".join(p for p in parts if p)

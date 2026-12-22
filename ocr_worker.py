@@ -66,6 +66,9 @@ PAPERLESS_MAX_CONTENT_BYTES
                            default 2.5 MB limit (DATA_UPLOAD_MAX_MEMORY_SIZE)
 PAPERLESS_TRUNCATED_TAG   Tag added to a document whose text was cut off
                            (optional); removed when a later OCR fits
+PAPERLESS_PARTIAL_TAG     Tag added to a document finished with pages that
+                           couldn't be read, each marked in the text (default:
+                           ocr_partial); removed when a later OCR reads them all
 PAPERLESS_PROCESSING_TAG  Temporary tag used while a document is being OCR'd
                            (default: paddle_processing)
 PAPERLESS_PROCESSED_TAG   Tag used to mark docs as "already processed"
@@ -174,6 +177,14 @@ OCR_ENABLE_MKLDNN   Enable the oneDNN CPU backend ("true"/"false",
                      default: false — oneDNN can crash on some CPU/model
                      combinations)
 OCR_THREADS         CPU threads PaddleOCR should use (default: 4)
+OCR_PAGE_TIMEOUT    Seconds PaddleOCR may take for one page before its process
+                     is killed and the page tried once more (default: 600;
+                     0 = no limit)
+OCR_MAX_FAILED_PAGES
+                    Pages that may stay unreadable after that second try, by
+                     PaddleOCR or the LLM. Up to this many are marked in the
+                     text; one more fails the document (default: 5; 0 = any
+                     unreadable page fails it)
 OCR_DOC_ORIENTATION Classify and correct whole-page rotation (0/90/180/270)
                      before OCR ("true"/"false", default: true). Loads the
                      PP-LCNet_x1_0_doc_ori model.
@@ -291,7 +302,7 @@ from worker import (
     worker_status,
 )
 from worker.configuration import Config
-from worker.paddle_engine import PPOCRV6_LANGS_FROM_PADDLEOCR
+from worker.ocr_process import OCR_PROCESS
 from worker.runtime import SHUTDOWN, ShutdownRequested, logger
 
 
@@ -444,11 +455,11 @@ def main() -> None:
             )
     else:
         logger.info("OCR TAG MODELS         : (none - every document uses the default model)")
-    if not PPOCRV6_LANGS_FROM_PADDLEOCR:
+    if not paddle_engine.PPOCRV6_LANGS_FROM_PADDLEOCR:
         logger.warning(
             "Couldn't read PaddleOCR's PP-OCRv6 language list; only %s use PP-OCRv6, "
             "other languages use PaddleOCR's PP-OCRv5 models.",
-            ", ".join(sorted(paddle_engine.PPOCRV6_LANGS)),
+            ", ".join(sorted(paddle_engine.v6_languages())),
         )
     if tag_config.ai_enabled():
         ai = vision.ai_settings()
@@ -509,6 +520,12 @@ def main() -> None:
     else:
         logger.info("AI OCR                 : off (set AI_OCR_PROVIDER to enable)")
     logger.info("OCR_DPI / THREADS      : %s / %s", Config.OCR_DPI, Config.OCR_THREADS)
+    logger.info(
+        "PAGE TIMEOUT / FAILED  : %s / up to %s unreadable page(s) marked, tag %s",
+        f"{Config.OCR_PAGE_TIMEOUT:g}s" if Config.OCR_PAGE_TIMEOUT else "none",
+        Config.OCR_MAX_FAILED_PAGES,
+        Config.PAPERLESS_PARTIAL_TAG,
+    )
     logger.info("DOC ORIENT / UNWARP    : %s / %s", Config.OCR_DOC_ORIENTATION, Config.OCR_DOC_UNWARPING)
     logger.info("OCR_PROGRESS_PERCENT   : %s", Config.OCR_PROGRESS_PERCENT or "(disabled)")
     logger.info("OCR_MAX_PAGE_PIXELS    : %s", Config.OCR_MAX_PAGE_PIXELS or "(no limit)")
@@ -532,7 +549,7 @@ def main() -> None:
 
     startup.acquire_singleton_lock()
     startup.acquire_cache_lock()
-    startup.use_cache_tmpdir()
+    startup.clear_ocr_tmpdir()
     install_signal_handlers()
     try:
         # Serve /health before the slow startup steps (model downloads, waiting
@@ -581,6 +598,8 @@ def main() -> None:
     except ShutdownRequested:
         worker_status.STATUS.set_state("stopping")
         logger.info("Worker stopped.")
+    finally:
+        OCR_PROCESS.stop()
 
 
 if __name__ == "__main__":

@@ -58,6 +58,7 @@ class WorkerStatus:
                 "failed": stats.docs_failed,
                 "held": stats.docs_held,
                 "retry": stats.docs_retry,
+                "partial": stats.docs_partial,
                 "ai_pages": stats.ai_pages,
                 "ai_tokens_in": stats.ai_tokens_in if stats.ai_tokens_reported else None,
                 "ai_tokens_out": stats.ai_tokens_out if stats.ai_tokens_reported else None,
@@ -156,6 +157,7 @@ def log_run_summary(stats: RunStats | None = None) -> None:
             (stats.docs_cached, "from cache"),
             (stats.docs_skipped, "skipped (embedded text)"),
             (stats.docs_failed, "failed"),
+            (stats.docs_partial, "with unreadable pages"),
             (stats.docs_held, "held (AI unreachable)"),
             (stats.docs_retry, "left queued after an error (see above)"),
         )

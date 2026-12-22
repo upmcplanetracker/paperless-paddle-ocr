@@ -1,0 +1,20 @@
+# A throwaway paperless-ngx for test_paperless.py. Nothing is persisted.
+#   docker compose -f tests/integration/docker-compose.yml up -d
+#   pip install -r requirements-dev.txt pymupdf
+#   pytest -m integration tests/integration
+# Dependabot keeps the paperless version current, so a release that changes
+# the API fails the "Integration" job of its pull request first.
+services:
+  broker:
+    image: docker.io/valkey/valkey:8-alpine
+  paperless:
+    image: ghcr.io/paperless-ngx/paperless-ngx:3.6.3
+    depends_on: [broker]
+    ports: ["127.0.0.1:18000:8000"]
+    environment:
+      PAPERLESS_REDIS: redis://broker:6379
+      PAPERLESS_ADMIN_USER: admin
+      PAPERLESS_ADMIN_PASSWORD: integration-test
+      PAPERLESS_SECRET_KEY: integration-test-only
+      PAPERLESS_OCR_LANGUAGE: eng
+      PAPERLESS_TASK_WORKERS: "2"

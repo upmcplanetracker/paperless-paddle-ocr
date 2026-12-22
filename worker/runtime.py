@@ -118,6 +118,10 @@ class ImageTooLargeError(ValueError):
     """
 
 
+class TooManyFailedPagesError(ValueError):
+    """More pages of a document couldn't be read than OCR_MAX_FAILED_PAGES allows."""
+
+
 class AIPageLimitError(ValueError):
     """A document has more pages than AI_OCR_MAX_PAGES (each page is a paid or slow LLM call)."""
 
@@ -306,6 +310,7 @@ class RunStats:
     docs_cached: int = 0  # finished from a cached result of an earlier failed update
     docs_skipped: int = 0  # every page had embedded text, so no OCR
     docs_failed: int = 0
+    docs_partial: int = 0  # finished with unreadable pages marked in the text
     docs_held: int = 0  # AI documents left queued because the LLM was unreachable
     docs_retry: int = 0  # left queued by an error (download, claim, update...); a later run retries them
     queued_ids: set[int] = field(default_factory=set)  # every held or to-be-retried document

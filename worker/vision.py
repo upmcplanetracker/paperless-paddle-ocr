@@ -68,7 +68,7 @@ def get_ai_client(model: str | None = None) -> vision_llm.VisionLLMClient:
     return _AI_CLIENT
 
 
-def confirm_llm_answers(doc_id: int, model: str | None, timeout: vision_llm.LLMTimeoutError) -> None:
+def confirm_llm_answers(doc_id: int | None, model: str | None, timeout: vision_llm.LLMTimeoutError) -> None:
     """After a page timed out, check that the LLM still answers a blank page.
 
     If it does, the page was too slow and the document fails as before. If it

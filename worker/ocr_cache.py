@@ -222,6 +222,17 @@ class PageCheckpoint:
                 exc,
             )
 
+    def truncate_to(self, pages: int) -> None:
+        """Keep only the first ``pages`` pages, so the rest is read again."""
+        try:
+            lines = self.path.read_bytes().splitlines(keepends=True)
+            os.truncate(self.path, sum(map(len, lines[:pages])))
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logger.warning("[DOC:%s] Can't shorten OCR checkpoint, removing it: %s", self.doc_id, exc)
+            self.discard()
+
     def discard(self) -> None:
         try:
             self.path.unlink(missing_ok=True)

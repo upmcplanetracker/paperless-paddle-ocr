@@ -11,10 +11,28 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Pin pip 26.3 in the lockfiles (its vendored msgpack and urllib3 were flagged HIGH by Trivy) and ignore the CVE-2025-47273 false positive from pip's vendored setuptools listing (`.trivyignore`).
 
 ### Fixed
+- **Text lost behind a redirect.** With `PAPERLESS_BASE_URL` on an address that answers 301/302/303, updates arrived without their text and still counted as saved. Such writes now fail with the address to set, and every update must be confirmed by paperless before the cached text is deleted.
+- **Tags on paperless 3.5 and later.** These versions only queue `bulk_edit` tag changes, so tags could change late: a finished document could keep or regain the processing tag, or stay queued. The worker now detects them and writes tags with `PATCH`, which takes effect at once.
+- **Finished OCR discarded on a proxy's 404** (Traefik while paperless restarts). Only paperless' own 404 means the document was deleted.
+- **A container stopped during the first model download** could leave half a model that was never downloaded again. Downloads now appear in the cache in one step.
+- Broken Unicode in an LLM answer crashed the cache write after the pages were paid for, and the document was sent again.
+- `[[NO_TEXT]].` and similar variants from an LLM replaced a document's content; they now mean a blank page.
+- An OCR runtime that dies mid-run (GPU reset), an LLM server that hangs, and gateway errors relayed inside a 200 no longer error-tag the whole queue; the documents stay queued.
+- Answers a provider cut off part-way (`finish_reason: error`, a full context window) are no longer saved as the page.
+- Cached OCR of queued documents was deleted at startup if the worker had been off for longer than `OCR_RESULTS_CACHE_MAX_AGE_DAYS`.
+- Webhook-only mode (`PAPERLESS_INTERVAL_SECONDS=0`) never retried a failed run or held documents; it now does after an hour.
+- A claim that timed out but reached paperless was counted as a crash.
+- A download cut short without a `Content-Length` was OCR'd as if complete, and a PDF without readable pages was marked done.
+- Smaller fixes: failed updates showed as successful in the run summary; changing `OCR_DPI`, orientation or unwarping reused pages read with the old settings; a dry run created tags; a failed read of `recoveries.json` reset its counts; a list shrinking between pages failed the run; BigTIFF files were never recognised; the startup timeout didn't say what went wrong.
 - Tags the worker creates have no owner, so every user can see them.
 - Skipped (embedded text) documents now log their resulting tags.
 
 ### Added
+- **PaddleOCR runs in its own process.** A page that hangs is stopped after `OCR_PAGE_TIMEOUT` (default 600s), and a crash or an out-of-memory kill costs that page instead of the worker.
+- **One bad page no longer fails a document.** Every failed page is tried twice; up to `OCR_MAX_FAILED_PAGES` (default 5) unreadable ones are marked in the text and the document gets `PAPERLESS_PARTIAL_TAG` (`ocr_partial`). Applies to PaddleOCR and AI OCR. `OCR_MAX_FAILED_PAGES=0` restores the old behaviour.
+- `partial` in `GET /status` and the run summary.
+- `retry` in `GET /status` and the run summary: documents an error left queued.
+- CI on pull requests: lint, format, types, unit tests, the worker against a real paperless-ngx and, when the image's inputs change, a build of both images that OCRs a page in each.
 - **Embedded PDF text is reused.** Born-digital pages are no longer OCR'd; the check is per page. A document needing no OCR keeps its content and gets `ocr_skipped` (`PAPERLESS_SKIPPED_TAG`). Re-add the input tag to force OCR. **On by default**; `PAPERLESS_USE_EMBEDDED_TEXT=false` restores the old behaviour.
 - **Log heartbeat.** After `LOG_HEARTBEAT_SECONDS` (default 3600, `0` = off) with no log output, one line reports the document and page in progress, or the next scheduled check and the time until it. The daemon also logs the next check after every run.
 - **Multiple users.** `PAPERLESS_USERS` plus `PAPERLESS_API_TOKEN_<NAME>` lets one worker OCR for several paperless users in turn; `AI_OCR_API_KEY_<NAME>` gives a user their own LLM key. Tags stay shared (create once as admin). Unset = unchanged single-token behaviour.
@@ -114,6 +132,9 @@ and this project uses [Semantic Versioning](https://semver.org/).
   The startup log now shows the resolved models on an `OCR MODELS` line.
 
 ### Changed
+- `ocr_worker.py` is split into the `worker/` package. The entry point and every setting stay the same.
+- A worker refuses to start on an `OCR_CACHE_DIR` that another worker is using. Workers for different paperless instances need separate cache volumes.
+- An unknown `LOG_LEVEL` is a configuration error instead of silently `INFO`.
 - **Breaking:** settings are validated at startup and every problem is
   reported before the worker exits. A true/false value other than
   `1/true/yes/on` or `0/false/no/off` is now an error (before, a typo such

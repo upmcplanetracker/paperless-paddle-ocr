@@ -32,7 +32,7 @@ before the worker exits, so a typo can't quietly change behaviour:
 | `PAPERLESS_API_TOKEN` | *(required, unless `PAPERLESS_USERS` is set)* | API token (Settings → My Profile → API Token in paperless-ngx). If paperless rejects it (401/403) the worker exits at startup with that error instead of waiting out `PAPERLESS_STARTUP_TIMEOUT` (with `PAPERLESS_USERS`, only when every user's token is rejected) |
 | `PAPERLESS_VERIFY_SSL` | `true` | Set `false` to skip TLS cert verification (e.g. self-signed certs) |
 | `PAPERLESS_HTTP_TIMEOUT` | `300` | Read timeout in seconds for every paperless API call (connect timeout is fixed at 10s). Raise it if paperless is slow to accept very large content updates |
-| `PAPERLESS_ATOMIC_TAGS` | `true` | Change tags with paperless' `bulk_edit` (`modify_tags`), which adds and removes single tags on the server, so a tag you change at the same moment as the worker is never lost. `false` writes the whole tag list with `PATCH`, as older releases did. If paperless (or a proxy) has no `bulk_edit` endpoint the worker falls back to `PATCH` by itself and logs it once |
+| `PAPERLESS_ATOMIC_TAGS` | `true` | Change tags with paperless' `bulk_edit` (`modify_tags`), which adds and removes single tags on the server, so a tag you change at the same moment as the worker is never lost. Only used up to paperless 3.4: later versions [queue such changes](#tag-edits-made-at-the-moment-the-worker-writes), so there the worker uses `PATCH`. `false` writes the whole tag list with `PATCH`, as older releases did. If paperless (or a proxy) has no `bulk_edit` endpoint the worker falls back to `PATCH` by itself and logs it once |
 | `PAPERLESS_DOWNLOAD_ORIGINAL` | `false` | OCR the originally uploaded file (`/download/?original=true`) instead of the archived PDF paperless made from it. The archived PDF is the default because paperless also creates one for types the worker can't read itself (Office documents, e-mails); with `true` those are skipped as unsupported |
 
 ### Multiple users
@@ -102,6 +102,7 @@ Don't start one worker per user.
 | `PAPERLESS_OUTPUT_TAG` | *(none)* | Tag applied after a successful OCR |
 | `PAPERLESS_ERROR_TAG` | *(none)* | Tag applied if OCR fails; the input tag is removed at the same time, so re-apply it to retry. Removed automatically on a later success |
 | `PAPERLESS_MAX_CONTENT_BYTES` | `0` (no limit) | Largest content update to send, in bytes of the JSON request. Longer text is cut at a line break, ends with a line saying it was cut, and the full text is kept in `OCR_CACHE_DIR/truncated/<document id>.txt`. `2500000` fits paperless' default 2.5 MB limit. See [Update fails with an oversized document](#update-fails-with-an-oversized-document-bad-request--400) |
+| `PAPERLESS_PARTIAL_TAG` | `ocr_partial` | Tag added to a document finished with [unreadable pages](#pages-that-cant-be-read); removed again when a later OCR reads them all |
 | `PAPERLESS_TRUNCATED_TAG` | *(none)* | Tag added to a document whose text was cut off by `PAPERLESS_MAX_CONTENT_BYTES`; removed again when a later OCR fits |
 | `PAPERLESS_USE_EMBEDDED_TEXT` | `true` | Reuse the embedded text of born-digital PDF pages instead of OCR'ing them. See [Embedded PDF text](#embedded-pdf-text) |
 | `PAPERLESS_SKIPPED_TAG` | `ocr_skipped` | Tag added when every page had usable embedded text and no OCR ran |
@@ -127,6 +128,7 @@ workflows that remove the input tag afterwards.
 | Success | removed | removed | processed + output tags added, error tag removed |
 | Every page has [usable embedded text](#embedded-pdf-text) | removed | never applied | skipped tag added; processed, error and truncated tags removed; content unchanged |
 | OCR error | removed | removed | error tag added |
+| Up to `OCR_MAX_FAILED_PAGES` [unreadable pages](#pages-that-cant-be-read) | removed | removed | like success, plus the partial tag |
 | Stopped (`podman stop`, image update, reboot) | kept, retried | removed before exit | none; OCR resumes at the next page ([Stopping and restarts](#stopping-and-restarts)) |
 | Killed (OOM kill, crash, stop timeout exceeded) | kept, retried | released on the next poll | after `PAPERLESS_MAX_RECOVERIES` interruptions *without progress*: error tag added, input tag removed. OCR resumes at the next page ([details](#documents-stuck-with-the-processing-tag)) |
 | Conflicting model tags | removed | never applied | error tag added |
@@ -158,6 +160,7 @@ Tags at a glance:
 | `PAPERLESS_PROCESSING_TAG` | worker | claimed, being OCR'd right now |
 | `ocr_done` / processed tag | worker | finished, whichever engine did it |
 | error tag | worker | failed; re-apply a queue tag to retry |
+| `ocr_partial` (`PAPERLESS_PARTIAL_TAG`) | worker | finished, but some pages couldn't be read; add `to_ocr` again to retry |
 | `ocr_skipped` (`PAPERLESS_SKIPPED_TAG`) | worker | embedded text was good enough; add `to_ocr` again to force OCR |
 
 ### Where the text is stored
@@ -233,7 +236,7 @@ that still have the input tag would be OCR'd again.
 | Variable | Default | Description |
 |---|---|---|
 | `PAPERLESS_RUN_MODE` | `daemon` | `daemon` (loop forever) or `oneshot` (run once, exit). In `oneshot` mode the exit code is 1 if the run failed (e.g. paperless unreachable), so a systemd timer or cron job sees the failure |
-| `PAPERLESS_INTERVAL_SECONDS` | `3600` | Seconds between polling runs in daemon mode. With `PAPERLESS_TRIGGER_MODE=webhook` this is the fallback poll; `0` disables it (webhook only). `0` is rejected in `poll` mode |
+| `PAPERLESS_INTERVAL_SECONDS` | `3600` | Seconds between polling runs in daemon mode. With `PAPERLESS_TRIGGER_MODE=webhook` this is the fallback poll; `0` disables it (webhook only), except that a run that failed or left documents queued is retried after an hour. `0` is rejected in `poll` mode |
 | `PAPERLESS_TRIGGER_MODE` | `poll` | What starts a run in daemon mode: `poll` (timer only) or `webhook` (`POST /trigger` on `PAPERLESS_HEALTH_PORT` starts one immediately, timer as fallback). See [Webhook trigger](#webhook-trigger) for the paperless Workflow setup |
 | `PAPERLESS_WEBHOOK_TOKEN` | *(none)* | Shared secret for `POST /trigger`: requests must send `Authorization: Bearer <token>` or `X-Webhook-Token: <token>`, otherwise 401. Required in webhook mode unless `PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED=true` |
 | `PAPERLESS_WEBHOOK_ALLOW_UNAUTHENTICATED` | `false` | Start in webhook mode without a token. Anyone who can reach the port can then start runs; only use it on a network you trust |
@@ -341,12 +344,35 @@ configuration docs.
 | `OCR_ENGINE` | `paddle` | Inference backend: `paddle` \| `onnxruntime` \| `openvino`. The last two run PaddleOCR's official ONNX models through ONNX Runtime (`openvino` with Intel's OpenVINO provider, on an Intel GPU or CPU) and need the `:latest-openvino` image. See [Intel GPU / OpenVINO](#intel-gpu--openvino) |
 | `OCR_OPENVINO_DEVICE` | `GPU` | OpenVINO device for `OCR_ENGINE=openvino`: `GPU` (integrated or Arc), `CPU`, `NPU`, `GPU.1` for a second GPU, or `AUTO:GPU,CPU`. Checked at startup against the devices OpenVINO can see |
 | `OCR_ENABLE_MKLDNN` | `false` | Enable the oneDNN CPU backend (`OCR_ENGINE=paddle` only). Off by default — it can crash on some CPU/model combinations |
+| `OCR_PAGE_TIMEOUT` | `600` | Seconds PaddleOCR may take for one page before it is stopped and the page tried once more. `0` = no limit |
+| `OCR_MAX_FAILED_PAGES` | `5` | Pages that may stay [unreadable](#pages-that-cant-be-read) before the whole document fails. `0` = any unreadable page fails it |
 | `OCR_THREADS` | `4` | CPU threads PaddleOCR uses for inference (ONNX Runtime's thread count with the other engines) |
 | `OCR_DOC_ORIENTATION` | `true` | Classify and correct whole-page rotation (0/90/180/270°) before OCR using the `PP-LCNet_x1_0_doc_ori` model. Turn off if your pages are always upright to save a little time per page |
 | `OCR_DOC_UNWARPING` | `true` | Straighten curved/warped pages (phone photos of books, folded receipts) before OCR using the `UVDoc` model. Adds noticeable time per page and can slightly degrade flat scans and digital PDFs, so consider `false` for scanner/born-digital input |
 | `OCR_PROGRESS_PERCENT` | `25` | Log an INFO progress line each time a multi-page PDF crosses this percentage of its pages (25 → 25/50/75/100%), with pages done, elapsed time and a running-average ETA. `0` disables it. Single-page documents never log progress |
 | `OCR_CACHE_DIR` | `/app/.paddle_cache` | Where model weights are downloaded/cached, where extracted OCR text is cached (under `results/`) before a paperless update, and where per-page checkpoints of a running OCR are kept (`results/*.pages`). Also holds the crash-loop ledger (`recoveries.json`), the AI outage-note markers (`ai-outage-noted*`), full texts cut off by `PAPERLESS_MAX_CONTENT_BYTES` (`truncated/`) and compiled OpenVINO models (`openvino/`). Mount this as a volume so models survive restarts/rebuilds, OCR results survive a failed update and an interrupted OCR can resume — see [Troubleshooting](#troubleshooting). Must be writable by uid 1000 in the container; the worker checks at startup |
-| `OCR_RESULTS_CACHE_MAX_AGE_DAYS` | `30` | Cached OCR text and checkpoints under `results/` not used for this many days are deleted at startup, along with any half-written file from an interrupted write. Reusing a cached result (a retried update) resets its age. Cached files are readable only by the worker's user (0600). `0` keeps them forever |
+| `OCR_RESULTS_CACHE_MAX_AGE_DAYS` | `30` | Cached OCR text and checkpoints under `results/` not used for this many days are deleted after a run, except those of documents still queued. Half-written files from an interrupted write are deleted at startup. Reusing a cached result (a retried update) resets its age. Cached files are readable only by the worker's user (0600). `0` keeps them forever |
+
+### Pages that can't be read
+
+A page that fails is tried once more, with PaddleOCR or the LLM. If it fails
+again, the document's text gets this line in its place, and the other pages
+are kept:
+
+```
+[paperless-paddle-ocr: page 12 could not be read]
+```
+
+The document finishes as usual and also gets `PAPERLESS_PARTIAL_TAG`
+(`ocr_partial`). Add the input tag again to retry it; that reads every page
+again. It gets the error tag instead, and keeps its old text, if more than
+`OCR_MAX_FAILED_PAGES` pages fail or none can be read.
+
+PaddleOCR runs in its own process. A page that hangs longer than
+`OCR_PAGE_TIMEOUT`, crashes PaddleOCR or runs it out of memory therefore
+counts as a failed page, and PaddleOCR is started again for the next one. If
+even a small test image fails, the engine is broken rather than the page: the
+run stops and every document stays queued.
 
 ### Image files
 
@@ -927,7 +953,8 @@ The next run picks the document up again and resumes at the next page
 (`Resuming OCR at page 731/1600 from a checkpoint`), so a long PDF isn't
 started over. A second SIGTERM/Ctrl-C exits immediately.
 
-Give the container enough time to finish one PaddleOCR page:
+A PaddleOCR page still running 60 seconds after the stop request is abandoned
+too. Give the container enough time for that:
 `stop_grace_period: 2m` in `docker-compose.yml` and `--stop-timeout=120` in
 the Quadlet (both set already). If the stop timeout runs out, the worker is
 SIGKILLed: the document keeps its processing tag, is [released on the next
@@ -997,7 +1024,7 @@ interrupt a long OCR run that was still progressing.
   "next_run": null,
   "current": {"document": 868, "user": "default", "engine": "paddle", "pages_done": 731, "pages_total": 1600, "started": "2026-12-14T06:02:11-05:00"},
   "last_run": {"started": "...", "finished": "2026-12-14T05:01:40-05:00", "seconds": 98.2, "ok": true,
-               "found": 4, "ocrd": 3, "paddle": 2, "ai": 1, "from_cache": 0, "failed": 1, "held": 0,
+               "found": 4, "ocrd": 3, "paddle": 2, "ai": 1, "from_cache": 0, "failed": 1, "held": 0, "retry": 0, "partial": 0,
                "ai_pages": 3, "ai_tokens_in": 4210, "ai_tokens_out": 980, "llm_errors": 0},
   "ai": {"enabled": true, "backend_down": false, "models_down": []},
   "runs": 12, "started": "2026-12-14T00:00:05-05:00", "health_detail": "busy, last progress 4s ago"
@@ -1006,7 +1033,8 @@ interrupt a long OCR run that was still progressing.
 
 `state` is `starting`, `running`, `idle` or `stopping`; `current` is the
 document being OCR'd (`null` between documents); times carry their UTC
-offset. It holds counts and document IDs only (no titles, text or keys) and
+offset. `retry` counts documents an error left queued (a failed download or
+update); `ocrd` can include them, since the OCR itself succeeded. It holds counts and document IDs only (no titles, text or keys) and
 needs no token. Like `/health`, it doesn't need a host port: reach it over the
 container network.
 
@@ -1092,9 +1120,13 @@ supported**:
   document, both write its content, and its count toward
   `PAPERLESS_MAX_RECOVERIES` goes up, so a healthy document can end up with
   the error tag.
-- The guard against running twice (a lock file in `/tmp`) only covers one
-  container. It doesn't see a second container, a second host, or the same
-  image started from both Compose and a Quadlet.
+- A lock file in `OCR_CACHE_DIR` stops a second worker that shares the cache
+  volume, but not one with its own volume or on another host.
+
+Workers for *different* paperless instances each need their own
+`OCR_CACHE_DIR` volume: cached text and crash counts are stored by document
+ID, which both instances use. A worker refuses to start on a cache that
+another one is using.
 
 Setting `PAPERLESS_RECOVER_STALE_CLAIMS=false` on every worker stops the
 first problem, but then nothing releases a document left claimed by a crash;
@@ -1110,11 +1142,17 @@ kept. The content goes in a separate `PATCH` just before (if the tag step
 then fails, the document stays queued and the retry rewrites the same
 cached text).
 
-With `PAPERLESS_ATOMIC_TAGS=false`, or when paperless has no `bulk_edit`
-endpoint, the worker sets tags the old way: it reads the current list,
+paperless 3.5 and later only *queue* a `bulk_edit` and make the change
+whenever their task queue gets to it, which can be minutes later during an
+import. The worker can't build on that, so it recognises these versions and
+changes tags the other way.
+
+With those versions, with `PAPERLESS_ATOMIC_TAGS=false`, or when paperless has
+no `bulk_edit` endpoint, the worker sets tags the old way: it reads the current list,
 changes its own tags and writes the whole list back. An edit made in
 paperless *between that read and the write* is then lost. That window is
 normally a few milliseconds, but can be as long as `PAPERLESS_HTTP_TIMEOUT`.
+Text and tags are written together in that case.
 
 Separately and by design, the worker *replaces* a document's content with
 the OCR text. A content edit made in paperless while the document is being
@@ -1310,6 +1348,21 @@ download failed (no internet, DNS, a full disk). The run stops before
 claiming anything, so every document stays queued, and the next run tries
 again. Model downloads go to `OCR_CACHE_DIR`; check it is a writable volume
 with free space.
+
+If it fails the same way on every run, a model download was probably
+interrupted (releases before this fix could leave half a model behind).
+Stop the worker and delete `paddlex/official_models` in `OCR_CACHE_DIR`; the
+next start downloads the models again.
+
+"PaddleOCR stopped working on document N" is the same situation in the middle
+of a run (a GPU reset, for example): a small test image failed too, so the
+run stops with everything still queued.
+
+### "was redirected ... and nothing was written"
+
+`PAPERLESS_BASE_URL` points at an address that redirects (usually `http://`
+to `https://` with a 301 or 302), which drops the text from the update. Set
+it to the final address. A 307 or 308 keeps the text and is followed.
 
 ### "OCR_CACHE_DIR ... is not writable"
 

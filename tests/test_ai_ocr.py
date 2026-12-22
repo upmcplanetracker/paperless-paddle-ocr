@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -12,6 +13,22 @@ from PIL import Image
 
 import ocr_worker
 import vision_llm
+from worker import (
+    accounts,
+    configuration,
+    http_api,
+    imaging,
+    ocr_cache,
+    paddle_engine,
+    paperless_api,
+    pipeline,
+    recognition,
+    runtime,
+    startup,
+    tag_config,
+    vision,
+    worker_status,
+)
 
 INPUT, AI, PROCESSING, PROCESSED, ERROR, DONE, OTHER = 7, 8, 11, 10, 30, 20, 99
 TAG_IDS = {
@@ -37,7 +54,7 @@ def _response(json_data=None, status_code=200, content=b"", headers=None):
 @pytest.fixture
 def ai_on(monkeypatch):
     """AI OCR enabled against a fake Ollama; real tag writes."""
-    cfg = ocr_worker.Config
+    cfg = configuration.Config
     monkeypatch.setattr(cfg, "PAPERLESS_DRY_RUN", False)
     monkeypatch.setattr(cfg, "PAPERLESS_INPUT_TAG", "to_ocr")
     monkeypatch.setattr(cfg, "PAPERLESS_AI_INPUT_TAG", "to_ocr_ai")
@@ -51,32 +68,34 @@ def ai_on(monkeypatch):
     monkeypatch.setattr(cfg, "AI_OCR_MODEL", "qwen2.5vl")
     monkeypatch.setattr(cfg, "AI_OCR_API_KEY", None)
     monkeypatch.setattr(cfg, "AI_OCR_NOTIFY_AFTER", 120)
-    monkeypatch.setattr(ocr_worker, "AI_HEALTH", ocr_worker.AIHealth())
-    monkeypatch.setattr(ocr_worker, "_AI_CLIENT", None)
-    monkeypatch.setattr(ocr_worker, "get_or_create_tag_id", lambda name: TAG_IDS.get(name) if name else None)
-    ocr_worker._TAG_ID_CACHE.clear()
+    monkeypatch.setattr(accounts, "AI_HEALTH", accounts.AIHealth())
+    monkeypatch.setattr(vision, "_AI_CLIENT", None)
+    monkeypatch.setattr(
+        paperless_api, "get_or_create_tag_id", lambda name: TAG_IDS.get(name) if name else None
+    )
+    paperless_api._TAG_ID_CACHE.clear()
 
 
 @pytest.fixture
 def doc_env(ai_on, monkeypatch, listed_tags_are_current, tmp_path):
     """process_document wired to fakes; returns (current tags, patch mock, extract calls)."""
-    monkeypatch.setattr(ocr_worker, "RECOVERY_LEDGER_PATH", tmp_path / "recoveries.json")
+    monkeypatch.setattr(configuration, "RECOVERY_LEDGER_PATH", tmp_path / "recoveries.json")
     monkeypatch.setattr(
-        ocr_worker.SESSION,
+        paperless_api.SESSION,
         "get",
         MagicMock(return_value=_response(content=b"%PDF-1.7", headers={"Content-Type": "application/pdf"})),
     )
     patch_mock = MagicMock(return_value=_response({}))
-    monkeypatch.setattr(ocr_worker.SESSION, "patch", patch_mock)
+    monkeypatch.setattr(paperless_api.SESSION, "patch", patch_mock)
     engine = MagicMock(side_effect=AssertionError("PaddleOCR must not be built for an AI document"))
-    monkeypatch.setattr(ocr_worker, "get_ocr_engine", engine)
+    monkeypatch.setattr(paddle_engine, "get_ocr_engine", engine)
     calls: list[dict] = []
 
     def fake_extract(_content, _mime, **kwargs):
         calls.append(kwargs)
         return "handwritten text"
 
-    monkeypatch.setattr(ocr_worker, "extract_text", fake_extract)
+    monkeypatch.setattr(recognition, "extract_text", fake_extract)
     return listed_tags_are_current, patch_mock, calls
 
 
@@ -84,20 +103,20 @@ def doc_env(ai_on, monkeypatch, listed_tags_are_current, tmp_path):
 
 
 def test_everything_is_inert_without_a_provider(monkeypatch):
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_INPUT_TAG", "to_ocr")
-    assert not ocr_worker.ai_enabled()
-    assert ocr_worker.ai_tag_name() is None
-    assert ocr_worker.resolve_ai_tag_id() is None
-    assert ocr_worker.input_tag_names() == ["to_ocr"]
+    monkeypatch.setattr(configuration.Config, "AI_OCR_PROVIDER", "")
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_INPUT_TAG", "to_ocr")
+    assert not tag_config.ai_enabled()
+    assert tag_config.ai_tag_name() is None
+    assert paperless_api.resolve_ai_tag_id() is None
+    assert tag_config.input_tag_names() == ["to_ocr"]
 
 
 def test_ai_tag_is_ignored_when_the_feature_is_off(monkeypatch, doc_env):
     """With no provider configured a to_ocr_ai tag means nothing."""
     current, _, calls = doc_env
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
+    monkeypatch.setattr(configuration.Config, "AI_OCR_PROVIDER", "")
 
-    ocr_worker.process_document({"id": 1, "title": "x", "tags": [AI]})
+    pipeline.process_document({"id": 1, "title": "x", "tags": [AI]})
 
     assert calls == []
     assert current[1] == [AI]
@@ -109,7 +128,7 @@ def test_ai_tag_is_ignored_when_the_feature_is_off(monkeypatch, doc_env):
 def test_ai_tagged_document_goes_to_the_llm_and_finishes_like_any_other(doc_env):
     current, patch_mock, calls = doc_env
 
-    ocr_worker.process_document({"id": 1, "title": "x", "tags": [AI, OTHER]})
+    pipeline.process_document({"id": 1, "title": "x", "tags": [AI, OTHER]})
 
     assert calls == [
         {
@@ -131,7 +150,7 @@ def test_both_tags_route_to_ai_and_both_are_removed(doc_env):
     carries both; the explicit AI tag wins and to_ocr must not linger."""
     current, _, calls = doc_env
 
-    ocr_worker.process_document({"id": 1, "title": "x", "tags": [INPUT, AI]})
+    pipeline.process_document({"id": 1, "title": "x", "tags": [INPUT, AI]})
 
     assert calls[0]["ai"] is True
     assert sorted(current[1]) == sorted([PROCESSED, DONE])
@@ -139,9 +158,9 @@ def test_both_tags_route_to_ai_and_both_are_removed(doc_env):
 
 def test_regular_tag_still_uses_paddle(monkeypatch, doc_env):
     current, _, calls = doc_env
-    monkeypatch.setattr(ocr_worker, "get_ocr_engine", lambda *_a, **_k: None)
+    monkeypatch.setattr(paddle_engine, "get_ocr_engine", lambda *_a, **_k: None)
 
-    ocr_worker.process_document({"id": 1, "title": "x", "tags": [INPUT]})
+    pipeline.process_document({"id": 1, "title": "x", "tags": [INPUT]})
 
     assert calls[0]["ai"] is False
     assert sorted(current[1]) == sorted([PROCESSED, DONE])
@@ -152,7 +171,7 @@ def test_ai_tag_reprocesses_a_document_paddle_already_did(doc_env):
     it badly: that explicit request must beat the processed-tag skip."""
     current, _, calls = doc_env
 
-    ocr_worker.process_document({"id": 1, "title": "x", "tags": [AI, PROCESSED, DONE]})
+    pipeline.process_document({"id": 1, "title": "x", "tags": [AI, PROCESSED, DONE]})
 
     assert len(calls) == 1
     assert AI not in current[1]
@@ -163,15 +182,15 @@ def test_a_document_that_lost_its_queue_tags_is_skipped(doc_env):
     """Candidate lists can be hours old; a doc whose tags were removed meanwhile is left alone."""
     _, _, calls = doc_env
 
-    ocr_worker.process_document({"id": 1, "title": "x", "tags": [OTHER]})
+    pipeline.process_document({"id": 1, "title": "x", "tags": [OTHER]})
 
     assert calls == []
 
 
 def test_ai_documents_use_a_distinct_result_cache_key(ai_on):
-    paddle = ocr_worker._result_cache_key("abc", {"lang": "en"})
-    ai = ocr_worker._result_cache_key("abc", {}, ai_signature=ocr_worker.ai_settings().signature())
-    other_model = ocr_worker._result_cache_key("abc", {}, ai_signature="other")
+    paddle = ocr_cache._result_cache_key("abc", {"lang": "en"})
+    ai = ocr_cache._result_cache_key("abc", {}, ai_signature=vision.ai_settings().signature())
+    other_model = ocr_cache._result_cache_key("abc", {}, ai_signature="other")
     assert len({paddle, ai, other_model}) == 3
 
 
@@ -184,9 +203,9 @@ def test_a_page_the_llm_rejects_error_tags_the_document(monkeypatch, doc_env):
     def reject(*_a, **_k):
         raise vision_llm.LLMRequestError("rejected the page (HTTP 400): too big")
 
-    monkeypatch.setattr(ocr_worker, "extract_text", reject)
+    monkeypatch.setattr(recognition, "extract_text", reject)
 
-    ocr_worker.process_document({"id": 1, "title": "x", "tags": [INPUT, AI, OTHER]})
+    pipeline.process_document({"id": 1, "title": "x", "tags": [INPUT, AI, OTHER]})
 
     # Both queue tags and the processing tag removed; error tag added.
     assert sorted(current[1]) == sorted([ERROR, OTHER])
@@ -198,14 +217,16 @@ def _down_run(monkeypatch, docs):
     def down(*_a, **_k):
         raise vision_llm.LLMUnavailableError("can't connect to ollama:11434")
 
-    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, ai=False, **k: down() if ai else "paddle text")
-    monkeypatch.setattr(ocr_worker, "recover_stale_claims", lambda: None)
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DELAY_SECONDS", 0)
-    monkeypatch.setattr(ocr_worker, "fetch_candidate_documents", lambda: docs)
-    monkeypatch.setattr(ocr_worker, "get_ocr_engine", lambda *a, **k: MagicMock())
+    monkeypatch.setattr(
+        recognition, "extract_text", lambda *a, ai=False, **k: down() if ai else "paddle text"
+    )
+    monkeypatch.setattr(pipeline, "recover_stale_claims", lambda: None)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_DELAY_SECONDS", 0)
+    monkeypatch.setattr(paperless_api, "fetch_candidate_documents", lambda: docs)
+    monkeypatch.setattr(paddle_engine, "get_ocr_engine", lambda *a, **k: MagicMock())
     seen = []
-    real = ocr_worker.process_document
-    monkeypatch.setattr(ocr_worker, "process_document", lambda d: seen.append(d["id"]) or real(d))
+    real = pipeline.process_document
+    monkeypatch.setattr(pipeline, "process_document", lambda d: seen.append(d["id"]) or real(d))
     return seen
 
 
@@ -218,16 +239,16 @@ def test_unreachable_backend_holds_ai_documents_but_still_processes_the_rest(mon
     ]
     seen = _down_run(monkeypatch, docs)
 
-    ocr_worker.run_once()  # must not raise
+    pipeline.run_once()  # must not raise
 
     assert seen == [1, 3]  # doc 2 held without being attempted; doc 3 (to_ocr) still ran
-    assert ocr_worker.AI_HEALTH.down
+    assert accounts.AI_HEALTH.down
 
 
 def test_held_document_keeps_its_queue_tag_and_claim_is_released(monkeypatch, doc_env):
     current, _, _ = doc_env
     _down_run(monkeypatch, [{"id": 1, "title": "a", "tags": [AI]}])
-    ocr_worker.run_once()
+    pipeline.run_once()
     assert current[1] == [AI]
 
 
@@ -236,9 +257,9 @@ def test_later_runs_hold_ai_documents_without_attempting_them(monkeypatch, doc_e
     seen = _down_run(monkeypatch, docs)
     probe = MagicMock(side_effect=vision_llm.LLMUnavailableError("still down"))
     monkeypatch.setattr(vision_llm.VisionLLMClient, "probe", probe)
-    ocr_worker.AI_HEALTH.mark_down()
+    accounts.AI_HEALTH.mark_down()
 
-    ocr_worker.run_once()
+    pipeline.run_once()
 
     assert seen == []
     probe.assert_called_once()
@@ -248,13 +269,13 @@ def test_recovery_resumes_ai_documents(monkeypatch, doc_env):
     docs = [{"id": 1, "title": "a", "tags": [AI]}]
     seen = _down_run(monkeypatch, docs)
     monkeypatch.setattr(vision_llm.VisionLLMClient, "probe", lambda self: 0.1)
-    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "ok")
-    ocr_worker.AI_HEALTH.mark_down()
+    monkeypatch.setattr(recognition, "extract_text", lambda *a, **k: "ok")
+    accounts.AI_HEALTH.mark_down()
 
-    ocr_worker.run_once()
+    pipeline.run_once()
 
     assert seen == [1]
-    assert not ocr_worker.AI_HEALTH.down
+    assert not accounts.AI_HEALTH.down
 
 
 def test_outage_note_is_posted_once_after_the_delay(monkeypatch, doc_env):
@@ -264,17 +285,17 @@ def test_outage_note_is_posted_once_after_the_delay(monkeypatch, doc_env):
         vision_llm.VisionLLMClient, "probe", MagicMock(side_effect=vision_llm.LLMUnavailableError("x"))
     )
     post = MagicMock(return_value=_response({}))
-    monkeypatch.setattr(ocr_worker.SESSION, "post", post)
+    monkeypatch.setattr(paperless_api.SESSION, "post", post)
     clock = [1000.0]
-    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
 
-    ocr_worker.run_once()  # outage starts now: under 120s, no note
+    pipeline.run_once()  # outage starts now: under 120s, no note
     post.assert_not_called()
 
     clock[0] += 121
-    ocr_worker.run_once()  # long enough: one note on the first held document
-    ocr_worker.run_once()  # same outage: no second note
-    ocr_worker.run_once()
+    pipeline.run_once()  # long enough: one note on the first held document
+    pipeline.run_once()  # same outage: no second note
+    pipeline.run_once()
 
     assert post.call_count == 1
     url = post.call_args.args[0]
@@ -288,8 +309,8 @@ def test_outage_note_is_posted_once_after_the_delay(monkeypatch, doc_env):
 def test_outage_note_is_not_reposted_after_a_restart(monkeypatch, doc_env, tmp_path):
     marker = tmp_path / "ai-outage-noted"
     clock = [1000.0]
-    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: clock[0])
-    first = ocr_worker.AIHealth(marker)
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    first = accounts.AIHealth(marker)
     first.mark_down()
     clock[0] += 200
     assert first.claim_notice() is True
@@ -297,7 +318,7 @@ def test_outage_note_is_not_reposted_after_a_restart(monkeypatch, doc_env, tmp_p
     first.confirm_notice()
     assert marker.exists()
 
-    restarted = ocr_worker.AIHealth(marker)  # same outage, new process
+    restarted = accounts.AIHealth(marker)  # same outage, new process
     restarted.mark_down()
     clock[0] += 200
     assert restarted.claim_notice() is False
@@ -311,9 +332,9 @@ def test_outage_note_is_not_reposted_after_a_restart(monkeypatch, doc_env, tmp_p
 
 def test_failed_note_clears_the_marker(monkeypatch, doc_env, tmp_path):
     marker = tmp_path / "m"
-    health = ocr_worker.AIHealth(marker)
+    health = accounts.AIHealth(marker)
     health.mark_down()
-    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: health.down_since + 500)
+    monkeypatch.setattr(time, "monotonic", lambda: health.down_since + 500)
     assert health.claim_notice()
     health.release_notice()
     assert not marker.exists() and health.claim_notice()
@@ -324,13 +345,13 @@ def test_restart_before_the_note_is_posted_still_posts_it(monkeypatch, doc_env, 
     suppressed the note for the whole outage."""
     marker = tmp_path / "ai-outage-noted"
     clock = [1000.0]
-    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: clock[0])
-    first = ocr_worker.AIHealth(marker)
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    first = accounts.AIHealth(marker)
     first.mark_down()
     clock[0] += 200
     assert first.claim_notice() is True  # ...and the process dies before posting
 
-    restarted = ocr_worker.AIHealth(marker)
+    restarted = accounts.AIHealth(marker)
     restarted.mark_down()
     clock[0] += 200
     assert restarted.claim_notice() is True
@@ -339,41 +360,41 @@ def test_restart_before_the_note_is_posted_still_posts_it(monkeypatch, doc_env, 
 def test_note_goes_on_the_document_that_was_held(monkeypatch, doc_env):
     """AI dies on doc 2 after doc 1 succeeded: the note belongs on doc 2."""
     docs = [{"id": 1, "title": "a", "tags": [AI]}, {"id": 2, "title": "b", "tags": [AI]}]
-    monkeypatch.setattr(ocr_worker, "recover_stale_claims", lambda: None)
-    monkeypatch.setattr(ocr_worker, "fetch_candidate_documents", lambda: docs)
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_NOTIFY_AFTER", 1)
-    ocr_worker.AI_HEALTH.down_since = None
-    calls = iter([None, ocr_worker.AIBackendUnavailableError("down")])
+    monkeypatch.setattr(pipeline, "recover_stale_claims", lambda: None)
+    monkeypatch.setattr(paperless_api, "fetch_candidate_documents", lambda: docs)
+    monkeypatch.setattr(configuration.Config, "AI_OCR_NOTIFY_AFTER", 1)
+    accounts.AI_HEALTH.down_since = None
+    calls = iter([None, runtime.AIBackendUnavailableError("down")])
 
     def process(doc):
         outcome = next(calls)
         if outcome:
-            ocr_worker.AI_HEALTH.down_since = 0.0  # down long enough already
+            accounts.AI_HEALTH.down_since = 0.0  # down long enough already
             raise outcome
 
-    monkeypatch.setattr(ocr_worker, "process_document", process)
+    monkeypatch.setattr(pipeline, "process_document", process)
     noted = []
-    monkeypatch.setattr(ocr_worker, "notify_ai_down", noted.append)
-    ocr_worker.run_once()
+    monkeypatch.setattr(vision, "notify_ai_down", noted.append)
+    pipeline.run_once()
     assert noted == [2]
 
 
 def test_successful_ai_document_clears_a_stale_outage(monkeypatch, doc_env, tmp_path):
     marker = tmp_path / "m"
     marker.touch()
-    monkeypatch.setattr(ocr_worker, "AI_HEALTH", ocr_worker.AIHealth(marker))
-    ocr_worker.AI_HEALTH.mark_down()
-    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "text")
-    ocr_worker.process_document({"id": 9, "title": "t", "tags": [AI]})
-    assert not ocr_worker.AI_HEALTH.down and not marker.exists()
+    monkeypatch.setattr(accounts, "AI_HEALTH", accounts.AIHealth(marker))
+    accounts.AI_HEALTH.mark_down()
+    monkeypatch.setattr(recognition, "extract_text", lambda *a, **k: "text")
+    pipeline.process_document({"id": 9, "title": "t", "tags": [AI]})
+    assert not accounts.AI_HEALTH.down and not marker.exists()
 
 
 def test_a_new_outage_after_recovery_gets_a_new_note(monkeypatch, doc_env):
     post = MagicMock(return_value=_response({}))
-    monkeypatch.setattr(ocr_worker.SESSION, "post", post)
+    monkeypatch.setattr(paperless_api.SESSION, "post", post)
     clock = [1000.0]
-    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: clock[0])
-    health = ocr_worker.AI_HEALTH
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    health = accounts.AI_HEALTH
     health.mark_down()
     clock[0] += 200
     assert health.claim_notice() is True
@@ -387,39 +408,39 @@ def test_a_new_outage_after_recovery_gets_a_new_note(monkeypatch, doc_env):
 def test_failed_note_is_retried_next_run(monkeypatch, doc_env):
     import requests
 
-    ocr_worker.AI_HEALTH.mark_down()
-    monkeypatch.setattr(ocr_worker.SESSION, "post", MagicMock(side_effect=requests.ConnectionError("no")))
-    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: ocr_worker.AI_HEALTH.down_since + 500)
-    assert ocr_worker.AI_HEALTH.claim_notice()
-    ocr_worker.notify_ai_down(1)  # must not raise
-    assert ocr_worker.AI_HEALTH.claim_notice()  # released for another attempt
+    accounts.AI_HEALTH.mark_down()
+    monkeypatch.setattr(paperless_api.SESSION, "post", MagicMock(side_effect=requests.ConnectionError("no")))
+    monkeypatch.setattr(time, "monotonic", lambda: accounts.AI_HEALTH.down_since + 500)
+    assert accounts.AI_HEALTH.claim_notice()
+    vision.notify_ai_down(1)  # must not raise
+    assert accounts.AI_HEALTH.claim_notice()  # released for another attempt
 
 
 def test_notify_after_zero_never_posts(monkeypatch, doc_env):
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_NOTIFY_AFTER", 0)
-    ocr_worker.AI_HEALTH.mark_down()
-    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: ocr_worker.AI_HEALTH.down_since + 10_000)
-    assert ocr_worker.AI_HEALTH.claim_notice() is False
+    monkeypatch.setattr(configuration.Config, "AI_OCR_NOTIFY_AFTER", 0)
+    accounts.AI_HEALTH.mark_down()
+    monkeypatch.setattr(time, "monotonic", lambda: accounts.AI_HEALTH.down_since + 10_000)
+    assert accounts.AI_HEALTH.claim_notice() is False
 
 
 def test_dry_run_posts_no_note(monkeypatch, doc_env):
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DRY_RUN", True)
-    ocr_worker.AI_HEALTH.mark_down()
-    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: ocr_worker.AI_HEALTH.down_since + 500)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_DRY_RUN", True)
+    accounts.AI_HEALTH.mark_down()
+    monkeypatch.setattr(time, "monotonic", lambda: accounts.AI_HEALTH.down_since + 500)
     monkeypatch.setattr(
         vision_llm.VisionLLMClient, "probe", MagicMock(side_effect=vision_llm.LLMUnavailableError("x"))
     )
     post = MagicMock()
-    monkeypatch.setattr(ocr_worker.SESSION, "post", post)
-    assert ocr_worker.ai_gate([{"id": 1}]) is False
+    monkeypatch.setattr(paperless_api.SESSION, "post", post)
+    assert vision.ai_gate([{"id": 1}]) is False
     post.assert_not_called()
 
 
 def test_dry_run_changes_nothing(monkeypatch, doc_env):
     current, patch_mock, calls = doc_env
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DRY_RUN", True)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_DRY_RUN", True)
 
-    ocr_worker.process_document({"id": 1, "title": "x", "tags": [AI]})
+    pipeline.process_document({"id": 1, "title": "x", "tags": [AI]})
 
     assert len(calls) == 1
     patch_mock.assert_not_called()
@@ -436,10 +457,10 @@ def _png() -> bytes:
 
 def test_extract_text_sends_every_page_to_the_llm(monkeypatch, ai_on):
     pages = [Image.new("RGBA", (30, 20)) for _ in range(3)]
-    monkeypatch.setattr(ocr_worker, "pdf_page_count", lambda *_a: 3)
+    monkeypatch.setattr(imaging, "pdf_page_count", lambda *_a: 3)
     dpis = []
     monkeypatch.setattr(
-        ocr_worker,
+        imaging,
         "iter_pdf_page_images",
         lambda _b, dpi, *_a, **_k: dpis.append(dpi) or iter(enumerate(pages, 1)),
     )
@@ -449,10 +470,10 @@ def test_extract_text_sends_every_page_to_the_llm(monkeypatch, ai_on):
         sent.append(img.mode) or f"p{len(sent)}",
         vision_llm.Usage(),
     )
-    monkeypatch.setattr(ocr_worker, "get_ai_client", lambda *_a: client)
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_DPI", 111)
+    monkeypatch.setattr(vision, "get_ai_client", lambda *_a: client)
+    monkeypatch.setattr(configuration.Config, "AI_OCR_DPI", 111)
 
-    text = ocr_worker.extract_text(b"%PDF", "application/pdf", doc_id=1, ai=True)
+    text = recognition.extract_text(b"%PDF", "application/pdf", doc_id=1, ai=True)
 
     assert text == "p1\n\np2\n\np3"
     assert dpis == [111]
@@ -460,28 +481,28 @@ def test_extract_text_sends_every_page_to_the_llm(monkeypatch, ai_on):
 
 
 def test_extract_text_page_limit_stops_before_any_page_is_sent(monkeypatch, ai_on):
-    monkeypatch.setattr(ocr_worker, "pdf_page_count", lambda *_a: 500)
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_MAX_PAGES", 100)
+    monkeypatch.setattr(imaging, "pdf_page_count", lambda *_a: 500)
+    monkeypatch.setattr(configuration.Config, "AI_OCR_MAX_PAGES", 100)
     client = MagicMock()
-    monkeypatch.setattr(ocr_worker, "get_ai_client", lambda *_a: client)
+    monkeypatch.setattr(vision, "get_ai_client", lambda *_a: client)
 
-    with pytest.raises(ocr_worker.AIPageLimitError, match="AI_OCR_MAX_PAGES=100"):
-        ocr_worker.extract_text(b"%PDF", "application/pdf", doc_id=1, ai=True)
+    with pytest.raises(runtime.AIPageLimitError, match="AI_OCR_MAX_PAGES=100"):
+        recognition.extract_text(b"%PDF", "application/pdf", doc_id=1, ai=True)
 
     client.transcribe.assert_not_called()
 
 
 def test_page_limit_of_zero_means_unlimited(monkeypatch, ai_on):
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_MAX_PAGES", 0)
+    monkeypatch.setattr(configuration.Config, "AI_OCR_MAX_PAGES", 0)
     client = MagicMock()
     client.transcribe_with_usage.return_value = ("ok", vision_llm.Usage())
-    monkeypatch.setattr(ocr_worker, "get_ai_client", lambda *_a: client)
-    assert ocr_worker.extract_text(_png(), "image/png", doc_id=1, ai=True) == "ok"
+    monkeypatch.setattr(vision, "get_ai_client", lambda *_a: client)
+    assert recognition.extract_text(_png(), "image/png", doc_id=1, ai=True) == "ok"
 
 
 def test_ai_client_never_sees_the_paperless_token(ai_on):
-    client = ocr_worker.get_ai_client()
-    assert client._session is not ocr_worker.SESSION
+    client = vision.get_ai_client()
+    assert client._session is not paperless_api.SESSION
     assert "Authorization" not in client._session.headers
 
 
@@ -496,7 +517,7 @@ def _serve_lists(monkeypatch, by_tag):
         seen.append(dict(params))
         return _response({"results": by_tag[params["tags__id"]], "next": None})
 
-    monkeypatch.setattr(ocr_worker.SESSION, "get", MagicMock(side_effect=get))
+    monkeypatch.setattr(paperless_api.SESSION, "get", MagicMock(side_effect=get))
     return seen
 
 
@@ -512,7 +533,7 @@ def test_candidates_include_ai_tagged_documents_even_if_already_processed(monkey
         },
     )
 
-    docs = ocr_worker.fetch_candidate_documents()
+    docs = paperless_api.fetch_candidate_documents()
 
     assert [d["id"] for d in docs] == [1, 2, 3]  # merged, de-duplicated, in id order
     regular, ai = seen
@@ -521,9 +542,9 @@ def test_candidates_include_ai_tagged_documents_even_if_already_processed(monkey
 
 
 def test_candidates_are_unchanged_without_ai(monkeypatch, ai_on):
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
+    monkeypatch.setattr(configuration.Config, "AI_OCR_PROVIDER", "")
     seen = _serve_lists(monkeypatch, {INPUT: [{"id": 1, "title": "a", "tags": [INPUT]}]})
-    assert [d["id"] for d in ocr_worker.fetch_candidate_documents()] == [1]
+    assert [d["id"] for d in paperless_api.fetch_candidate_documents()] == [1]
     assert len(seen) == 1
 
 
@@ -531,9 +552,9 @@ def test_candidates_are_unchanged_without_ai(monkeypatch, ai_on):
 
 
 def test_stale_claim_recovery_covers_ai_documents(monkeypatch, ai_on, tmp_path):
-    monkeypatch.setattr(ocr_worker, "RECOVERY_LEDGER_PATH", tmp_path / "recoveries.json")
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_RECOVER_STALE_CLAIMS", True)
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_MAX_RECOVERIES", 3)
+    monkeypatch.setattr(configuration, "RECOVERY_LEDGER_PATH", tmp_path / "recoveries.json")
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_RECOVER_STALE_CLAIMS", True)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_MAX_RECOVERIES", 3)
     docs = [
         {"id": 1, "title": "ai only", "tags": [AI, PROCESSING]},  # claimed AI doc: no to_ocr on it
         {"id": 2, "title": "regular", "tags": [INPUT, PROCESSING]},
@@ -546,11 +567,11 @@ def test_stale_claim_recovery_covers_ai_documents(monkeypatch, ai_on, tmp_path):
         doc = next(d for d in docs if d["id"] == int(url.rstrip("/").rsplit("/", 1)[1]))
         return _response({"id": doc["id"], "tags": list(doc["tags"])})
 
-    monkeypatch.setattr(ocr_worker.SESSION, "get", MagicMock(side_effect=get))
+    monkeypatch.setattr(paperless_api.SESSION, "get", MagicMock(side_effect=get))
     patch_mock = MagicMock(return_value=_response({}))
-    monkeypatch.setattr(ocr_worker.SESSION, "patch", patch_mock)
+    monkeypatch.setattr(paperless_api.SESSION, "patch", patch_mock)
 
-    ocr_worker.recover_stale_claims()
+    pipeline.recover_stale_claims()
 
     patched = {
         c.args[0].rstrip("/").rsplit("/", 1)[1]: c.kwargs["json"]["tags"] for c in patch_mock.call_args_list
@@ -562,9 +583,9 @@ def test_stale_claim_recovery_covers_ai_documents(monkeypatch, ai_on, tmp_path):
 def test_stale_give_up_removes_both_queue_tags(monkeypatch, ai_on, tmp_path):
     ledger = tmp_path / "recoveries.json"
     ledger.write_text(json.dumps({"1": 3}))
-    monkeypatch.setattr(ocr_worker, "RECOVERY_LEDGER_PATH", ledger)
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_RECOVER_STALE_CLAIMS", True)
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_MAX_RECOVERIES", 3)
+    monkeypatch.setattr(configuration, "RECOVERY_LEDGER_PATH", ledger)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_RECOVER_STALE_CLAIMS", True)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_MAX_RECOVERIES", 3)
     docs = [{"id": 1, "title": "x", "tags": [INPUT, AI, PROCESSING, OTHER]}]
 
     def get(url, params=None, **_k):
@@ -572,11 +593,11 @@ def test_stale_give_up_removes_both_queue_tags(monkeypatch, ai_on, tmp_path):
             return _response({"results": docs, "next": None})
         return _response({"id": 1, "tags": list(docs[0]["tags"])})
 
-    monkeypatch.setattr(ocr_worker.SESSION, "get", MagicMock(side_effect=get))
+    monkeypatch.setattr(paperless_api.SESSION, "get", MagicMock(side_effect=get))
     patch_mock = MagicMock(return_value=_response({}))
-    monkeypatch.setattr(ocr_worker.SESSION, "patch", patch_mock)
+    monkeypatch.setattr(paperless_api.SESSION, "patch", patch_mock)
 
-    ocr_worker.recover_stale_claims()
+    pipeline.recover_stale_claims()
 
     assert patch_mock.call_args.kwargs["json"]["tags"] == [ERROR, OTHER]
 
@@ -585,20 +606,20 @@ def test_stale_give_up_removes_both_queue_tags(monkeypatch, ai_on, tmp_path):
 
 
 def test_valid_ai_config_has_no_problems(ai_on):
-    assert ocr_worker.validate_ai_config() == []
-    assert ocr_worker.validate_runtime_config() == []
+    assert startup.validate_ai_config() == []
+    assert startup.validate_runtime_config() == []
 
 
 def test_ai_config_is_not_checked_when_off(monkeypatch, ai_on):
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_MODEL", "")
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_BASE_URL", "")
-    assert ocr_worker.validate_ai_config() == []
+    monkeypatch.setattr(configuration.Config, "AI_OCR_PROVIDER", "")
+    monkeypatch.setattr(configuration.Config, "AI_OCR_MODEL", "")
+    monkeypatch.setattr(configuration.Config, "AI_OCR_BASE_URL", "")
+    assert startup.validate_ai_config() == []
 
 
 def test_ai_settings_without_a_provider_are_an_error_not_silently_off(monkeypatch, ai_on):
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
-    (error,) = ocr_worker.validate_ai_config()
+    monkeypatch.setattr(configuration.Config, "AI_OCR_PROVIDER", "")
+    (error,) = startup.validate_ai_config()
     assert "AI_OCR_MODEL" in error
     assert "AI_OCR_PROVIDER" in error
 
@@ -623,37 +644,41 @@ def test_ai_settings_without_a_provider_are_an_error_not_silently_off(monkeypatc
     ],
 )
 def test_invalid_ai_config_is_reported(monkeypatch, ai_on, attr, value, needle):
-    monkeypatch.setattr(ocr_worker.Config, attr, value)
-    errors = ocr_worker.validate_ai_config()
+    monkeypatch.setattr(configuration.Config, attr, value)
+    errors = startup.validate_ai_config()
     assert any(needle in e for e in errors), errors
 
 
 def test_hosted_provider_needs_a_key(monkeypatch, ai_on):
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "anthropic")
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_BASE_URL", "")
-    assert any("AI_OCR_API_KEY" in e for e in ocr_worker.validate_ai_config())
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_API_KEY", "k")
-    assert ocr_worker.validate_ai_config() == []
+    monkeypatch.setattr(configuration.Config, "AI_OCR_PROVIDER", "anthropic")
+    monkeypatch.setattr(configuration.Config, "AI_OCR_BASE_URL", "")
+    assert any("AI_OCR_API_KEY" in e for e in startup.validate_ai_config())
+    monkeypatch.setattr(configuration.Config, "AI_OCR_API_KEY", "k")
+    assert startup.validate_ai_config() == []
 
 
 def test_ai_tag_must_differ_from_the_other_tags(monkeypatch, ai_on):
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_AI_INPUT_TAG", "to_ocr")
-    assert any("PAPERLESS_AI_INPUT_TAG" in e for e in ocr_worker.validate_runtime_config())
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_AI_INPUT_TAG", "to_ocr")
+    assert any("PAPERLESS_AI_INPUT_TAG" in e for e in startup.validate_runtime_config())
 
 
 def test_startup_creates_the_ai_tag(monkeypatch, ai_on):
     created = []
-    monkeypatch.setattr(ocr_worker, "get_or_create_tag_id", lambda name: created.append(name))
-    ocr_worker.ensure_model_tags_exist()
+    monkeypatch.setattr(paperless_api, "get_or_create_tag_id", lambda name: created.append(name))
+    startup.ensure_model_tags_exist()
     assert "to_ocr_ai" in created
 
 
 def _banner(monkeypatch, caplog):
     """Run main() up to the point where startup stops, and return the log text."""
-    caplog.set_level("INFO", logger=ocr_worker.logger.name)
-    for name in ("acquire_singleton_lock", "wait_for_paperless", "start_health_server"):
-        monkeypatch.setattr(ocr_worker, name, lambda: None)
-    monkeypatch.setattr(ocr_worker, "preload_custom_ocr_engine", ocr_worker.SHUTDOWN.set)
+    caplog.set_level("INFO", logger=runtime.logger.name)
+    for module, name in (
+        (startup, "acquire_singleton_lock"),
+        (paperless_api, "wait_for_paperless"),
+        (http_api, "start_health_server"),
+    ):
+        monkeypatch.setattr(module, name, lambda: None)
+    monkeypatch.setattr(startup, "preload_custom_ocr_engine", runtime.SHUTDOWN.set)
     ocr_worker.main()
     return caplog.text
 
@@ -665,7 +690,7 @@ def test_startup_logs_the_builtin_prompt(monkeypatch, ai_on, caplog):
 
 
 def test_startup_logs_a_custom_prompt(monkeypatch, ai_on, caplog):
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROMPT", "Read\nthe page.")
+    monkeypatch.setattr(configuration.Config, "AI_OCR_PROMPT", "Read\nthe page.")
     text = _banner(monkeypatch, caplog)
     assert "custom (AI_OCR_PROMPT)" in text
     assert "AI_OCR PROMPT TEXT     : Read the page." in text
@@ -680,16 +705,16 @@ def _probe_client(outcomes):
 
 
 def test_probe_logs_connected_once_the_backend_answers(ai_on, caplog):
-    caplog.set_level("INFO", logger=ocr_worker.logger.name)
-    assert ocr_worker.probe_ai_backend(_probe_client([0.4])) is True
+    caplog.set_level("INFO", logger=runtime.logger.name)
+    assert vision.probe_ai_backend(_probe_client([0.4])) is True
     assert "AI OCR: connected" in caplog.text
 
 
 def test_probe_retries_until_the_backend_comes_up(monkeypatch, ai_on, caplog):
     waits = []
-    monkeypatch.setattr(ocr_worker.SHUTDOWN, "wait", lambda t=None: waits.append(t) or False)
+    monkeypatch.setattr(runtime.SHUTDOWN, "wait", lambda t=None: waits.append(t) or False)
     outcomes = [vision_llm.LLMUnavailableError("down"), vision_llm.LLMRequestError("busy"), 0.2]
-    assert ocr_worker.probe_ai_backend(_probe_client(outcomes)) is True
+    assert vision.probe_ai_backend(_probe_client(outcomes)) is True
     assert waits == [5.0, 10.0]
     assert caplog.text.count("NOT connected") == 2
     assert "unreachable" in caplog.text and "rejected the test page" in caplog.text
@@ -697,36 +722,36 @@ def test_probe_retries_until_the_backend_comes_up(monkeypatch, ai_on, caplog):
 
 def test_probe_backoff_is_capped(monkeypatch, ai_on):
     waits = []
-    monkeypatch.setattr(ocr_worker.SHUTDOWN, "wait", lambda t=None: waits.append(t) or False)
+    monkeypatch.setattr(runtime.SHUTDOWN, "wait", lambda t=None: waits.append(t) or False)
     outcomes = [vision_llm.LLMUnavailableError("down")] * 6 + [0.1]
-    ocr_worker.probe_ai_backend(_probe_client(outcomes))
+    vision.probe_ai_backend(_probe_client(outcomes))
     assert waits == [5.0, 10.0, 20.0, 40.0, 60.0, 60.0]
 
 
 def test_probe_stops_on_shutdown(monkeypatch, ai_on):
-    monkeypatch.setattr(ocr_worker.SHUTDOWN, "wait", lambda t=None: True)
+    monkeypatch.setattr(runtime.SHUTDOWN, "wait", lambda t=None: True)
     client = _probe_client([vision_llm.LLMUnavailableError("down")])
-    assert ocr_worker.probe_ai_backend(client) is False
+    assert vision.probe_ai_backend(client) is False
     assert client.probe.call_count == 1
 
 
 def test_probe_thread_only_starts_when_enabled(monkeypatch, ai_on):
     started = []
-    monkeypatch.setattr(ocr_worker, "probe_ai_backend", lambda *a: started.append(1))
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_STARTUP_CHECK", False)
-    assert ocr_worker.start_ai_probe() == []
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_STARTUP_CHECK", True)
-    for thread in ocr_worker.start_ai_probe():
+    monkeypatch.setattr(vision, "probe_ai_backend", lambda *a: started.append(1))
+    monkeypatch.setattr(configuration.Config, "AI_OCR_STARTUP_CHECK", False)
+    assert vision.start_ai_probe() == []
+    monkeypatch.setattr(configuration.Config, "AI_OCR_STARTUP_CHECK", True)
+    for thread in vision.start_ai_probe():
         thread.join(2)
     assert started == [1]
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
-    assert ocr_worker.start_ai_probe() == []
+    monkeypatch.setattr(configuration.Config, "AI_OCR_PROVIDER", "")
+    assert vision.start_ai_probe() == []
 
 
 def test_client_probe_sends_a_real_request(ai_on):
     session = MagicMock()
     session.post.return_value = _response({"message": {"content": "[[NO_TEXT]]"}, "done_reason": "stop"})
-    client = vision_llm.VisionLLMClient(ocr_worker.ai_settings(), session=session)
+    client = vision_llm.VisionLLMClient(vision.ai_settings(), session=session)
     assert client.probe() >= 0
     assert session.post.call_count == 1
 
@@ -740,8 +765,8 @@ def test_view_only_document_is_skipped_quietly(monkeypatch, doc_env, caplog):
     forbidden.status_code = 403
     forbidden.raise_for_status.side_effect = requests.HTTPError("403", response=forbidden)
     patch_mock.return_value = forbidden
-    caplog.set_level("INFO", logger=ocr_worker.logger.name)
-    ocr_worker.process_document({"id": 3, "title": "shared", "tags": [AI]})
+    caplog.set_level("INFO", logger=runtime.logger.name)
+    pipeline.process_document({"id": 3, "title": "shared", "tags": [AI]})
     assert calls == []  # never OCR'd
     assert "may view but not change" in caplog.text
     assert not [r for r in caplog.records if r.levelname == "ERROR"]
@@ -752,17 +777,17 @@ def test_view_only_document_is_skipped_quietly(monkeypatch, doc_env, caplog):
 
 def _recognizer(monkeypatch, pages, *, fallback=True, paddle=("", None)):
     """An AIPageRecognizer fed ``pages`` (text or an exception per page) and a fake PaddleOCR."""
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_FALLBACK", fallback)
+    monkeypatch.setattr(configuration.Config, "AI_OCR_FALLBACK", fallback)
     client = MagicMock()
     client.transcribe_with_usage.side_effect = [
         p if isinstance(p, Exception) else (p, vision_llm.Usage(100, 10)) for p in pages
     ]
     engine_calls: list[int] = []
-    monkeypatch.setattr(ocr_worker, "get_ocr_engine", lambda *_a: engine_calls.append(1) or "engine")
+    monkeypatch.setattr(paddle_engine, "get_ocr_engine", lambda *_a: engine_calls.append(1) or "engine")
     paddle_calls: list[Image.Image] = []
-    monkeypatch.setattr(ocr_worker, "ocr_image", lambda _e, img: paddle_calls.append(img) or paddle)
-    stats = ocr_worker.AIDocStats(model="m")
-    return ocr_worker.AIPageRecognizer(client, stats, doc_id=5), stats, engine_calls, paddle_calls
+    monkeypatch.setattr(paddle_engine, "ocr_image", lambda _e, img: paddle_calls.append(img) or paddle)
+    stats = runtime.AIDocStats(model="m")
+    return recognition.AIPageRecognizer(client, stats, doc_id=5), stats, engine_calls, paddle_calls
 
 
 def test_empty_llm_page_is_retried_with_paddle(monkeypatch, ai_on):
@@ -799,7 +824,7 @@ def test_a_rejected_request_is_not_hidden_by_the_fallback(monkeypatch, ai_on):
 
 def test_a_broken_paddle_engine_never_fails_the_document(monkeypatch, ai_on, caplog):
     rec, stats, *_ = _recognizer(monkeypatch, ["", ""])
-    monkeypatch.setattr(ocr_worker, "get_ocr_engine", MagicMock(side_effect=RuntimeError("no model")))
+    monkeypatch.setattr(paddle_engine, "get_ocr_engine", MagicMock(side_effect=RuntimeError("no model")))
     assert rec(Image.new("RGB", (20, 20)))[0] == ""
     assert rec(Image.new("RGB", (20, 20)))[0] == ""
     assert caplog.text.count("fallback unavailable") == 1  # warned once, not per page
@@ -807,7 +832,7 @@ def test_a_broken_paddle_engine_never_fails_the_document(monkeypatch, ai_on, cap
 
 
 def test_resumed_pages_keep_the_page_numbers_right(monkeypatch, ai_on, caplog):
-    caplog.set_level("INFO", logger=ocr_worker.logger.name)
+    caplog.set_level("INFO", logger=runtime.logger.name)
     rec, *_ = _recognizer(monkeypatch, [""], paddle=("x", None))
     rec.page = 3  # extract_text sets this when a checkpoint supplied pages 1-3
     rec(Image.new("RGB", (20, 20)))
@@ -818,7 +843,7 @@ def test_resumed_pages_keep_the_page_numbers_right(monkeypatch, ai_on, caplog):
 
 
 def test_doc_stats_line_reports_pages_time_tokens_and_fallbacks():
-    stats = ocr_worker.AIDocStats(
+    stats = runtime.AIDocStats(
         model="qwen-7b",
         tag="to_ocr_ai_hq",
         pages=4,
@@ -836,7 +861,7 @@ def test_doc_stats_line_reports_pages_time_tokens_and_fallbacks():
 
 
 def test_doc_stats_say_when_the_backend_reports_no_tokens():
-    assert "tokens in/out not reported" in ocr_worker.AIDocStats(model="m", pages=1).describe()
+    assert "tokens in/out not reported" in runtime.AIDocStats(model="m", pages=1).describe()
 
 
 def test_recognizer_accumulates_tokens_and_time(monkeypatch, ai_on):
@@ -847,17 +872,17 @@ def test_recognizer_accumulates_tokens_and_time(monkeypatch, ai_on):
 
 
 def test_idle_run_logs_one_short_line(ai_on, caplog):
-    caplog.set_level("INFO", logger=ocr_worker.logger.name)
-    ocr_worker.log_run_summary(ocr_worker.RunStats())
+    caplog.set_level("INFO", logger=runtime.logger.name)
+    worker_status.log_run_summary(runtime.RunStats())
     assert caplog.text.count("Run summary") == 1
     assert "nothing processed" in caplog.text
 
 
 def test_run_summary_lists_engines_failures_held_and_ai_usage(ai_on, caplog):
-    caplog.set_level("INFO", logger=ocr_worker.logger.name)
-    stats = ocr_worker.RunStats(docs_paddle=3, docs_ai=2, docs_failed=1, docs_held=4, docs_cached=1)
+    caplog.set_level("INFO", logger=runtime.logger.name)
+    stats = runtime.RunStats(docs_paddle=3, docs_ai=2, docs_failed=1, docs_held=4, docs_cached=1)
     stats.add_ai(
-        ocr_worker.AIDocStats(
+        runtime.AIDocStats(
             model="m",
             pages=6,
             seconds=30.0,
@@ -869,7 +894,7 @@ def test_run_summary_lists_engines_failures_held_and_ai_usage(ai_on, caplog):
     )
     stats.ai_errors = 1
     stats.paddle_seconds += 12.0
-    ocr_worker.log_run_summary(stats)
+    worker_status.log_run_summary(stats)
     text = caplog.text
     assert "5 OCR'd (3 PaddleOCR, 2 AI)" in text
     assert "1 from cache, 1 failed, 4 held (AI unreachable)" in text
@@ -879,25 +904,25 @@ def test_run_summary_lists_engines_failures_held_and_ai_usage(ai_on, caplog):
 
 
 def test_run_users_resets_and_logs_the_summary(monkeypatch, ai_on, caplog):
-    caplog.set_level("INFO", logger=ocr_worker.logger.name)
-    ocr_worker.RUN_STATS.docs_paddle = 99  # left over from an earlier run
-    monkeypatch.setattr(ocr_worker, "run_once", lambda: ocr_worker.RUN_STATS.__setattr__("docs_ai", 1))
-    ocr_worker.run_users([])
+    caplog.set_level("INFO", logger=runtime.logger.name)
+    runtime.RUN_STATS.docs_paddle = 99  # left over from an earlier run
+    monkeypatch.setattr(pipeline, "run_once", lambda: runtime.RUN_STATS.__setattr__("docs_ai", 1))
+    pipeline.run_users([])
     assert "1 OCR'd (0 PaddleOCR, 1 AI)" in caplog.text
 
 
 def test_run_summary_is_logged_even_when_the_run_fails(monkeypatch, ai_on, caplog):
-    caplog.set_level("INFO", logger=ocr_worker.logger.name)
-    monkeypatch.setattr(ocr_worker, "run_once", MagicMock(side_effect=RuntimeError("boom")))
+    caplog.set_level("INFO", logger=runtime.logger.name)
+    monkeypatch.setattr(pipeline, "run_once", MagicMock(side_effect=RuntimeError("boom")))
     with pytest.raises(RuntimeError):
-        ocr_worker.run_users([])
+        pipeline.run_users([])
     assert "Run summary" in caplog.text
 
 
 def test_document_counters_follow_the_outcome(doc_env):
-    ocr_worker.RUN_STATS = ocr_worker.RunStats()
-    ocr_worker.process_document({"id": 1, "title": "x", "tags": [AI]})
-    assert ocr_worker.RUN_STATS.docs_ai == 1 and ocr_worker.RUN_STATS.docs_paddle == 0
+    runtime.RUN_STATS = runtime.RunStats()
+    pipeline.process_document({"id": 1, "title": "x", "tags": [AI]})
+    assert runtime.RUN_STATS.docs_ai == 1 and runtime.RUN_STATS.docs_paddle == 0
 
 
 # --- tag -> model routing -----------------------------------------------------------------
@@ -908,46 +933,46 @@ FAST, HQ = 41, 42
 @pytest.fixture
 def routed(ai_on, monkeypatch):
     monkeypatch.setattr(
-        ocr_worker.Config, "AI_OCR_TAG_MODELS", "to_ocr_ai_fast=qwen-3b, to_ocr_ai_hq=qwen-7b"
+        configuration.Config, "AI_OCR_TAG_MODELS", "to_ocr_ai_fast=qwen-3b, to_ocr_ai_hq=qwen-7b"
     )
     monkeypatch.setitem(TAG_IDS, "to_ocr_ai_fast", FAST)
     monkeypatch.setitem(TAG_IDS, "to_ocr_ai_hq", HQ)
-    monkeypatch.setattr(ocr_worker, "_AI_MODEL_CLIENTS", {})
-    ocr_worker._TAG_ID_CACHE.clear()
+    monkeypatch.setattr(vision, "_AI_MODEL_CLIENTS", {})
+    paperless_api._TAG_ID_CACHE.clear()
 
 
 def test_parse_ai_tag_models():
-    assert ocr_worker.parse_ai_tag_models(" a=m1 ,b = m2,, ") == {"a": "m1", "b": "m2"}
-    assert ocr_worker.parse_ai_tag_models("") == {}
+    assert tag_config.parse_ai_tag_models(" a=m1 ,b = m2,, ") == {"a": "m1", "b": "m2"}
+    assert tag_config.parse_ai_tag_models("") == {}
 
 
 @pytest.mark.parametrize("raw", ["a", "a=", "=m", "a=m1,A=m2"])
 def test_parse_ai_tag_models_rejects_bad_entries(raw):
     with pytest.raises(ValueError, match="AI_OCR_TAG_MODELS"):
-        ocr_worker.parse_ai_tag_models(raw)
+        tag_config.parse_ai_tag_models(raw)
 
 
 def test_routed_tags_are_ai_tags_too(routed):
-    assert ocr_worker.ai_tag_names() == ["to_ocr_ai", "to_ocr_ai_fast", "to_ocr_ai_hq"]
-    assert ocr_worker.resolve_ai_tag_ids() == {AI, FAST, HQ}
-    assert ocr_worker.input_tag_names() == ["to_ocr", "to_ocr_ai", "to_ocr_ai_fast", "to_ocr_ai_hq"]
+    assert tag_config.ai_tag_names() == ["to_ocr_ai", "to_ocr_ai_fast", "to_ocr_ai_hq"]
+    assert paperless_api.resolve_ai_tag_ids() == {AI, FAST, HQ}
+    assert tag_config.input_tag_names() == ["to_ocr", "to_ocr_ai", "to_ocr_ai_fast", "to_ocr_ai_hq"]
 
 
 def test_routing_is_inert_when_ai_is_off(routed, monkeypatch):
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
-    assert ocr_worker.ai_tag_models() == {} and ocr_worker.ai_tag_names() == []
+    monkeypatch.setattr(configuration.Config, "AI_OCR_PROVIDER", "")
+    assert tag_config.ai_tag_models() == {} and tag_config.ai_tag_names() == []
 
 
 def test_model_choice_follows_the_tag(routed):
-    assert ocr_worker.select_ai_model_for_doc([AI]) == (None, [])
-    assert ocr_worker.select_ai_model_for_doc([FAST, OTHER]) == ("qwen-3b", ["to_ocr_ai_fast"])
-    with pytest.raises(ocr_worker.AITagConflictError):
-        ocr_worker.select_ai_model_for_doc([FAST, HQ])
+    assert paperless_api.select_ai_model_for_doc([AI]) == (None, [])
+    assert paperless_api.select_ai_model_for_doc([FAST, OTHER]) == ("qwen-3b", ["to_ocr_ai_fast"])
+    with pytest.raises(paperless_api.AITagConflictError):
+        paperless_api.select_ai_model_for_doc([FAST, HQ])
 
 
 def test_routed_tag_sends_its_model_to_the_llm(routed, doc_env):
     _, patch_mock, calls = doc_env
-    ocr_worker.process_document({"id": 1, "title": "x", "tags": [HQ]})
+    pipeline.process_document({"id": 1, "title": "x", "tags": [HQ]})
     assert calls[0]["ai"] is True and calls[0]["ai_model"] == "qwen-7b"
     assert patch_mock.call_args_list[-1].kwargs["json"]["content"] == "handwritten text"
     assert HQ not in patch_mock.call_args_list[-1].kwargs["json"]["tags"]  # queue tag removed when done
@@ -955,13 +980,13 @@ def test_routed_tag_sends_its_model_to_the_llm(routed, doc_env):
 
 def test_plain_ai_tag_still_uses_the_default_model(routed, doc_env):
     _, _, calls = doc_env
-    ocr_worker.process_document({"id": 1, "title": "x", "tags": [AI]})
+    pipeline.process_document({"id": 1, "title": "x", "tags": [AI]})
     assert calls[0]["ai_model"] is None
 
 
 def test_conflicting_routed_tags_are_rejected_without_ocr(routed, doc_env, caplog):
     current, patch_mock, calls = doc_env
-    ocr_worker.process_document({"id": 1, "title": "x", "tags": [FAST, HQ, OTHER]})
+    pipeline.process_document({"id": 1, "title": "x", "tags": [FAST, HQ, OTHER]})
     assert calls == []
     assert "pick different OCR models" in caplog.text
     tags = patch_mock.call_args.kwargs["json"]["tags"]
@@ -969,17 +994,17 @@ def test_conflicting_routed_tags_are_rejected_without_ocr(routed, doc_env, caplo
 
 
 def test_each_model_gets_its_own_client_and_the_default_is_shared(routed, monkeypatch):
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_MODEL", "qwen-default")
-    default = ocr_worker.get_ai_client()
-    fast = ocr_worker.get_ai_client("qwen-3b")
+    monkeypatch.setattr(configuration.Config, "AI_OCR_MODEL", "qwen-default")
+    default = vision.get_ai_client()
+    fast = vision.get_ai_client("qwen-3b")
     assert default.settings.model == "qwen-default" and fast.settings.model == "qwen-3b"
-    assert ocr_worker.get_ai_client("qwen-3b") is fast
-    assert ocr_worker.get_ai_client("qwen-default") is default
+    assert vision.get_ai_client("qwen-3b") is fast
+    assert vision.get_ai_client("qwen-default") is default
 
 
 def test_cache_signature_differs_per_model(routed):
-    a = ocr_worker.ai_settings(model="qwen-3b").signature()
-    b = ocr_worker.ai_settings(model="qwen-7b").signature()
+    a = vision.ai_settings(model="qwen-3b").signature()
+    b = vision.ai_settings(model="qwen-7b").signature()
     assert a != b
 
 
@@ -993,13 +1018,13 @@ def test_candidates_include_every_ai_tag_once(routed, monkeypatch):
             HQ: [{"id": 3, "title": "c", "tags": [HQ, PROCESSED]}],
         },
     )
-    docs = ocr_worker.fetch_candidate_documents()
+    docs = paperless_api.fetch_candidate_documents()
     assert [d["id"] for d in docs] == [1, 2, 3]
     assert len(seen) == 4  # input tag + three AI tags
 
 
 def test_validation_accepts_routed_tags(routed):
-    assert ocr_worker.validate_ai_config() == []
+    assert startup.validate_ai_config() == []
 
 
 @pytest.mark.parametrize(
@@ -1012,35 +1037,35 @@ def test_validation_accepts_routed_tags(routed):
     ],
 )
 def test_validation_rejects_routed_tags_that_collide(routed, monkeypatch, raw, needle):
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_TAG_MODELS", raw)
-    assert any(needle in e for e in ocr_worker.validate_ai_config())
+    monkeypatch.setattr(configuration.Config, "AI_OCR_TAG_MODELS", raw)
+    assert any(needle in e for e in startup.validate_ai_config())
 
 
 def test_routed_tags_without_a_provider_are_an_error(monkeypatch):
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_TAG_MODELS", "a=m")
-    assert any("AI_OCR_TAG_MODELS" in e for e in ocr_worker.validate_ai_config())
+    monkeypatch.setattr(configuration.Config, "AI_OCR_PROVIDER", "")
+    monkeypatch.setattr(configuration.Config, "AI_OCR_TAG_MODELS", "a=m")
+    assert any("AI_OCR_TAG_MODELS" in e for e in startup.validate_ai_config())
 
 
 def test_progress_lines_name_the_model_and_tokens_so_far(monkeypatch, ai_on, caplog):
-    caplog.set_level("INFO", logger=ocr_worker.logger.name)
-    monkeypatch.setattr(ocr_worker.Config, "OCR_PROGRESS_PERCENT", 50)
+    caplog.set_level("INFO", logger=runtime.logger.name)
+    monkeypatch.setattr(configuration.Config, "OCR_PROGRESS_PERCENT", 50)
     rec, stats, *_ = _recognizer(monkeypatch, ["a", "b"])
     stats.model, stats.tag = "qwen-7b", "to_ocr_ai_hq"
     pages = iter([(1, Image.new("RGB", (20, 20))), (2, Image.new("RGB", (20, 20)))])
-    ocr_worker._ocr_pages(None, pages, 2, 9, recognize=rec)
+    recognition._ocr_pages(None, pages, 2, 9, recognize=rec)
     assert "model qwen-7b, tag to_ocr_ai_hq, tokens in/out so far 200/20" in caplog.text
 
 
 def test_document_line_includes_scan_time_and_model(doc_env, caplog):
-    caplog.set_level("INFO", logger=ocr_worker.logger.name)
-    ocr_worker.process_document({"id": 1, "title": "x", "tags": [AI]})
+    caplog.set_level("INFO", logger=runtime.logger.name)
+    pipeline.process_document({"id": 1, "title": "x", "tags": [AI]})
     assert "AI OCR: 0 page(s) via qwen2.5vl (tag to_ocr_ai), scan " in caplog.text
 
 
 def test_routed_tag_is_named_in_the_document_line(routed, doc_env, caplog):
-    caplog.set_level("INFO", logger=ocr_worker.logger.name)
-    ocr_worker.process_document({"id": 1, "title": "x", "tags": [HQ]})
+    caplog.set_level("INFO", logger=runtime.logger.name)
+    pipeline.process_document({"id": 1, "title": "x", "tags": [HQ]})
     assert "via qwen-7b (tag to_ocr_ai_hq), scan " in caplog.text
 
 
@@ -1055,23 +1080,23 @@ def _thread_running_for(seconds):
 
 
 def test_startup_wait_returns_true_once_probe_finishes(ai_on):
-    assert ocr_worker.wait_for_ai_probe([_thread_running_for(0.05)], timeout=2) is True
+    assert vision.wait_for_ai_probe([_thread_running_for(0.05)], timeout=2) is True
 
 
 def test_startup_wait_times_out_and_lets_the_scan_run(ai_on, caplog):
-    caplog.set_level("INFO", logger=ocr_worker.logger.name)
-    assert ocr_worker.wait_for_ai_probe([_thread_running_for(5)], timeout=0.2) is False
+    caplog.set_level("INFO", logger=runtime.logger.name)
+    assert vision.wait_for_ai_probe([_thread_running_for(5)], timeout=0.2) is False
     assert "starting the first scan anyway" in caplog.text
 
 
 def test_startup_wait_zero_or_no_probe_does_not_wait(ai_on):
-    assert ocr_worker.wait_for_ai_probe([_thread_running_for(5)], timeout=0) is True
-    assert ocr_worker.wait_for_ai_probe([], timeout=30) is True
+    assert vision.wait_for_ai_probe([_thread_running_for(5)], timeout=0) is True
+    assert vision.wait_for_ai_probe([], timeout=30) is True
 
 
 def test_startup_wait_defaults_to_config(monkeypatch, ai_on):
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_STARTUP_WAIT", 0.2)
-    assert ocr_worker.wait_for_ai_probe([_thread_running_for(5)]) is False
+    monkeypatch.setattr(configuration.Config, "AI_OCR_STARTUP_WAIT", 0.2)
+    assert vision.wait_for_ai_probe([_thread_running_for(5)]) is False
 
 
 # --- an unusable routed model holds only its own documents ----------------------
@@ -1087,14 +1112,14 @@ def _routed_run(monkeypatch, docs, bad_model="qwen-3b"):
             )
         return "text"
 
-    monkeypatch.setattr(ocr_worker, "extract_text", extract)
-    monkeypatch.setattr(ocr_worker, "recover_stale_claims", lambda: None)
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DELAY_SECONDS", 0)
-    monkeypatch.setattr(ocr_worker, "fetch_candidate_documents", lambda: docs)
-    monkeypatch.setattr(ocr_worker, "_MODEL_HEALTH", {})
+    monkeypatch.setattr(recognition, "extract_text", extract)
+    monkeypatch.setattr(pipeline, "recover_stale_claims", lambda: None)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_DELAY_SECONDS", 0)
+    monkeypatch.setattr(paperless_api, "fetch_candidate_documents", lambda: docs)
+    monkeypatch.setattr(accounts, "_MODEL_HEALTH", {})
     seen = []
-    real = ocr_worker.process_document
-    monkeypatch.setattr(ocr_worker, "process_document", lambda d: seen.append(d["id"]) or real(d))
+    real = pipeline.process_document
+    monkeypatch.setattr(pipeline, "process_document", lambda d: seen.append(d["id"]) or real(d))
     return seen
 
 
@@ -1111,28 +1136,28 @@ def test_unknown_routed_model_does_not_hold_other_ai_documents(routed, monkeypat
     ]
     seen = _routed_run(monkeypatch, docs)
 
-    ocr_worker.run_once()
+    pipeline.run_once()
 
     assert seen == [1, 3, 4]  # doc 2 held without a request; plain and other routed AI docs ran
-    assert not ocr_worker.AI_HEALTH.down
+    assert not accounts.AI_HEALTH.down
     assert current[1] == [FAST] and 2 not in current  # held docs keep their queue tag; doc 2 untouched
     assert DONE in current[3] and DONE in current[4]
-    assert ocr_worker.ai_model_health("qwen-3b").down
+    assert accounts.ai_model_health("qwen-3b").down
 
 
 def test_unknown_routed_model_gets_one_note(routed, monkeypatch, doc_env):
     docs = [{"id": 1, "title": "a", "tags": [FAST]}]
     _routed_run(monkeypatch, docs)
     post = MagicMock(return_value=_response({}))
-    monkeypatch.setattr(ocr_worker.SESSION, "post", post)
+    monkeypatch.setattr(paperless_api.SESSION, "post", post)
     clock = [1000.0]
-    monkeypatch.setattr(ocr_worker.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
 
-    ocr_worker.run_once()
+    pipeline.run_once()
     post.assert_not_called()
     clock[0] += 3600
-    ocr_worker.run_once()
-    ocr_worker.run_once()
+    pipeline.run_once()
+    pipeline.run_once()
 
     assert post.call_count == 1
     note = post.call_args.kwargs["json"]["note"]
@@ -1142,24 +1167,24 @@ def test_unknown_routed_model_gets_one_note(routed, monkeypatch, doc_env):
 def test_routed_model_recovers_when_a_document_goes_through(routed, monkeypatch, doc_env):
     docs = [{"id": 1, "title": "a", "tags": [FAST]}]
     _routed_run(monkeypatch, docs)
-    ocr_worker.run_once()
-    assert ocr_worker.ai_model_health("qwen-3b").down
+    pipeline.run_once()
+    assert accounts.ai_model_health("qwen-3b").down
 
-    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "text")
-    ocr_worker.run_once()
-    assert not ocr_worker.ai_model_health("qwen-3b").down
+    monkeypatch.setattr(recognition, "extract_text", lambda *a, **k: "text")
+    pipeline.run_once()
+    assert not accounts.ai_model_health("qwen-3b").down
 
 
 def test_unknown_default_model_still_holds_the_backend(routed, monkeypatch, doc_env):
     """A 404 for AI_OCR_MODEL itself is the backend's problem, as before."""
     _routed_run(monkeypatch, [{"id": 1, "title": "a", "tags": [AI]}], bad_model=None)
     monkeypatch.setattr(
-        ocr_worker,
+        recognition,
         "extract_text",
         MagicMock(side_effect=vision_llm.LLMUnavailableError("404", model_specific=True)),
     )
-    ocr_worker.run_once()
-    assert ocr_worker.AI_HEALTH.down
+    pipeline.run_once()
+    assert accounts.AI_HEALTH.down
 
 
 # --- low-confidence PaddleOCR pages re-read by the LLM ------------------------------
@@ -1171,19 +1196,19 @@ def _page():
 
 @pytest.fixture
 def low_conf(ai_on, monkeypatch):
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_LOW_CONFIDENCE", 0.8)
+    monkeypatch.setattr(configuration.Config, "AI_OCR_LOW_CONFIDENCE", 0.8)
     scores = {"conf": 0.5}
-    monkeypatch.setattr(ocr_worker, "ocr_image", lambda engine, image: ("p4ddle txt", scores["conf"]))
+    monkeypatch.setattr(paddle_engine, "ocr_image", lambda engine, image: ("p4ddle txt", scores["conf"]))
     client = MagicMock()
     client.transcribe_with_usage.return_value = ("paddle text", vision_llm.Usage(100, 5))
-    monkeypatch.setattr(ocr_worker, "get_ai_client", lambda model=None: client)
+    monkeypatch.setattr(vision, "get_ai_client", lambda model=None: client)
     return scores, client
 
 
 def test_low_confidence_page_uses_the_llm_text(low_conf):
     _, client = low_conf
-    stats = ocr_worker.AIDocStats()
-    text, _ = ocr_worker.LowConfidenceRecognizer(None, stats, 1)(_page())
+    stats = runtime.AIDocStats()
+    text, _ = recognition.LowConfidenceRecognizer(None, stats, 1)(_page())
     assert text == "paddle text"
     assert stats.pages == 1 and stats.upgraded_pages == 1 and stats.tokens_in == 100
 
@@ -1191,7 +1216,7 @@ def test_low_confidence_page_uses_the_llm_text(low_conf):
 def test_confident_page_never_reaches_the_llm(low_conf):
     scores, client = low_conf
     scores["conf"] = 0.97
-    text, conf = ocr_worker.LowConfidenceRecognizer(None, ocr_worker.AIDocStats(), 1)(_page())
+    text, conf = recognition.LowConfidenceRecognizer(None, runtime.AIDocStats(), 1)(_page())
     assert (text, conf) == ("p4ddle txt", 0.97)
     client.transcribe_with_usage.assert_not_called()
 
@@ -1199,7 +1224,7 @@ def test_confident_page_never_reaches_the_llm(low_conf):
 def test_llm_failure_keeps_paddle_text_and_stops_asking(low_conf):
     _, client = low_conf
     client.transcribe_with_usage.side_effect = vision_llm.LLMUnavailableError("down")
-    rec = ocr_worker.LowConfidenceRecognizer(None, ocr_worker.AIDocStats(), 1)
+    rec = recognition.LowConfidenceRecognizer(None, runtime.AIDocStats(), 1)
     assert rec(_page())[0] == "p4ddle txt"
     assert rec(_page())[0] == "p4ddle txt"
     assert client.transcribe_with_usage.call_count == 1
@@ -1208,22 +1233,22 @@ def test_llm_failure_keeps_paddle_text_and_stops_asking(low_conf):
 def test_empty_llm_answer_keeps_paddle_text(low_conf):
     _, client = low_conf
     client.transcribe_with_usage.return_value = ("", vision_llm.Usage())
-    assert ocr_worker.LowConfidenceRecognizer(None, ocr_worker.AIDocStats(), 1)(_page())[0] == "p4ddle txt"
+    assert recognition.LowConfidenceRecognizer(None, runtime.AIDocStats(), 1)(_page())[0] == "p4ddle txt"
 
 
 def test_low_confidence_changes_the_cache_key_only_when_on(low_conf, monkeypatch):
-    base = ocr_worker._result_cache_key("abc", {"lang": "en"})
-    assert ocr_worker._result_cache_key("abc", {"lang": "en"}, extra=None) == base
-    assert ocr_worker._result_cache_key("abc", {"lang": "en"}, extra="lowconf:0.8|x") != base
+    base = ocr_cache._result_cache_key("abc", {"lang": "en"})
+    assert ocr_cache._result_cache_key("abc", {"lang": "en"}, extra=None) == base
+    assert ocr_cache._result_cache_key("abc", {"lang": "en"}, extra="lowconf:0.8|x") != base
 
 
 @pytest.mark.parametrize("value", [-0.1, 1.0, 1.5])
 def test_low_confidence_must_be_a_fraction(ai_on, monkeypatch, value):
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_LOW_CONFIDENCE", value)
-    assert any("AI_OCR_LOW_CONFIDENCE" in e for e in ocr_worker.validate_ai_config())
+    monkeypatch.setattr(configuration.Config, "AI_OCR_LOW_CONFIDENCE", value)
+    assert any("AI_OCR_LOW_CONFIDENCE" in e for e in startup.validate_ai_config())
 
 
 def test_low_confidence_without_a_provider_is_an_error(monkeypatch):
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_PROVIDER", "")
-    monkeypatch.setattr(ocr_worker.Config, "AI_OCR_LOW_CONFIDENCE", 0.8)
-    assert any("AI_OCR_LOW_CONFIDENCE" in e for e in ocr_worker.validate_ai_config())
+    monkeypatch.setattr(configuration.Config, "AI_OCR_PROVIDER", "")
+    monkeypatch.setattr(configuration.Config, "AI_OCR_LOW_CONFIDENCE", 0.8)
+    assert any("AI_OCR_LOW_CONFIDENCE" in e for e in startup.validate_ai_config())

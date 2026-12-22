@@ -7,7 +7,7 @@ from http.server import HTTPServer
 
 import pytest
 
-import ocr_worker
+from worker import configuration, http_api, runtime
 
 
 class FakeClock:
@@ -20,7 +20,7 @@ class FakeClock:
 
 def test_idle_worker_is_healthy_however_long_it_sleeps():
     clock = FakeClock()
-    hb = ocr_worker.Heartbeat(clock=clock)
+    hb = runtime.Heartbeat(clock=clock)
     hb.set_busy(False)
     clock.now += 100_000
     assert hb.status(stale_after=60) == (True, "idle")
@@ -28,7 +28,7 @@ def test_idle_worker_is_healthy_however_long_it_sleeps():
 
 def test_busy_worker_goes_stale_without_beats():
     clock = FakeClock()
-    hb = ocr_worker.Heartbeat(clock=clock)
+    hb = runtime.Heartbeat(clock=clock)
     hb.set_busy(True)
     clock.now += 61
     healthy, detail = hb.status(stale_after=60)
@@ -38,7 +38,7 @@ def test_busy_worker_goes_stale_without_beats():
 
 def test_beat_keeps_busy_worker_healthy():
     clock = FakeClock()
-    hb = ocr_worker.Heartbeat(clock=clock)
+    hb = runtime.Heartbeat(clock=clock)
     hb.set_busy(True)
     for _ in range(10):
         clock.now += 50
@@ -48,7 +48,7 @@ def test_beat_keeps_busy_worker_healthy():
 
 def test_zero_threshold_disables_staleness():
     clock = FakeClock()
-    hb = ocr_worker.Heartbeat(clock=clock)
+    hb = runtime.Heartbeat(clock=clock)
     hb.set_busy(True)
     clock.now += 100_000
     assert hb.status(stale_after=0)[0]
@@ -56,7 +56,7 @@ def test_zero_threshold_disables_staleness():
 
 @pytest.fixture
 def health_url():
-    server = HTTPServer(("127.0.0.1", 0), ocr_worker.HealthHandler)
+    server = HTTPServer(("127.0.0.1", 0), http_api.HealthHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{server.server_port}/health"
@@ -65,7 +65,7 @@ def health_url():
 
 
 def test_health_endpoint_ok(monkeypatch, health_url):
-    monkeypatch.setattr(ocr_worker, "HEARTBEAT", ocr_worker.Heartbeat())
+    monkeypatch.setattr(runtime, "HEARTBEAT", runtime.Heartbeat())
     with urllib.request.urlopen(health_url, timeout=5) as resp:
         assert resp.status == 200
         assert resp.read() == b"OK"
@@ -73,11 +73,11 @@ def test_health_endpoint_ok(monkeypatch, health_url):
 
 def test_health_endpoint_returns_503_when_stale(monkeypatch, health_url):
     clock = FakeClock()
-    hb = ocr_worker.Heartbeat(clock=clock)
+    hb = runtime.Heartbeat(clock=clock)
     hb.set_busy(True)
     clock.now += 3600
-    monkeypatch.setattr(ocr_worker, "HEARTBEAT", hb)
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_HEALTH_STALE_SECONDS", 1800)
+    monkeypatch.setattr(runtime, "HEARTBEAT", hb)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_HEALTH_STALE_SECONDS", 1800)
 
     with pytest.raises(urllib.error.HTTPError) as excinfo:
         urllib.request.urlopen(health_url, timeout=5)
@@ -90,9 +90,9 @@ def test_idle_connection_does_not_block_health(monkeypatch):
     single-threaded server, failing every later healthcheck."""
     import socket
 
-    monkeypatch.setattr(ocr_worker, "HEARTBEAT", ocr_worker.Heartbeat())
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_HEALTH_PORT", 0)
-    server = ocr_worker.start_health_server()
+    monkeypatch.setattr(runtime, "HEARTBEAT", runtime.Heartbeat())
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_HEALTH_PORT", 0)
+    server = http_api.start_health_server()
     try:
         port = server.server_address[1]
         with (
@@ -106,4 +106,4 @@ def test_idle_connection_does_not_block_health(monkeypatch):
 
 
 def test_handler_has_a_socket_timeout():
-    assert ocr_worker.HealthHandler.timeout and ocr_worker.HealthHandler.timeout <= 30
+    assert http_api.HealthHandler.timeout and http_api.HealthHandler.timeout <= 30

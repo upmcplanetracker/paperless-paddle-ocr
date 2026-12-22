@@ -2,8 +2,8 @@
 
 ## Overview
 
-`ocr_worker.py` is a single-process worker (plus `vision_llm.py`, the
-optional [AI OCR route](#ai-ocr-route)):
+One worker process talks to paperless-ngx; PaddleOCR runs in a child process
+it starts and, if need be, kills:
 
 ```
 +-----------------+      poll (tagged docs)      +------------------+
@@ -16,8 +16,8 @@ optional [AI OCR route](#ai-ocr-route)):
                                                   pages -> PIL images
                                                             |
                                                             v
-                                                  PaddleOCR PP-OCRv6
-                                                  predict() per page
+                                                  PaddleOCR PP-OCRv6 in
+                                                  a child process, per page
                                                             |
                                                             v
                                                   joined text -> PATCH
@@ -29,6 +29,49 @@ There's a small built-in HTTP server (`HealthHandler`) exposing `/health` on
 background thread so it stays responsive even mid-OCR-run, and handles each
 connection on its own thread with a socket timeout so one stuck client
 can't block it.
+
+## Modules
+
+`ocr_worker.py` holds the documentation of every setting, the startup banner
+and the main loop. The rest is in `worker/`, lowest layer first; a module
+only imports from those above it in this table:
+
+| Module | What it does |
+|---|---|
+| `configuration` | `Config` from the environment, cache directories |
+| `runtime` | Logging, exceptions, shutdown, heartbeat, progress, `RunStats` |
+| `imaging` | File type detection, PDF rendering, embedded text, image preparation |
+| `ocr_process`, `ocr_child` | The PaddleOCR process: the worker's side and the child's |
+| `paddle_engine` | Model choice, building engines, reading one image |
+| `tag_config`, `accounts` | Which tags queue a document; users and their LLM's health |
+| `paperless_api` | Every call to paperless-ngx, including verified writes |
+| `worker_status`, `vision` | `/status` and summaries; the LLM client, probes and outage notes |
+| `ocr_cache` | Cached text, page checkpoints, recovery ledger |
+| `recognition` | A file into text, page by page |
+| `pipeline` | One run: recover, claim, OCR, update |
+| `http_api`, `startup` | `/health`, `/status`, `/trigger`; checks and setup |
+
+Anything a test may replace is called through its module
+(`paperless_api.update_document(...)`), so patch it where it is defined.
+`vision_llm.py` is separate: it knows nothing about paperless or `Config`.
+
+## The PaddleOCR process
+
+Python can't interrupt a native call, and a segfault or the out-of-memory
+killer takes the whole process. `OcrProcess` therefore runs PaddleOCR in a
+child (`python -m worker.ocr_child`) and talks to it over a pipe, one request
+at a time: build an engine, or OCR an image. `OcrEngine` stands in for
+`PaddleOCR` in the worker; if the child was replaced it rebuilds itself there
+before the next page. The worker never imports Paddle: the child reports the
+PP-OCRv6 language list when it starts. Its temp dir is on the cache volume,
+so PaddleX's move of a finished model download is a rename.
+
+`_ocr_pages()` tries a failing page twice. In between, `check_backend()` asks
+whether the engine or the LLM is broken, in which case the document stays
+queued. A page that fails twice becomes a marker line, and `failed_pages()`
+finds the markers again, so checkpoints and cached text carry them without
+extra state. If the document fails, its checkpoint is cut back to before the
+first marker, so a retry reads that page again.
 
 ## Run flow
 
@@ -76,7 +119,7 @@ can't block it.
 
 ## AI OCR route
 
-`vision_llm.py` is the only other module. It is pure: it knows nothing about
+`vision_llm.py` is pure: it knows nothing about
 paperless or `Config`, takes a `VisionLLMSettings`, and turns one page image
 into text over one of four wire formats (OpenAI-compatible chat completions,
 Anthropic Messages, Ollama's native chat, Azure OpenAI deployments). Providers are presets in `PROVIDERS`, not code.
@@ -144,8 +187,13 @@ overwritten. Content goes first: a failed tag step leaves the document
 queued and the retry rewrites the same cached text, while tags first could
 mark it done without its text. `bulk_edit` answers 400 (not 404) for a
 deleted document, so a 400 re-reads the document to raise
-`DocumentGoneError`; a 404/405 from the endpoint itself (old paperless, a
-proxy) switches the process to whole-list PATCHes.
+`DocumentGoneError`; a 404/405 from paperless itself (an old version) switches the process to whole-list PATCHes.
+
+Since paperless 3.5 `bulk_edit` answers `OK` when the change is queued, not
+made. `_check_paperless_version()` reads the `X-Version` header of every
+document read and switches such versions to whole-list PATCHes before the
+first write. If the header is missing, a `task_id` in the answer does the
+same, after `_wait_for_queued_tags()` has seen that one change arrive.
 
 In whole-list mode `PATCH` replaces the entire tag list, so the re-read must be exact:
 `fetch_document_tags()` uses `parse_tag_ids_strict()`, which raises
@@ -190,6 +238,19 @@ the threshold; any LLM failure keeps PaddleOCR's text.
   Downloads are identified by `sniff_mime_type()` with strict signatures
   (`%PDF-<digit>`, a BMP's DIB header size), so a text document starting
   "BM" isn't opened as a bitmap.
+- **Writes are confirmed.** A PATCH must return the document and `bulk_edit`
+  must return `OK`, or the cached text is kept. `TimeoutSession` refuses a
+  301/302/303 on a write, because requests would resend it without its body.
+  A 404 means "deleted" only in paperless' own JSON (`_is_api_error()`).
+- **Downloads.** If neither `Content-Length` nor chunked encoding frames the
+  body, `_check_download_size()` compares it with paperless' recorded size.
+- **Whose fault.** After a failed page `ocr_engine_error()` tries a test
+  image, on a rebuilt engine if needed; after an LLM timeout
+  `confirm_llm_answers()` sends a blank page. If those fail too, the
+  documents stay queued instead of getting the error tag.
+- **Work left queued.** `RunStats.retry_later()` / `hold()` record it. It
+  shows as `retry` / `held`, protects those documents' cache files from
+  pruning, and makes a webhook-only worker run again after an hour.
 - **Files.** Cached text and the recovery ledger are written with
   `_atomic_write_text()` (temp file, fsync, rename, fsync the directory).
   Checkpoints are append-only JSON lines, fsync'd per page; `load()` keeps
@@ -256,6 +317,15 @@ without installing gigabytes of ML runtime. Anything that needs real OCR
 behavior belongs in a manual/integration test against a real paperless-ngx
 instance, not the default `pytest` run.
 
+- `tests/test_ocr_process.py` runs the real child process with a fake
+  `paddleocr` module (`tests/fake_paddle/`) that hangs or dies on request.
+- `tests/integration/test_paperless.py` runs the whole worker against a real
+  paperless-ngx in containers.
+- `tests/integration/image_smoke.py` OCRs a PDF inside the built images with
+  the real libraries and models.
+
+CI runs all three.
+
 ## Extending
 
 - **New OCR languages**: set `OCR_LANG` — PaddleOCR downloads the
@@ -274,4 +344,4 @@ instance, not the default `pytest` run.
   `PaddleOCR(engine=...)`; add the name to `OCR_ENGINES` (the startup
   check) when PaddleOCR gains a new one
 - **Multiple paperless instances / configs**: run multiple containers with
-  different env vars and (recommended) different `OCR_CACHE_DIR` volumes
+  different env vars and different `OCR_CACHE_DIR` volumes (required)

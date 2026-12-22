@@ -22,6 +22,7 @@ no_implicit_optional = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-m 'not integration'"
 markers = [
-    "integration: requires a real paperless-ngx instance and OCR runtime (skipped by default in CI)",
+    "integration: needs a real paperless-ngx, see tests/integration/ (own CI job, not part of a plain `pytest`)",
 ]

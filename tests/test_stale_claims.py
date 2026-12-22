@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import ocr_worker
+from worker import configuration, http_api, ocr_cache, paperless_api, pipeline, recognition, startup
 
 INPUT, PROCESSING, ERROR, OTHER = 7, 11, 13, 99
 TAG_IDS = {"to_ocr": INPUT, "paddle_processing": PROCESSING, "ocr_failed": ERROR}
@@ -24,16 +25,18 @@ def _response(json_data=None):
 def env(monkeypatch, tmp_path):
     """Single worker with input/processing/error tags and a temp ledger."""
     ledger = tmp_path / "recoveries.json"
-    monkeypatch.setattr(ocr_worker, "RECOVERY_LEDGER_PATH", ledger)
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_RECOVER_STALE_CLAIMS", True)
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_MAX_RECOVERIES", 3)
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DRY_RUN", False)
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_INPUT_TAG", "to_ocr")
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_PROCESSING_TAG", "paddle_processing")
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_ERROR_TAG", "ocr_failed")
-    monkeypatch.setattr(ocr_worker, "get_or_create_tag_id", lambda name: TAG_IDS.get(name) if name else None)
+    monkeypatch.setattr(configuration, "RECOVERY_LEDGER_PATH", ledger)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_RECOVER_STALE_CLAIMS", True)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_MAX_RECOVERIES", 3)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_DRY_RUN", False)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_INPUT_TAG", "to_ocr")
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_PROCESSING_TAG", "paddle_processing")
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_ERROR_TAG", "ocr_failed")
+    monkeypatch.setattr(
+        paperless_api, "get_or_create_tag_id", lambda name: TAG_IDS.get(name) if name else None
+    )
     patch_mock = MagicMock(return_value=_response())
-    monkeypatch.setattr(ocr_worker.SESSION, "patch", patch_mock)
+    monkeypatch.setattr(paperless_api.SESSION, "patch", patch_mock)
     return ledger, patch_mock
 
 
@@ -49,7 +52,7 @@ def _serve_docs(monkeypatch, docs):
         return _response({"id": doc_id, "tags": list(doc["tags"])})
 
     get_mock = MagicMock(side_effect=get)
-    monkeypatch.setattr(ocr_worker.SESSION, "get", get_mock)
+    monkeypatch.setattr(paperless_api.SESSION, "get", get_mock)
     return get_mock
 
 
@@ -66,7 +69,7 @@ def test_releases_stale_claim_and_counts_it(monkeypatch, env, caplog):
     get_mock = _serve_docs(monkeypatch, [{"id": 868, "title": "CHIP", "tags": [INPUT, PROCESSING, OTHER]}])
     caplog.set_level(logging.WARNING, logger="paperless-paddle-ocr")
 
-    ocr_worker.recover_stale_claims()
+    pipeline.recover_stale_claims()
 
     assert _list_params(get_mock)["tags__id__all"] == f"{PROCESSING},{INPUT}"
     assert _patched_tags(patch_mock) == [INPUT, OTHER]
@@ -80,7 +83,7 @@ def test_gives_up_after_max_recoveries(monkeypatch, env, caplog):
     _serve_docs(monkeypatch, [{"id": 868, "title": "CHIP", "tags": [INPUT, PROCESSING, OTHER]}])
     caplog.set_level(logging.ERROR, logger="paperless-paddle-ocr")
 
-    ocr_worker.recover_stale_claims()
+    pipeline.recover_stale_claims()
 
     # error tag added; processing and input tags removed so it leaves the queue
     assert _patched_tags(patch_mock) == [ERROR, OTHER]
@@ -90,12 +93,12 @@ def test_gives_up_after_max_recoveries(monkeypatch, env, caplog):
 
 def test_give_up_without_input_tag_parks_document(monkeypatch, env):
     ledger, patch_mock = env
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_INPUT_TAG", None)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_INPUT_TAG", None)
     ledger.write_text(json.dumps({"5": 3}))
     docs = [{"id": 5, "title": "x", "tags": [PROCESSING]}]
     get_mock = _serve_docs(monkeypatch, docs)
 
-    ocr_worker.recover_stale_claims()
+    pipeline.recover_stale_claims()
 
     assert _list_params(get_mock)["tags__id__all"] == str(PROCESSING)
     # processing tag kept, otherwise "process all" mode would re-queue it at once
@@ -105,16 +108,16 @@ def test_give_up_without_input_tag_parks_document(monkeypatch, env):
     # later polls leave it alone without patching again
     docs[0]["tags"] = [PROCESSING, ERROR]
     patch_mock.reset_mock()
-    ocr_worker.recover_stale_claims()
+    pipeline.recover_stale_claims()
     patch_mock.assert_not_called()
 
 
 def test_zero_max_recoveries_gives_up_immediately(monkeypatch, env):
     _ledger, patch_mock = env
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_MAX_RECOVERIES", 0)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_MAX_RECOVERIES", 0)
     _serve_docs(monkeypatch, [{"id": 1, "title": "x", "tags": [INPUT, PROCESSING]}])
 
-    ocr_worker.recover_stale_claims()
+    pipeline.recover_stale_claims()
 
     assert _patched_tags(patch_mock) == [ERROR]
 
@@ -124,17 +127,17 @@ def test_ignores_docs_missing_a_required_tag(monkeypatch, env):
     # paperless filter returned a doc without the input tag; double-check catches it
     _serve_docs(monkeypatch, [{"id": 1, "title": "x", "tags": [PROCESSING]}])
 
-    ocr_worker.recover_stale_claims()
+    pipeline.recover_stale_claims()
 
     patch_mock.assert_not_called()
 
 
 def test_dry_run_changes_nothing(monkeypatch, env):
     ledger, patch_mock = env
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_DRY_RUN", True)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_DRY_RUN", True)
     _serve_docs(monkeypatch, [{"id": 1, "title": "x", "tags": [INPUT, PROCESSING]}])
 
-    ocr_worker.recover_stale_claims()
+    pipeline.recover_stale_claims()
 
     patch_mock.assert_not_called()
     assert not ledger.exists()
@@ -142,10 +145,10 @@ def test_dry_run_changes_nothing(monkeypatch, env):
 
 def test_disabled_makes_no_api_calls(monkeypatch, env):
     _ledger, patch_mock = env
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_RECOVER_STALE_CLAIMS", False)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_RECOVER_STALE_CLAIMS", False)
     get_mock = _serve_docs(monkeypatch, [{"id": 1, "title": "x", "tags": [INPUT, PROCESSING]}])
 
-    ocr_worker.recover_stale_claims()
+    pipeline.recover_stale_claims()
 
     get_mock.assert_not_called()
     patch_mock.assert_not_called()
@@ -158,7 +161,7 @@ def test_failed_patch_does_not_count(monkeypatch, env):
     patch_mock.return_value.raise_for_status.side_effect = requests.HTTPError("boom")
     _serve_docs(monkeypatch, [{"id": 1, "title": "x", "tags": [INPUT, PROCESSING]}])
 
-    ocr_worker.recover_stale_claims()
+    pipeline.recover_stale_claims()
 
     assert not ledger.exists()
 
@@ -168,7 +171,7 @@ def test_corrupt_ledger_starts_fresh(monkeypatch, env):
     ledger.write_text("{not json")
     _serve_docs(monkeypatch, [{"id": 1, "title": "x", "tags": [INPUT, PROCESSING]}])
 
-    ocr_worker.recover_stale_claims()
+    pipeline.recover_stale_claims()
 
     assert json.loads(ledger.read_text()) == {"1": 1}
 
@@ -176,27 +179,27 @@ def test_corrupt_ledger_starts_fresh(monkeypatch, env):
 def test_successful_update_clears_recovery_count(monkeypatch, env, listed_tags_are_current):
     ledger, _patch_mock = env
     ledger.write_text(json.dumps({"868": 2, "5": 1}))
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_PROCESSED_TAG", "paddle_processed")
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_OUTPUT_TAG", None)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_PROCESSED_TAG", "paddle_processed")
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_OUTPUT_TAG", None)
     get_resp = _response()
     get_resp.content = b"%PDF-1.7 fake"
     get_resp.headers = {"Content-Type": "application/pdf"}
-    monkeypatch.setattr(ocr_worker.SESSION, "get", MagicMock(return_value=get_resp))
-    monkeypatch.setattr(ocr_worker, "extract_text", lambda *a, **k: "hello")
+    monkeypatch.setattr(paperless_api.SESSION, "get", MagicMock(return_value=get_resp))
+    monkeypatch.setattr(recognition, "extract_text", lambda *a, **k: "hello")
 
-    ocr_worker.process_document({"id": 868, "title": "CHIP", "tags": [INPUT]})
+    pipeline.process_document({"id": 868, "title": "CHIP", "tags": [INPUT]})
 
     assert json.loads(ledger.read_text()) == {"5": 1}
 
 
 def test_main_recovers_before_fetching(monkeypatch):
     calls = []
-    monkeypatch.setattr(ocr_worker.Config, "PAPERLESS_RUN_MODE", "oneshot")
-    monkeypatch.setattr(ocr_worker, "acquire_singleton_lock", lambda: None)
-    monkeypatch.setattr(ocr_worker, "wait_for_paperless", lambda: None)
-    monkeypatch.setattr(ocr_worker, "start_health_server", lambda: None)
-    monkeypatch.setattr(ocr_worker, "recover_stale_claims", lambda: calls.append("recover"))
-    monkeypatch.setattr(ocr_worker, "fetch_candidate_documents", lambda: calls.append("fetch") or [])
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_RUN_MODE", "oneshot")
+    monkeypatch.setattr(startup, "acquire_singleton_lock", lambda: None)
+    monkeypatch.setattr(paperless_api, "wait_for_paperless", lambda: None)
+    monkeypatch.setattr(http_api, "start_health_server", lambda: None)
+    monkeypatch.setattr(pipeline, "recover_stale_claims", lambda: calls.append("recover"))
+    monkeypatch.setattr(paperless_api, "fetch_candidate_documents", lambda: calls.append("fetch") or [])
 
     ocr_worker.main()
 
@@ -212,14 +215,14 @@ def test_claim_given_back_on_purpose_is_released_without_counting(monkeypatch, e
     ledger.write_text(json.dumps({"868": 2, "_released": ["868"]}))
     _serve_docs(monkeypatch, [{"id": 868, "title": "CHIP", "tags": [INPUT, PROCESSING]}])
 
-    ocr_worker.recover_stale_claims()
+    pipeline.recover_stale_claims()
 
     assert _patched_tags(patch_mock) == [INPUT]
     assert json.loads(ledger.read_text()) == {"868": 2}  # count unchanged, flag consumed
 
 
 def _checkpoint(doc_id, pages):
-    path = ocr_worker._checkpoint_path(doc_id, "abc-123")
+    path = ocr_cache._checkpoint_path(doc_id, "abc-123")
     path.write_text("".join(json.dumps({"page": n, "text": "t"}) + "\n" for n in range(1, pages + 1)))
 
 
@@ -232,7 +235,7 @@ def test_interruption_after_progress_resets_the_count(monkeypatch, env, caplog):
     _serve_docs(monkeypatch, [{"id": 868, "title": "CHIP", "tags": [INPUT, PROCESSING]}])
     caplog.set_level(logging.WARNING, logger="paperless-paddle-ocr")
 
-    ocr_worker.recover_stale_claims()
+    pipeline.recover_stale_claims()
 
     assert _patched_tags(patch_mock) == [INPUT]  # released, not given up
     assert json.loads(ledger.read_text()) == {"868": 1, "_progress": {"868": 731}}
@@ -246,22 +249,22 @@ def test_interruption_without_progress_still_counts(monkeypatch, env):
     _checkpoint(868, 731)
     _serve_docs(monkeypatch, [{"id": 868, "title": "CHIP", "tags": [INPUT, PROCESSING]}])
 
-    ocr_worker.recover_stale_claims()
+    pipeline.recover_stale_claims()
 
     assert _patched_tags(patch_mock) == [ERROR]  # gave up
     assert json.loads(ledger.read_text()) == {}
 
 
 def test_a_cached_full_result_counts_as_progress():
-    ocr_worker._save_cached_text(12, "abc-123", "text")
+    ocr_cache._save_cached_text(12, "abc-123", "text")
     _checkpoint(123, 5)  # another document whose id starts with 12
-    assert ocr_worker._doc_progress(12) == ocr_worker.RESULT_CACHED_PROGRESS
-    assert ocr_worker._doc_progress(123) == 5
-    assert ocr_worker._doc_progress(99) == 0
+    assert ocr_cache._doc_progress(12) == ocr_cache.RESULT_CACHED_PROGRESS
+    assert ocr_cache._doc_progress(123) == 5
+    assert ocr_cache._doc_progress(99) == 0
 
 
 def test_success_forgets_progress_and_released_flags(env):
     ledger, _ = env
     ledger.write_text(json.dumps({"868": 1, "_progress": {"868": 4}, "_released": ["868"]}))
-    ocr_worker._clear_recovery_count(868)
+    ocr_cache._clear_recovery_count(868)
     assert json.loads(ledger.read_text()) == {}

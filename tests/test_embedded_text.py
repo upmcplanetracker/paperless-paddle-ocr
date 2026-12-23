@@ -77,6 +77,7 @@ def worker(monkeypatch):
     monkeypatch.setattr(paperless_api, "fetch_document_tags", lambda _id: list(tags))
     resp = MagicMock(content=b"%PDF-1.7 fake", headers={"Content-Type": "application/pdf"})
     monkeypatch.setattr(paperless_api.SESSION, "get", MagicMock(return_value=resp))
+    monkeypatch.setattr(paperless_api, "has_no_content", lambda _id: False)
     monkeypatch.setattr(paddle_engine, "get_ocr_engine", MagicMock())
     update = MagicMock(return_value=[])
     extract = MagicMock(return_value="ocr text")

@@ -103,6 +103,29 @@ def release_claim_backend_unavailable(doc_id: int, claimed: bool) -> None:
             ocr_cache._note_released_claim(doc_id)
 
 
+def skip_view_only(doc_id: int, title: str) -> None:
+    """Report a document this token may view but not change.
+
+    With several users its owner (or another listed user who may change it)
+    does it. With one, nobody will, so that is a warning.
+    """
+    logger.log(
+        logging.INFO if len(accounts.USERS) > 1 else logging.WARNING,
+        "[DOC:%s] Skipping %s: this token may view but not change it",
+        doc_id,
+        title,
+    )
+
+
+# Documents of a type the worker can't read, in "process all" mode. No tag
+# keeps them out of the next listing, so each would be downloaded every poll.
+_UNSUPPORTED: set[int] = set()
+
+# Documents whose LLM pages ended an earlier run's AI work. They go last, so
+# one that takes the server down can't keep the others waiting forever.
+_BROKE_AI: set[int] = set()
+
+
 def skip_non_ocr_download(doc_id: int, served_as: str, size: int, input_tag_id: int | None) -> None:
     """Handle a download that isn't a PDF or image the worker can read.
 
@@ -144,6 +167,8 @@ def skip_non_ocr_download(doc_id: int, served_as: str, size: int, input_tag_id: 
         return
 
     logger.info("[DOC:%s] Skipping unsupported file type: %s", doc_id, original_mime)
+    if not input_tag_id:
+        _UNSUPPORTED.add(doc_id)
     if input_tag_id and not Config.PAPERLESS_DRY_RUN:
         try:
             paperless_api.update_document(doc_id, remove=tag_config.input_tag_names())
@@ -296,8 +321,8 @@ def reject_model_tag_conflict(doc_id: int, model_tags: list[str]) -> None:
 
     Removes the input tag and applies the error tag (when configured), so
     the person can keep one model tag and re-apply the input tag to retry.
-    Without an input tag ("process all" mode) the document stays queued and
-    is reported again on every run until a model tag is removed.
+    Without an input tag ("process all" mode) the error tag keeps it out of
+    the queue; without either it is reported again on every run.
     """
     logger.error(
         "[DOC:%s] Model tags %s pick different OCR models; not OCR'ing it. "
@@ -357,6 +382,9 @@ def process_document(doc: dict) -> None:
         return
 
     title = doc.get("title", "untitled")
+    if doc.get("user_can_change") is False:
+        skip_view_only(doc_id, title)
+        return
 
     # The candidate list can be hours old by now (a large PDF earlier in the
     # run), so decide from the document's current tags, not the listed ones.
@@ -381,11 +409,9 @@ def process_document(doc: dict) -> None:
     if input_tag_id and input_tag_id not in doc_tags and not use_ai:
         logger.info("[DOC:%s] Skipping %s: input tag removed since this run started", doc_id, title)
         return
-    if not Config.PAPERLESS_REPROCESS and not use_ai:
-        tracking_tag_id = paperless_api.get_or_create_tag_id(Config.PAPERLESS_PROCESSED_TAG)
-        if tracking_tag_id and tracking_tag_id in doc_tags:
-            logger.info("[DOC:%s] Skipping %s: already processed since this run started", doc_id, title)
-            return
+    if not Config.PAPERLESS_REPROCESS and not use_ai and paperless_api.already_done(doc_tags):
+        logger.info("[DOC:%s] Skipping %s: already processed since this run started", doc_id, title)
+        return
     skipped_tag_id = paperless_api.get_or_create_tag_id(Config.PAPERLESS_SKIPPED_TAG)
     was_skipped = bool(skipped_tag_id and skipped_tag_id in doc_tags)
     if (
@@ -469,9 +495,20 @@ def process_document(doc: dict) -> None:
         else:
             embedded, total_pages = imaging.find_embedded_text(file_content, doc_id)
             if embedded and len(embedded) == total_pages:
-                _finish_skipped(doc_id, total_pages)
-                return
-            if embedded:
+                try:
+                    blank = paperless_api.has_no_content(doc_id)
+                except DocumentGoneError:
+                    logger.info("[DOC:%s] Deleted from paperless before it could be tagged", doc_id)
+                    return
+                except requests.RequestException as exc:
+                    logger.error("[DOC:%s] Couldn't read the document's content, will retry: %s", doc_id, exc)
+                    runtime.RUN_STATS.retry_later(doc_id)
+                    return
+                if not blank:
+                    _finish_skipped(doc_id, total_pages)
+                    return
+                logger.info("[DOC:%s] paperless has no text for it; storing the embedded text", doc_id)
+            elif embedded:
                 logger.info(
                     "[DOC:%s] Using embedded text for %d of %d page(s), OCR'ing the rest",
                     doc_id,
@@ -534,11 +571,8 @@ def process_document(doc: dict) -> None:
             logger.info("[DOC:%s] Skipping %s: deleted from paperless before it was claimed", doc_id, title)
             return
         except requests.RequestException as exc:
-            status = getattr(getattr(exc, "response", None), "status_code", None)
-            if status == 403:
-                # Multi-user: a document shared view-only with this user. Its
-                # owner (or another listed user who may change it) does it.
-                logger.info("[DOC:%s] Skipping %s: this token may view but not change it", doc_id, title)
+            if getattr(getattr(exc, "response", None), "status_code", None) == 403:
+                skip_view_only(doc_id, title)
                 return
             logger.error(
                 "[DOC:%s] Failed to claim document before OCR, skipping this run to avoid "
@@ -547,10 +581,13 @@ def process_document(doc: dict) -> None:
                 exc,
             )
             runtime.RUN_STATS.retry_later(doc_id)
-            if status is None or status >= 500:
-                # A timeout or a gateway error: paperless may have added the
-                # tag anyway. Left there, it would be taken for a crash.
-                remove_processing_tag(doc_id, "unconfirmed claim")
+            if paperless_api.maybe_applied(exc):
+                # paperless may have added the tag anyway, or still be about
+                # to. Left there, it would be taken for a crash.
+                if paperless_api.tags_match(doc_id, add=[], remove=[Config.PAPERLESS_PROCESSING_TAG]):
+                    ocr_cache._note_released_claim(doc_id)
+                else:
+                    remove_processing_tag(doc_id, "unconfirmed claim")
             return
 
     if cached_text is not None:
@@ -748,7 +785,11 @@ def process_document(doc: dict) -> None:
         new_tags = paperless_api.update_document(doc_id, add=add_tags, remove=remove_tags, content=content)
         logger.info("[DOC:%s] Updated (chars=%d, tags=%s)", doc_id, len(content or ""), new_tags)
     except DocumentGoneError:
-        logger.info("[DOC:%s] Deleted from paperless while it was being OCR'd; discarding result", doc_id)
+        # Often only moved to paperless' trash. Restored, it is still queued,
+        # so its text is kept until OCR_RESULTS_CACHE_MAX_AGE_DAYS.
+        logger.info("[DOC:%s] Deleted from paperless while it was being OCR'd", doc_id)
+        if Config.OCR_RESULTS_CACHE_MAX_AGE_DAYS > 0:
+            return
     except requests.RequestException as exc:
         err_resp = getattr(exc, "response", None)
         detail = err_resp.text[:500] if err_resp is not None else ""
@@ -759,6 +800,12 @@ def process_document(doc: dict) -> None:
             payload_size,
             detail,
         )
+        if paperless_api.maybe_applied(exc) and paperless_api.tags_match(doc_id, add_tags, remove_tags):
+            # Kept, the cached text would answer the next request to OCR it again.
+            logger.info("[DOC:%s] paperless saved the update all the same", doc_id)
+            ocr_cache._delete_cached_text(doc_id, cache_key)
+            ocr_cache._clear_recovery_count(doc_id)
+            return
         if err_resp is not None and err_resp.status_code in (400, 413) and payload_size > 2_500_000:
             logger.error(
                 "[DOC:%s] paperless-ngx rejected the update, likely because it exceeds Django's "
@@ -826,7 +873,7 @@ def run_once() -> None:
     """
     _TAG_ID_CACHE.clear()
     recover_stale_claims()
-    docs = paperless_api.fetch_candidate_documents()
+    docs = [d for d in paperless_api.fetch_candidate_documents() if d.get("id") not in _UNSUPPORTED]
     logger.info("Found %d document(s) to process", len(docs))
     runtime.RUN_STATS.docs_found += len(docs)
 
@@ -837,6 +884,7 @@ def run_once() -> None:
 
     ai_docs = [d for d in docs if is_ai_doc(d)]
     hold_ai = bool(ai_docs) and not vision.ai_gate(ai_docs)
+    docs.sort(key=lambda d: d.get("id") in _BROKE_AI)
     # Routed AI models found unusable this run; only their documents wait.
     held_models: set[str] = set()
 
@@ -859,7 +907,9 @@ def run_once() -> None:
             continue
         try:
             process_document(doc)
+            _BROKE_AI.discard(doc.get("id", 0))
         except AIBackendUnavailableError:
+            _BROKE_AI.add(doc["id"])
             hold_ai = True
             # Note the document that was just held: earlier AI documents in
             # this run may already be done and no longer on hold.
@@ -867,6 +917,7 @@ def run_once() -> None:
                 vision.notify_ai_down(doc["id"])
             continue
         except AIModelUnavailableError as exc:
+            _BROKE_AI.add(doc["id"])
             held_models.add(exc.model)
             health = accounts.ai_model_health(exc.model)
             health.mark_down()

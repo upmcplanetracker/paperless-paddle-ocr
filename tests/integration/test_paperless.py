@@ -248,6 +248,36 @@ def test_answers_the_worker_depends_on(api, queued, monkeypatch):
     )
 
 
+def test_reapplied_input_tag_retries_a_partial_document(api, queued, run_worker):
+    """The processed tag it already has must not hide it."""
+    doc_id = queued(200, RAISES, 220)
+    run_worker()
+    tags = [*_doc(api, doc_id)["tags"], _tag(api, "to_ocr")]
+    api.patch(f"{URL}/api/documents/{doc_id}/", json={"tags": tags, "content": "partial"}).raise_for_status()
+    log = run_worker()
+    assert "page 2 could not be read" in _doc(api, doc_id)["content"], log
+    assert "to_ocr" not in _tags(api, doc_id), log
+
+
+def test_notes_blank_content_and_permissions_are_understood(api, queued, monkeypatch):
+    from worker import paperless_api, vision
+    from worker.configuration import Config
+
+    monkeypatch.setattr(Config, "PAPERLESS_BASE_URL", URL)
+    monkeypatch.setitem(paperless_api.SESSION.headers, "Authorization", api.headers["Authorization"])
+    doc_id = queued(200)
+    assert not vision._note_exists(doc_id, "hello")
+    vision._post_note(doc_id, "hello")
+    assert vision._note_exists(doc_id, "hello")
+
+    assert not paperless_api.has_no_content(doc_id)
+    api.patch(f"{URL}/api/documents/{doc_id}/", json={"content": ""}).raise_for_status()
+    assert paperless_api.has_no_content(doc_id)
+
+    listed = paperless_api._paginate_documents({"fields": paperless_api._LIST_FIELDS, "page_size": 100})
+    assert {d["user_can_change"] for d in listed if d["id"] == doc_id} == {True}
+
+
 def test_dry_run_changes_nothing(api, queued, run_worker):
     doc_id = queued(200)
     before = _doc(api, doc_id)

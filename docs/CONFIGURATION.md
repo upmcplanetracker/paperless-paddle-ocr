@@ -98,16 +98,16 @@ Don't start one worker per user.
 
 | Variable | Default | Description |
 |---|---|---|
-| `PAPERLESS_INPUT_TAG` | *(none — all docs)* | Only process documents carrying this tag. Removed from a document once it has been processed, so re-apply it to OCR that document again |
+| `PAPERLESS_INPUT_TAG` | *(none — all docs)* | Only process documents carrying this tag. Removed from a document once it has been processed. Re-apply it to retry a failed, partial or skipped document; to OCR a finished one again, also remove its processed tag |
 | `PAPERLESS_OUTPUT_TAG` | *(none)* | Tag applied after a successful OCR |
-| `PAPERLESS_ERROR_TAG` | *(none)* | Tag applied if OCR fails; the input tag is removed at the same time, so re-apply it to retry. Removed automatically on a later success |
+| `PAPERLESS_ERROR_TAG` | *(none)* | Tag applied if OCR fails; the input tag is removed at the same time, so re-apply it to retry. Without an input tag, documents with the error tag are skipped until you remove it. Removed automatically on a later success |
 | `PAPERLESS_MAX_CONTENT_BYTES` | `0` (no limit) | Largest content update to send, in bytes of the JSON request. Longer text is cut at a line break, ends with a line saying it was cut, and the full text is kept in `OCR_CACHE_DIR/truncated/<document id>.txt`. `2500000` fits paperless' default 2.5 MB limit. See [Update fails with an oversized document](#update-fails-with-an-oversized-document-bad-request--400) |
 | `PAPERLESS_PARTIAL_TAG` | `ocr_partial` | Tag added to a document finished with [unreadable pages](#pages-that-cant-be-read); removed again when a later OCR reads them all |
 | `PAPERLESS_TRUNCATED_TAG` | *(none)* | Tag added to a document whose text was cut off by `PAPERLESS_MAX_CONTENT_BYTES`; removed again when a later OCR fits |
 | `PAPERLESS_USE_EMBEDDED_TEXT` | `true` | Reuse the embedded text of born-digital PDF pages instead of OCR'ing them. See [Embedded PDF text](#embedded-pdf-text) |
 | `PAPERLESS_SKIPPED_TAG` | `ocr_skipped` | Tag added when every page had usable embedded text and no OCR ran |
 | `PAPERLESS_PROCESSING_TAG` | `paddle_processing` | Temporary internal tag applied while a document is being OCR'd |
-| `PAPERLESS_PROCESSED_TAG` | `paddle_processed` | Tag used to mark a document as successfully processed; documents with it are skipped. May be the same tag as `PAPERLESS_OUTPUT_TAG` (see [One done tag](#one-done-tag-instead-of-two)) |
+| `PAPERLESS_PROCESSED_TAG` | `paddle_processed` | Tag used to mark a document as successfully processed; documents with it are skipped, unless they also have the error or partial tag and you re-applied the input tag. The log names documents that have the input tag but are skipped for this reason. May be the same tag as `PAPERLESS_OUTPUT_TAG` (see [One done tag](#one-done-tag-instead-of-two)) |
 | `PAPERLESS_TRACKING_TAG` | `paddle_processed` | Legacy alias for `PAPERLESS_PROCESSED_TAG`; used only when the preferred variable is unset |
 | `PAPERLESS_REPROCESS` | `false` | If `true`, ignore the processed tag and OCR matching docs again; documents with the processing tag are still skipped. In daemon mode it needs `PAPERLESS_INPUT_TAG` (otherwise every document would be re-OCR'd on every poll); use `PAPERLESS_RUN_MODE=oneshot` for a one-off pass over everything |
 | `PAPERLESS_DRY_RUN` | `false` | Log what would change without writing anything to paperless |
@@ -119,7 +119,8 @@ Don't start one worker per user.
 The worker queues documents that have `PAPERLESS_INPUT_TAG` (or, with
 [AI OCR](#ai-ocr-vision-llm) on, the AI tag) and don't have
 `PAPERLESS_PROCESSING_TAG` or (unless `PAPERLESS_REPROCESS=true`)
-`PAPERLESS_PROCESSED_TAG`. Every outcome leaves a document either done, out
+`PAPERLESS_PROCESSED_TAG`; the error or partial tag cancels the processed tag,
+so re-applying the input tag retries those. Every outcome leaves a document either done, out
 of the queue, or queued for a deliberate retry, so you don't need paperless
 workflows that remove the input tag afterwards.
 
@@ -127,6 +128,8 @@ workflows that remove the input tag afterwards.
 |---|---|---|---|
 | Success | removed | removed | processed + output tags added, error tag removed |
 | Every page has [usable embedded text](#embedded-pdf-text) | removed | never applied | skipped tag added; processed, error and truncated tags removed; content unchanged |
+| The same, but paperless has no text for the document | removed | removed | like success; the embedded text is stored |
+| The token may view the document but not change it | kept | never applied | none; logged (as a warning with a single user) and not downloaded |
 | OCR error | removed | removed | error tag added |
 | Up to `OCR_MAX_FAILED_PAGES` [unreadable pages](#pages-that-cant-be-read) | removed | removed | like success, plus the partial tag |
 | Stopped (`podman stop`, image update, reboot) | kept, retried | removed before exit | none; OCR resumes at the next page ([Stopping and restarts](#stopping-and-restarts)) |
@@ -191,7 +194,7 @@ Any other page is OCR'd. Results:
 
 | Document | `content` | Tags |
 |---|---|---|
-| Every page passes | left as paperless extracted it | input tag removed, `PAPERLESS_SKIPPED_TAG` added |
+| Every page passes | left as paperless extracted it (if paperless has none, the embedded text is stored and the document is tagged as after any OCR) | input tag removed, `PAPERLESS_SKIPPED_TAG` added |
 | Some pages pass | embedded and OCR text merged in page order | as after any OCR |
 | No page passes | OCR text | as after any OCR |
 
@@ -244,7 +247,7 @@ that still have the input tag would be OCR'd again.
 | `PAPERLESS_DELAY_SECONDS` | `1` | Seconds to sleep between documents within a run |
 | `PAPERLESS_STARTUP_TIMEOUT` | `60` | Seconds to wait for the paperless API to become reachable at boot |
 | `PAPERLESS_HEALTH_PORT` | `8080` | Port for the internal `/health` endpoint used by the Docker `HEALTHCHECK`, [`/status`](#status-endpoint) and `/trigger` in webhook mode. It doesn't need to be published on the host |
-| `PAPERLESS_HEALTH_STALE_SECONDS` | `1800` | While a run is in progress, `/health` returns 503 if no progress (a page OCR'd, an API step finished) has been made for this many seconds. Idle time between polls is always healthy. `0` disables the check — see [Health check](#health-check) |
+| `PAPERLESS_HEALTH_STALE_SECONDS` | `1800` | While a run is in progress, `/health` returns 503 if no progress (a page OCR'd, an API step finished) has been made for this many seconds. Idle time between polls is always healthy. `0` disables the check. Keep it above `OCR_PAGE_TIMEOUT` and `AI_OCR_TIMEOUT` (startup warns otherwise) — see [Health check](#health-check) |
 
 ## Webhook trigger
 
@@ -254,7 +257,9 @@ By default the worker polls every `PAPERLESS_INTERVAL_SECONDS` (1 hour), so
 a newly tagged document can wait up to an hour. To start right away, switch
 on the webhook trigger and have a paperless-ngx Workflow call it whenever a
 document gets your input tag. Polling stays on as a fallback, so nothing is
-missed if the worker was down when the webhook fired.
+missed if the worker was down when the webhook fired. A run started by a
+webhook is followed by one more a minute later, because paperless can send
+the webhook just before the new document is visible.
 
 **Worker side.** Add to the worker's environment:
 
@@ -512,7 +517,7 @@ nothing and the worker behaves as before.
 | `AI_OCR_FALLBACK` | `true` | A page the LLM leaves empty is retried with PaddleOCR. See [Empty pages](#empty-pages-and-the-paddleocr-fallback) |
 | `AI_OCR_LOW_CONFIDENCE` | `0` (off) | `0`-`1`. A **PaddleOCR** page (`to_ocr`) whose average confidence is below this is re-read by the LLM. Sends those pages to the LLM server. See [Low-confidence pages](#low-confidence-paddleocr-pages) |
 | `AI_OCR_PROMPT` | built-in transcription prompt | System prompt, logged in full at startup. Changing it re-runs cached documents |
-| `AI_OCR_TIMEOUT` | `120` | Seconds to wait for one page. Local models on a CPU may need much more |
+| `AI_OCR_TIMEOUT` | `120` | Seconds to wait for one page's complete answer. Local models on a CPU may need much more |
 | `AI_OCR_MAX_TOKENS` | `4096` | Cap on the answer length per page. A page that hits it **fails** instead of saving a half-transcription: raise it for dense pages |
 | `AI_OCR_TEMPERATURE` | provider default; `0` for the self-hosted presets | `0`-`2`. Leave unset for hosted providers unless you know the model accepts it |
 | `AI_OCR_RETRIES` | `2` | Retries for rate limits (`429`), server errors and dropped connections, with backoff (`Retry-After` is honoured, up to 60s) |
@@ -753,6 +758,10 @@ thing. With `PAPERLESS_REPROCESS=true`, `to_ocr` alone is enough.
   at all): the document gets the error tag, like any OCR failure. A missing
   answer is never saved as a blank page; a truly blank page is the model
   answering `[[NO_TEXT]]` (or an empty string).
+- **A timeout, a 403 or a server error (5xx)** can be the page's fault or the
+  server's. The worker sends a blank test page: if that is answered, the page
+  counts as unreadable; if not, the server can't be used (next point). 429,
+  503 and 529 always mean the server.
 - **The server can't be used** (connection refused, bad key, no credit,
   unknown model, wrong URL, a redirect, a URL that answers but speaks a
   different API than `AI_OCR_PROVIDER`, a text-only model, still
@@ -761,7 +770,8 @@ thing. With `PAPERLESS_REPROCESS=true`, `to_ocr` alone is enough.
   `AI_OCR_BASE_URL` to the final address (following one would resend your
   API key to the new host). The worker never crashes over this: documents tagged `to_ocr` keep
   processing, and while the LLM is marked down every run first sends one blank
-  test page to it and releases the held documents as soon as it answers. Pages already done are
+  test page to it and releases the held documents as soon as it answers. The document
+  that ran into the problem goes last from then on. Pages already done are
   checkpointed, so a paid API isn't charged twice for them. Fix the setting
   and restart, or wait out the outage.
 - **One notice per outage.** Once the LLM has been unreachable for

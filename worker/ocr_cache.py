@@ -42,9 +42,13 @@ def _render_signature(ai: bool) -> str:
     Without them, raising OCR_DPI to rescue a failed document resumed from
     pages read at the old DPI. Defaults add nothing, so existing keys stay valid.
     """
-    if ai:
-        return f"dpi:{Config.AI_OCR_DPI}" if Config.AI_OCR_DPI != 150 else ""
     changed = []
+    if Config.OCR_MAX_PAGE_PIXELS != 50_000_000:
+        changed.append(f"max-pixels:{Config.OCR_MAX_PAGE_PIXELS}")
+    if ai:
+        if Config.AI_OCR_DPI != 150:
+            changed.append(f"dpi:{Config.AI_OCR_DPI}")
+        return "|".join(changed)
     if Config.OCR_DPI != 200:
         changed.append(f"dpi:{Config.OCR_DPI}")
     if not Config.OCR_DOC_ORIENTATION:

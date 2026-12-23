@@ -10,11 +10,11 @@ from collections.abc import Callable
 import requests
 
 import vision_llm
-from worker import accounts, runtime, tag_config
+from worker import accounts, paperless_api, runtime, tag_config
 from worker.accounts import AIHealth, HealthGroup, PaperlessUser
 from worker.configuration import Config
 from worker.paperless_api import _TAG_ID_CACHE, SESSION
-from worker.runtime import LOG_USER, SHUTDOWN, ShutdownRequested, logger
+from worker.runtime import LOG_USER, SHUTDOWN, ShutdownRequested, UnexpectedResponseError, logger
 
 
 def ai_api_key(user: PaperlessUser | None = None) -> str | None:
@@ -68,21 +68,21 @@ def get_ai_client(model: str | None = None) -> vision_llm.VisionLLMClient:
     return _AI_CLIENT
 
 
-def confirm_llm_answers(doc_id: int | None, model: str | None, timeout: vision_llm.LLMTimeoutError) -> None:
-    """After a page timed out, check that the LLM still answers a blank page.
+def confirm_llm_answers(doc_id: int | None, model: str | None, failure: vision_llm.LLMUnclearError) -> None:
+    """After a page timed out or got a 403/5xx, check that the LLM still answers a blank page.
 
-    If it does, the page was too slow and the document fails as before. If it
-    doesn't, the server hangs: raise LLMUnavailableError so the documents
-    are held rather than error-tagged one timeout at a time.
+    If it does, the page is to blame and fails as before. If it doesn't, the
+    server is: raise LLMUnavailableError so the documents are held rather
+    than error-tagged one by one.
     """
-    logger.warning("[DOC:%s] %s; checking whether the LLM still answers", doc_id, timeout)
+    logger.warning("[DOC:%s] %s; checking whether the LLM still answers", doc_id, failure)
     runtime.HEARTBEAT.beat()
     client = get_ai_client(model)
     try:
         _call_until_shutdown(client.probe)
-    except (vision_llm.LLMTimeoutError, vision_llm.LLMUnavailableError) as exc:
+    except (vision_llm.LLMUnclearError, vision_llm.LLMUnavailableError) as exc:
         raise vision_llm.LLMUnavailableError(
-            f"{timeout}; a blank test page failed too: {exc}", model_specific=True
+            f"{failure}; a blank test page failed too: {exc}", model_specific=True
         ) from exc
     except vision_llm.LLMError:
         pass  # it answered, just not usefully
@@ -113,6 +113,31 @@ def use_user(user: PaperlessUser) -> None:
     _AI_MODEL_CLIENTS.clear()
     SESSION.headers["Authorization"] = f"Token {user.token}"
     _TAG_ID_CACHE.clear()
+
+
+def _note_exists(doc_id: int, note: str) -> bool:
+    resp = SESSION.get(f"{Config.PAPERLESS_BASE_URL}/api/documents/{doc_id}/notes/")
+    resp.raise_for_status()
+    notes = resp.json()
+    return isinstance(notes, list) and any(isinstance(n, dict) and n.get("note") == note for n in notes)
+
+
+def _post_note(doc_id: int, note: str) -> None:
+    """Add a note to a document; raises RequestException unless paperless has it.
+
+    paperless answers with the document's notes, but reports a failed save as
+    a 200 too. After no answer (timeout, gateway error) the notes are read, so
+    one that did arrive isn't posted again on every run.
+    """
+    try:
+        resp = SESSION.post(f"{Config.PAPERLESS_BASE_URL}/api/documents/{doc_id}/notes/", json={"note": note})
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        if paperless_api.maybe_applied(exc) and _note_exists(doc_id, note):
+            return
+        raise
+    if not isinstance(resp.json(), list):
+        raise UnexpectedResponseError("paperless didn't confirm the note")
 
 
 def notify_ai_down(
@@ -149,12 +174,7 @@ def notify_ai_down(
             "accepts images (AI_OCR_TAG_MODELS). This note is posted once per outage."
         )
     try:
-        resp = SESSION.post(
-            f"{Config.PAPERLESS_BASE_URL}/api/documents/{doc_id}/notes/",
-            json={"note": note},
-            timeout=Config.PAPERLESS_HTTP_TIMEOUT,
-        )
-        resp.raise_for_status()
+        _post_note(doc_id, note)
     except requests.RequestException as exc:
         health.release_notice()
         logger.warning("AI OCR: couldn't post the outage note on document %s: %s", doc_id, exc)
@@ -208,7 +228,9 @@ def probe_ai_backend(
         except vision_llm.LLMError as exc:
             health.mark_down()
             kind = (
-                "unreachable" if isinstance(exc, vision_llm.LLMUnavailableError) else "rejected the test page"
+                "unreachable"
+                if isinstance(exc, vision_llm.LLMUnavailableError | vision_llm.LLMUnclearError)
+                else "rejected the test page"
             )
             logger.warning(
                 "AI OCR: NOT connected to %s (%s, attempt %d): %s. Retrying in %gs; AI-tagged documents wait.",

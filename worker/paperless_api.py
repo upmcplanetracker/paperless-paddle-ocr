@@ -126,7 +126,7 @@ def select_ai_model_for_doc(tag_ids: list[int]) -> tuple[str | None, list[str]]:
 
 def get_tag_ids_from_doc(doc: dict) -> list[int]:
     ids = []
-    for t in doc.get("tags", []):
+    for t in doc.get("tags") or []:
         if isinstance(t, dict) and "id" in t:
             ids.append(t["id"])
         elif isinstance(t, int):
@@ -296,6 +296,31 @@ def fetch_document_tags(doc_id: int) -> list[int]:
     UnexpectedResponseError if the tags can't be read reliably.
     """
     return parse_tag_ids_strict(_fetch_document_fields(doc_id, "id,tags"), f"document {doc_id}")
+
+
+def maybe_applied(exc: requests.RequestException) -> bool:
+    """True if paperless may have carried out a write that failed with ``exc``.
+
+    No answer (a timeout) or a gateway's 5xx says nothing about what happened
+    behind it, unlike a 4xx.
+    """
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status is None or status >= 500
+
+
+def tags_match(doc_id: int, add: list[str | None], remove: list[str | None]) -> bool:
+    """True if the document already has the ``add`` tags and none of the ``remove`` ones."""
+    try:
+        tags = set(fetch_document_tags(doc_id))
+        return _resolve_tag_names(add) <= tags and not _resolve_tag_names(remove) & tags
+    except (requests.RequestException, DocumentGoneError):
+        return False
+
+
+def has_no_content(doc_id: int) -> bool:
+    """True if paperless has no text for the document."""
+    content = _fetch_document_fields(doc_id, "id,content").get("content", "?")
+    return content is None or (isinstance(content, str) and not content.strip())
 
 
 def fetch_document_file_info(doc_id: int) -> tuple[str, bool]:
@@ -583,8 +608,48 @@ def _paginate_documents(params: dict) -> list[dict]:
     return docs
 
 
+def already_done(tag_ids: list[int]) -> bool:
+    """True if the processed tag keeps a document out of the regular queue.
+
+    The error and partial tags cancel that when there is an input tag: the
+    log and the docs say to re-apply it to retry such a document, but the
+    processed tag (from an earlier success, or the partial one itself) kept
+    it queued forever without a word. In "process all" mode nothing asks for
+    a retry, so there the processed tag always counts.
+    """
+    if get_or_create_tag_id(Config.PAPERLESS_PROCESSED_TAG) not in tag_ids:
+        return False
+    retry = _resolve_tag_names([Config.PAPERLESS_ERROR_TAG, Config.PAPERLESS_PARTIAL_TAG])
+    return not Config.PAPERLESS_INPUT_TAG or not retry & set(tag_ids)
+
+
+_DONE_WARNED: set[tuple[str, object]] = set()
+
+
+def _drop_done(docs: list[dict]) -> list[dict]:
+    """Remove finished documents that still have the input tag, and say so once for each."""
+    who = accounts.CURRENT_USER.label if accounts.CURRENT_USER else "default"
+    done = {d.get("id") for d in docs if already_done(get_tag_ids_from_doc(d))}
+    if new := {i for i in done if (who, i) not in _DONE_WARNED}:
+        _DONE_WARNED.update((who, i) for i in new)
+        logger.warning(
+            "%d document(s) have %r but were OCR'd before (%r), so they stay as they are: %s. "
+            "To OCR one again, remove %r from it.",
+            len(new),
+            Config.PAPERLESS_INPUT_TAG,
+            Config.PAPERLESS_PROCESSED_TAG,
+            ", ".join(map(str, sorted(new, key=str)[:20])) + (", ..." if len(new) > 20 else ""),
+            Config.PAPERLESS_PROCESSED_TAG,
+        )
+    return [d for d in docs if d.get("id") not in done]
+
+
+# user_can_change (paperless 2.x+) spares downloading a document that can't be updated.
+_LIST_FIELDS = "id,title,tags,user_can_change"
+
+
 def fetch_candidate_documents() -> list[dict]:
-    params: dict = {"page_size": 100, "fields": "id,title,tags"}
+    params: dict = {"page_size": 100, "fields": _LIST_FIELDS}
 
     input_tag_id = None
     if Config.PAPERLESS_INPUT_TAG:
@@ -598,15 +663,21 @@ def fetch_candidate_documents() -> list[dict]:
 
     processing_tag_id = get_or_create_tag_id(Config.PAPERLESS_PROCESSING_TAG)
     excluded_tag_ids = [processing_tag_id] if processing_tag_id else []
-    if not Config.PAPERLESS_REPROCESS:
+    # With an input tag, finished documents are sorted out by _drop_done()
+    # below, and re-applying it to a skipped or failed one is a request.
+    if not Config.PAPERLESS_REPROCESS and not Config.PAPERLESS_INPUT_TAG:
         tracking_tag_id = get_or_create_tag_id(Config.PAPERLESS_PROCESSED_TAG)
         if tracking_tag_id:
             excluded_tag_ids.insert(0, tracking_tag_id)
-        # With an input tag, re-applying it to a skipped document forces OCR.
-        if Config.PAPERLESS_USE_EMBEDDED_TEXT and not Config.PAPERLESS_INPUT_TAG:
+        if Config.PAPERLESS_USE_EMBEDDED_TEXT:
             skipped_tag_id = get_or_create_tag_id(Config.PAPERLESS_SKIPPED_TAG)
             if skipped_tag_id:
                 excluded_tag_ids.append(skipped_tag_id)
+        # Without one, a document that fails every time would be OCR'd again
+        # on every poll; removing the error tag retries it.
+        error_tag_id = get_or_create_tag_id(Config.PAPERLESS_ERROR_TAG)
+        if error_tag_id:
+            excluded_tag_ids.append(error_tag_id)
     if excluded_tag_ids:
         params["tags__id__none"] = ",".join(map(str, excluded_tag_ids))
 
@@ -616,6 +687,8 @@ def fetch_candidate_documents() -> list[dict]:
     # check membership explicitly when an input tag was requested.
     if input_tag_id:
         docs = [d for d in docs if input_tag_id in get_tag_ids_from_doc(d)]
+        if not Config.PAPERLESS_REPROCESS:
+            docs = _drop_done(docs)
 
     # The AI tag is an explicit request for the vision LLM, so unlike the
     # regular input tag it also picks up documents already marked processed
@@ -625,7 +698,7 @@ def fetch_candidate_documents() -> list[dict]:
         listed = {d.get("id") for d in docs}
         ai_docs = []
         for ai_tag_id in ai_tag_ids:
-            ai_params: dict = {"page_size": 100, "fields": "id,title,tags", "tags__id": ai_tag_id}
+            ai_params: dict = {"page_size": 100, "fields": _LIST_FIELDS, "tags__id": ai_tag_id}
             if processing_tag_id:
                 ai_params["tags__id__none"] = str(processing_tag_id)
             for d in _paginate_documents(ai_params):

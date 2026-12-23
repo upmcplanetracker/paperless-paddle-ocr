@@ -136,7 +136,9 @@ class WorkerStatus:
         data["ai"] = {
             "enabled": tag_config.ai_enabled(),
             "backend_down": any(u.health.down for u in users) or accounts.AI_HEALTH.down,
-            "models_down": sorted({model for (_user, model), h in accounts._MODEL_HEALTH.items() if h.down}),
+            "models_down": sorted(
+                {model for (_user, model), h in list(accounts._MODEL_HEALTH.items()) if h.down}
+            ),
         }
         return data
 

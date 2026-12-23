@@ -335,12 +335,18 @@ def install_signal_handlers() -> None:
 # that a run left queued. Nothing else would: the webhook already fired.
 WEBHOOK_ONLY_RETRY_SECONDS = 3600
 
+# How soon to look once more after a run that a webhook started. paperless
+# sends "Document Added" webhooks before it commits the document (it copies
+# the files in between), so that run can be too early to see it. With polling
+# off nothing would come back for it.
+WEBHOOK_RECHECK_SECONDS = 60
 
-def wait_for_next_run(run_ended_at: float, retry: bool = False) -> bool:
+
+def wait_for_next_run(run_ended_at: float, retry: bool = False, recheck: bool = False) -> bool:
     """Block the daemon loop until the next run should start.
 
-    Returns on the fallback timer (``next_wait_timeout``, which ``retry`` is
-    passed to) or on a webhook.
+    Returns on the fallback timer (``next_wait_timeout``, which ``retry`` and
+    ``recheck`` are passed to) or on a webhook.
     A webhook-triggered run never starts sooner than
     PAPERLESS_WEBHOOK_COOLDOWN_SECONDS after the previous run ended
     (``run_ended_at``, a ``time.monotonic()`` value). This breaks the
@@ -354,7 +360,7 @@ def wait_for_next_run(run_ended_at: float, retry: bool = False) -> bool:
     ShutdownRequested if the worker was asked to stop while waiting (the
     signal handler wakes the wait).
     """
-    timeout = next_wait_timeout(retry)
+    timeout = next_wait_timeout(retry, recheck)
     logger.debug("Waiting %s ...", f"up to {timeout:g}s" if timeout else "for a webhook")
     # In poll mode only the signal handler calls WAKE.request(), so this is
     # a plain, interruptible sleep.
@@ -371,11 +377,13 @@ def wait_for_next_run(run_ended_at: float, retry: bool = False) -> bool:
     return triggered
 
 
-def next_wait_timeout(retry: bool = False) -> float | None:
+def next_wait_timeout(retry: bool = False, recheck: bool = False) -> float | None:
     """Seconds the daemon loop waits between runs; None means wait for a
     webhook only (webhook mode with the fallback poll disabled). ``retry``
-    says the last run failed or left documents queued."""
-    return Config.PAPERLESS_INTERVAL_SECONDS or (WEBHOOK_ONLY_RETRY_SECONDS if retry else None)
+    says the last run failed or left documents queued, ``recheck`` that a
+    webhook started it."""
+    timeout = Config.PAPERLESS_INTERVAL_SECONDS or (WEBHOOK_ONLY_RETRY_SECONDS if retry else None)
+    return min(timeout or WEBHOOK_RECHECK_SECONDS, WEBHOOK_RECHECK_SECONDS) if recheck else timeout
 
 
 def main() -> None:
@@ -549,6 +557,8 @@ def main() -> None:
         else "off",
     )
     logger.info("======================")
+    for warning in startup.health_threshold_warnings():
+        logger.warning(warning)
 
     startup.acquire_singleton_lock()
     startup.acquire_cache_lock()
@@ -565,6 +575,7 @@ def main() -> None:
         startup.connect_users(accounts.USERS)
         vision.wait_for_ai_probe(probes)
 
+        triggered = False  # the first run sees everything there is
         while True:
             # A stop requested during the slow startup steps (model
             # downloads) must not start a run, which begins with tag writes.
@@ -595,9 +606,9 @@ def main() -> None:
                 break
 
             retry = run_failed or bool(runtime.RUN_STATS.queued_ids)
-            worker_status.STATUS.set_next_run(next_wait_timeout(retry))
+            worker_status.STATUS.set_next_run(next_wait_timeout(retry, recheck=triggered))
             logger.info("Idle: %s", worker_status.STATUS.describe_next_run())
-            wait_for_next_run(run_ended_at=time.monotonic(), retry=retry)
+            triggered = wait_for_next_run(run_ended_at=time.monotonic(), retry=retry, recheck=triggered)
     except ShutdownRequested:
         worker_status.STATUS.set_state("stopping")
         logger.info("Worker stopped.")

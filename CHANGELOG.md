@@ -11,6 +11,18 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Pin pip 26.3 in the lockfiles (its vendored msgpack and urllib3 were flagged HIGH by Trivy) and ignore the CVE-2025-47273 false positive from pip's vendored setuptools listing (`.trivyignore`).
 
 ### Fixed
+- **Partial and failed documents ignored the input tag.** Re-applying it is the documented way to retry them, but the processed tag hid them, without a word in the log. It now works, and finished documents that still have the input tag are named in the log once.
+- **One bad page could block the AI queue forever.** A page that made the LLM server answer 500/502/504 or 403 counted as an outage: every AI document was held, and the next run started with the same page. A blank test page now decides whether the page or the server is at fault, and a document that caused an outage goes last.
+- **AI queue error-tagged during a Cloudflare outage** (520-530, server down behind the tunnel). These now count as server errors.
+- **`AI_OCR_TIMEOUT` didn't cover the whole answer.** A gateway sending keep-alive spaces could stall a run without limit, and an answer that stopped part-way was requested (and billed) again and taken for an outage.
+- **Webhook-only mode could miss new documents:** paperless sends the webhook before the document is visible. A webhook run is now followed by one more look after a minute.
+- Without `PAPERLESS_INPUT_TAG`, failed documents were OCR'd and unsupported ones downloaded again on every poll. Failed ones now wait until you remove the error tag.
+- An update that paperless saved but whose answer was lost (timeout, 504) left its cached text behind, which then answered the next request to OCR the document again.
+- Finished OCR is kept (for `OCR_RESULTS_CACHE_MAX_AGE_DAYS`) when the document was moved to paperless' trash meanwhile.
+- Born-digital PDFs that paperless has no text for were tagged "OCR not needed" and stayed without text; the embedded text is now stored.
+- Reasoning ending in `</think>` without an opening tag (Qwen, DeepSeek) was saved as document text.
+- A token or API key containing a typographic quote or ellipsis is a configuration error. In `AI_OCR_API_KEY` it error-tagged every AI document.
+- Smaller fixes: documents the token may only view were downloaded on every poll, and with one user nothing said why they stayed queued; a claim landing after its timeout counted as a crash; the outage note counted as posted when paperless failed to save it, and could be posted twice after a timeout; changing `OCR_MAX_PAGE_PIXELS` reused pages read with the old limit; a webhook refused for its size (413) is logged; startup warns when a page may take longer than `PAPERLESS_HEALTH_STALE_SECONDS`.
 - **Text lost behind a redirect.** With `PAPERLESS_BASE_URL` on an address that answers 301/302/303, updates arrived without their text and still counted as saved. Such writes now fail with the address to set, and every update must be confirmed by paperless before the cached text is deleted.
 - **Tags on paperless 3.5 and later.** These versions only queue `bulk_edit` tag changes, so tags could change late: a finished document could keep or regain the processing tag, or stay queued. The worker now detects them and writes tags with `PATCH`, which takes effect at once.
 - **Finished OCR discarded on a proxy's 404** (Traefik while paperless restarts). Only paperless' own 404 means the document was deleted.

@@ -31,6 +31,9 @@ Failures are split in two so the worker can react correctly:
 ``LLMRequestError``      this page can't be transcribed (rejected input,
                          timeout, refusal, output cut off). Error-tag the
                          document rather than retry it forever.
+
+``LLMUnclearError`` (a timeout, a 403 or a server error) can be either. The
+worker sends a blank page (``probe()``) to find out which.
 """
 
 from __future__ import annotations
@@ -48,6 +51,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 from PIL import Image
+from urllib3.exceptions import ReadTimeoutError
 
 logger = logging.getLogger("paperless-paddle-ocr.vision_llm")
 
@@ -67,13 +71,15 @@ _NO_TEXT = re.compile(r"[\s`\"'*]*\[\[\s*NO\\?_TEXT\s*\]\][\s`\"'*.]*", re.IGNOR
 
 ANTHROPIC_VERSION = "2023-06-01"
 JPEG_QUALITY = 90
-# Status codes worth retrying: rate limiting and transient server trouble
-# (529 is Anthropic's "overloaded").
-RETRY_STATUSES = frozenset({429, 500, 502, 503, 504, 529})
+# Rate limiting and overload (529 is Anthropic's): about the server, never
+# about the page. Retried, and so is every other 5xx.
+OVERLOAD_STATUSES = frozenset({429, 503, 529})
 # Statuses meaning the backend as a whole is unusable, not just this page:
-# bad or missing key, no credit, no access, unknown model, wrong URL or a
-# path that exists but doesn't take POST (405).
-UNAVAILABLE_STATUSES = frozenset({401, 402, 403, 404, 405})
+# bad or missing key, no credit, unknown model, wrong URL or a path that
+# exists but doesn't take POST (405).
+UNAVAILABLE_STATUSES = frozenset({401, 402, 404, 405})
+# Cloudflare's "the origin didn't answer in time".
+CLOUDFLARE_TIMEOUT = 524
 MAX_BACKOFF_SECONDS = 30.0
 MAX_RETRY_AFTER_SECONDS = 60.0
 ERROR_BODY_CHARS = 300
@@ -108,11 +114,21 @@ class LLMRequestError(LLMError):
     """This page couldn't be transcribed; the document should be error-tagged."""
 
 
-class LLMTimeoutError(LLMRequestError):
-    """No answer within the timeout: a slow page, or a server that hangs.
+class LLMUnclearError(LLMRequestError):
+    """The page's fault or the server's; one request can't tell which.
 
-    One request can't tell which; the worker checks with ``probe()``.
+    The worker checks with ``probe()``. Guessing "server" would hold every
+    AI document behind one bad page forever, guessing "page" would error-tag
+    the whole queue during an outage.
     """
+
+
+class LLMTimeoutError(LLMUnclearError):
+    """No complete answer within the timeout: a slow page, or a server that hangs."""
+
+
+class LLMServerError(LLMUnclearError):
+    """HTTP 403 or 5xx: the server is down, or this page crashes it or is moderated."""
 
 
 @dataclass(frozen=True)
@@ -252,6 +268,8 @@ def encode_image(image: Image.Image, max_dimension: int) -> bytes:
 
 
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+# Chat templates that open the block in the prompt (Qwen, DeepSeek) return only its end.
+_THINK_TAIL = re.compile(r"\A.*?</think>", re.DOTALL | re.IGNORECASE)
 _FENCE = re.compile(r"^```[\w-]*\n(.*?)\n?```$", re.DOTALL)
 _NO_VISION = re.compile(
     r"(not support|unsupported|does ?n[o']t support|missing data required|no endpoints found|cannot read)"
@@ -266,7 +284,7 @@ def clean_transcription(text: str) -> str:
     Reasoning models emit ``<think>`` blocks, many models fence their output
     despite being told not to, and the prompt's sentinel means "blank page".
     """
-    text = _THINK_BLOCK.sub("", text).strip()
+    text = _THINK_TAIL.sub("", _THINK_BLOCK.sub("", text)).strip()
     fenced = _FENCE.match(text)
     if fenced:
         text = fenced.group(1).strip()
@@ -421,13 +439,20 @@ class VisionLLMClient:
         s = self.settings
         for attempt in range(s.retries + 1):
             last = attempt == s.retries
+            deadline = time.monotonic() + s.timeout
             try:
                 # Redirects are not followed: requests would turn the POST into
                 # a GET (a confusing per-page 405) and forward x-api-key /
                 # api-key headers to the new host (it only strips Authorization).
                 resp = self._session.post(
-                    url, headers=headers, json=body, timeout=(10.0, s.timeout), allow_redirects=False
+                    url,
+                    headers=headers,
+                    json=body,
+                    timeout=(10.0, s.timeout),
+                    allow_redirects=False,
+                    stream=True,
                 )
+                self._read_body(resp, deadline)
             except requests.exceptions.ReadTimeout as exc:
                 # Retrying a request that already ran for the full timeout
                 # would only repeat it; slow models need a bigger timeout.
@@ -436,6 +461,9 @@ class VisionLLMClient:
                 ) from exc
             except requests.exceptions.SSLError as exc:
                 raise LLMUnavailableError(f"TLS error talking to {s.host}: {exc}") from exc
+            except LLMTimeoutError:
+                resp.close()
+                raise
             except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
                 # ChunkedEncodingError: the connection dropped mid-answer; as
                 # transient as a refused connection, so retry it the same way.
@@ -453,10 +481,15 @@ class VisionLLMClient:
                     f"{s.host} redirected the request (HTTP {status} -> {where}); "
                     "set AI_OCR_BASE_URL to the final address"
                 )
-            if status in RETRY_STATUSES:
+            if status == CLOUDFLARE_TIMEOUT:
+                raise LLMTimeoutError(f"{s.host}: Cloudflare gave up waiting for the server (HTTP 524)")
+            if status in OVERLOAD_STATUSES or status >= 500:
                 if last:
-                    raise LLMUnavailableError(
-                        f"{s.host} still answering HTTP {status} after retries: {_error_text(resp)}"
+                    message = f"{s.host} still answering HTTP {status} after retries: {_error_text(resp)}"
+                    raise (
+                        LLMUnavailableError(message)
+                        if status in OVERLOAD_STATUSES
+                        else LLMServerError(message)
                     )
                 self._backoff(attempt, resp.headers.get("Retry-After"), f"{s.host} answered HTTP {status}")
                 continue
@@ -465,6 +498,9 @@ class VisionLLMClient:
                     f"{s.host} refused the request (HTTP {status}): {_error_text(resp)}",
                     model_specific=status == 404,
                 )
+            if status == 403:
+                # A key without access, or a page the provider's moderation flagged.
+                raise LLMServerError(f"{s.host} refused the page (HTTP 403): {_error_text(resp)}")
             if status >= 400:
                 message = _error_text(resp)
                 if _NO_VISION.search(message):
@@ -483,18 +519,44 @@ class VisionLLMClient:
             if not isinstance(data, dict):
                 raise LLMUnavailableError(f"{s.host} answered with unexpected JSON ({type(data).__name__})")
             code = _embedded_error_code(data)
-            if code in RETRY_STATUSES or code in (401, 402):
+            if code is not None and (code in OVERLOAD_STATUSES or 500 <= code < 600 or code in (401, 402)):
                 # A gateway relaying upstream trouble inside a 200. The same
                 # codes as an HTTP status would hold the document, not fail it.
                 # 403 isn't included: OpenRouter uses it for a page its
                 # moderation flagged, which is about that page only.
                 detail = f"{s.host} relayed error {code}: {_error_text(resp)}"
-                if last or code in (401, 402):
+                if code in (401, 402) or (last and code in OVERLOAD_STATUSES):
                     raise LLMUnavailableError(detail)
+                if last:
+                    raise LLMServerError(detail)
                 self._backoff(attempt, resp.headers.get("Retry-After"), detail)
                 continue
             return data
         raise AssertionError("unreachable")  # pragma: no cover - the loop returns or raises
+
+    def _read_body(self, resp: requests.Response, deadline: float) -> None:
+        """Load the answer, giving up at ``deadline``.
+
+        requests' own timeout restarts with every byte, and gateways send
+        whitespace while a model works, so a page could take forever. A body
+        that stalls is a ConnectionError to requests, which would be retried
+        (and billed) as if the server had been unreachable.
+        """
+        too_slow = LLMTimeoutError(
+            f"{self.settings.host} didn't finish its answer within {self.settings.timeout:.0f}s; "
+            "raise AI_OCR_TIMEOUT for slow models"
+        )
+        chunks = []
+        try:
+            for chunk in resp.iter_content(8192):
+                chunks.append(chunk)
+                if time.monotonic() > deadline:
+                    raise too_slow
+        except requests.exceptions.ConnectionError as exc:
+            if exc.args and isinstance(exc.args[0], ReadTimeoutError):
+                raise too_slow from exc
+            raise
+        resp._content = b"".join(chunks)  # what Response.content does without stream=True
 
     def _backoff(self, attempt: int, retry_after: str | None, why: str) -> None:
         delay = min(MAX_BACKOFF_SECONDS, 2.0 * 2**attempt)

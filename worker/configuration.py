@@ -89,6 +89,18 @@ def _env_opt_float(name: str) -> float | None:
     return _env_float(name, 0.0)
 
 
+def secret_problem(name: str, value: str | None) -> str | None:
+    """Why ``value`` can't be sent in an HTTP header, or None.
+
+    A "smart" quote or an ellipsis copied along with a token raised
+    UnicodeEncodeError on every request; for an LLM key that error-tagged
+    every AI document.
+    """
+    if not value or (value.isascii() and value.isprintable()):
+        return None
+    return f"{name} contains a character that can't be part of a token (copied with a quote or an ellipsis?)."
+
+
 def _env_log_level(name: str, default: str) -> str:
     """Read a logging level name; an unknown one is an error, not a silent INFO."""
     level = _env_str(name, default).upper()

@@ -284,7 +284,7 @@ def test_outage_note_is_posted_once_after_the_delay(monkeypatch, doc_env):
     monkeypatch.setattr(
         vision_llm.VisionLLMClient, "probe", MagicMock(side_effect=vision_llm.LLMUnavailableError("x"))
     )
-    post = MagicMock(return_value=_response({}))
+    post = MagicMock(return_value=_response([{"id": 1, "note": "..."}]))
     monkeypatch.setattr(paperless_api.SESSION, "post", post)
     clock = [1000.0]
     monkeypatch.setattr(time, "monotonic", lambda: clock[0])
@@ -390,7 +390,7 @@ def test_successful_ai_document_clears_a_stale_outage(monkeypatch, doc_env, tmp_
 
 
 def test_a_new_outage_after_recovery_gets_a_new_note(monkeypatch, doc_env):
-    post = MagicMock(return_value=_response({}))
+    post = MagicMock(return_value=_response([{"id": 1, "note": "..."}]))
     monkeypatch.setattr(paperless_api.SESSION, "post", post)
     clock = [1000.0]
     monkeypatch.setattr(time, "monotonic", lambda: clock[0])
@@ -537,7 +537,7 @@ def test_candidates_include_ai_tagged_documents_even_if_already_processed(monkey
 
     assert [d["id"] for d in docs] == [1, 2, 3]  # merged, de-duplicated, in id order
     regular, ai = seen
-    assert str(PROCESSED) in regular["tags__id__none"]
+    assert regular["tags__id__none"] == str(PROCESSING)  # finished ones are sorted out by the worker
     assert ai["tags__id__none"] == str(PROCESSING)  # processed tag does NOT exclude AI requests
 
 
@@ -1148,7 +1148,7 @@ def test_unknown_routed_model_does_not_hold_other_ai_documents(routed, monkeypat
 def test_unknown_routed_model_gets_one_note(routed, monkeypatch, doc_env):
     docs = [{"id": 1, "title": "a", "tags": [FAST]}]
     _routed_run(monkeypatch, docs)
-    post = MagicMock(return_value=_response({}))
+    post = MagicMock(return_value=_response([{"id": 1, "note": "..."}]))
     monkeypatch.setattr(paperless_api.SESSION, "post", post)
     clock = [1000.0]
     monkeypatch.setattr(time, "monotonic", lambda: clock[0])

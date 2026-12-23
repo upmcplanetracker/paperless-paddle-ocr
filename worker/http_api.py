@@ -119,6 +119,13 @@ class HealthHandler(BaseHTTPRequestHandler):
             self._reply(400, b"invalid Content-Length")
             return
         if length < 0 or length > TRIGGER_MAX_BODY_BYTES:
+            # Said here too: with polling off, the document just never gets OCR'd.
+            logger.warning(
+                "Ignored /trigger from %s: its body is %d bytes; turn off 'include document' on the "
+                "paperless webhook",
+                self.client_address[0],
+                length,
+            )
             self._reply(413, b"body too large (disable 'include document' on the webhook)")
             return
         # Drain the body even though it is unused: closing a socket with

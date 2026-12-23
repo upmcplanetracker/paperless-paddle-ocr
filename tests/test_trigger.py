@@ -100,11 +100,12 @@ def test_other_post_paths_are_404(webhook_mode, wake, server_url):
     assert wake.wait(0.01) is False
 
 
-def test_oversized_body_is_rejected(monkeypatch, webhook_mode, wake, server_url):
+def test_oversized_body_is_rejected(monkeypatch, webhook_mode, wake, server_url, caplog):
     monkeypatch.setattr(http_api, "TRIGGER_MAX_BODY_BYTES", 10)
     with pytest.raises(urllib.error.HTTPError) as excinfo:
         _post(f"{server_url}/trigger", body=b"x" * 11)
     assert excinfo.value.code == 413
+    assert "include document" in caplog.text
     assert wake.wait(0.01) is False
 
 
@@ -259,7 +260,7 @@ def test_requests_during_cooldown_fold_into_the_next_run(monkeypatch, wake, fake
 
 def test_timer_expiry_skips_cooldown(monkeypatch, wake, fake_time):
     _cfg(monkeypatch, "webhook", 3600)
-    monkeypatch.setattr(ocr_worker, "next_wait_timeout", lambda _retry: 0.01)
+    monkeypatch.setattr(ocr_worker, "next_wait_timeout", lambda _retry, _recheck: 0.01)
     assert ocr_worker.wait_for_next_run(run_ended_at=1000.0) is False
     assert fake_time["sleeps"] == []
 

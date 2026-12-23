@@ -116,9 +116,12 @@ def _unconfirmed_patches(monkeypatch):
 @pytest.fixture(autouse=True)
 def _fresh_process_state(monkeypatch):
     """main() locks the cache; runs collect stats."""
-    from worker import runtime, startup
+    from worker import paperless_api, pipeline, runtime, startup
 
     monkeypatch.setattr(startup, "_cache_lock_fh", None)
+    monkeypatch.setattr(pipeline, "_BROKE_AI", set())
+    monkeypatch.setattr(pipeline, "_UNSUPPORTED", set())
+    monkeypatch.setattr(paperless_api, "_DONE_WARNED", set())
     monkeypatch.setattr(runtime, "RUN_STATS", runtime.RunStats())
 
 

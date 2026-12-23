@@ -145,6 +145,16 @@ def validate_runtime_config() -> list[str]:
     recovery strip the input tag from every queued document.
     """
     errors: list[str] = []
+    secrets = {
+        "PAPERLESS_WEBHOOK_TOKEN": Config.PAPERLESS_WEBHOOK_TOKEN,
+        "AI_OCR_API_KEY": Config.AI_OCR_API_KEY,
+    }
+    for user in accounts.USERS:
+        suffix = f"_{user.name.upper()}" if user.name else ""
+        secrets[f"PAPERLESS_API_TOKEN{suffix}"] = user.token
+        if user.ai_key:
+            secrets[f"AI_OCR_API_KEY{suffix}"] = user.ai_key
+    errors += [p for name, value in secrets.items() if (p := configuration.secret_problem(name, value))]
     if Config.PAPERLESS_RUN_MODE not in RUN_MODES:
         errors.append(
             f"PAPERLESS_RUN_MODE must be one of {', '.join(RUN_MODES)} (got {Config.PAPERLESS_RUN_MODE!r})."
@@ -208,6 +218,26 @@ def validate_runtime_config() -> list[str]:
                 "would be re-OCR'd on every poll."
             )
     return errors
+
+
+def health_threshold_warnings() -> list[str]:
+    """Page time limits that /health would report as a hang.
+
+    With HealthOnFailure=kill such a page gets the container killed every
+    time, until the document is error-tagged.
+    """
+    stale = Config.PAPERLESS_HEALTH_STALE_SECONDS
+    if stale <= 0:
+        return []
+    limits = {"OCR_PAGE_TIMEOUT": Config.OCR_PAGE_TIMEOUT or float("inf")}
+    if tag_config.ai_enabled():
+        limits["AI_OCR_TIMEOUT"] = Config.AI_OCR_TIMEOUT
+    return [
+        f"{name} allows a page {'any time' if limit == float('inf') else f'{limit:g}s'}, but /health reports "
+        f"the worker as hung after PAPERLESS_HEALTH_STALE_SECONDS={stale}; raise that above it."
+        for name, limit in limits.items()
+        if limit >= stale
+    ]
 
 
 def validate_ai_config() -> list[str]:

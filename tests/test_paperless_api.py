@@ -66,26 +66,27 @@ def test_fetch_candidate_documents_paginates(monkeypatch):
 
     docs = paperless_api.fetch_candidate_documents()
     assert [d["id"] for d in docs] == [1, 2]
-    assert get_mock.call_args.kwargs["params"]["fields"] == "id,title,tags"
+    assert get_mock.call_args.kwargs["params"]["fields"] == "id,title,tags,user_can_change"
 
 
 def test_fetch_candidate_documents_excludes_processed_and_processing_tags(monkeypatch):
     paperless_api._TAG_ID_CACHE.clear()
     monkeypatch.setattr(configuration.Config, "PAPERLESS_INPUT_TAG", None)
     monkeypatch.setattr(configuration.Config, "PAPERLESS_REPROCESS", False)
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_ERROR_TAG", "ocr_failed")
     monkeypatch.setattr(configuration.Config, "PAPERLESS_PROCESSED_TAG", "paddle_ocr")
     monkeypatch.setattr(configuration.Config, "PAPERLESS_PROCESSING_TAG", "paddle_processing")
     monkeypatch.setattr(
         paperless_api,
         "get_or_create_tag_id",
-        lambda name: {"paddle_ocr": 10, "paddle_processing": 20, "ocr_skipped": 30}[name],
+        lambda name: {"paddle_ocr": 10, "paddle_processing": 20, "ocr_skipped": 30, "ocr_failed": 40}[name],
     )
     get_mock = MagicMock(return_value=_mock_response({"results": [], "next": None}))
     monkeypatch.setattr(paperless_api.SESSION, "get", get_mock)
 
     paperless_api.fetch_candidate_documents()
 
-    assert get_mock.call_args.kwargs["params"]["tags__id__none"] == "10,20,30"
+    assert get_mock.call_args.kwargs["params"]["tags__id__none"] == "10,20,30,40"
     assert "tags__id__not" not in get_mock.call_args.kwargs["params"]
 
 

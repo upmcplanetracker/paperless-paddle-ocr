@@ -362,7 +362,7 @@ def test_anthropic_ignores_non_text_blocks():
 # --- error classification ---------------------------------------------------------
 
 
-@pytest.mark.parametrize("status", [401, 402, 403, 404])
+@pytest.mark.parametrize("status", [401, 402, 404])
 def test_auth_credit_and_unknown_model_errors_mean_the_backend_is_unusable(status):
     client, session, _ = _client(_settings(), _resp({"error": {"message": "nope"}}, status=status))
     with pytest.raises(LLMUnavailableError, match=f"HTTP {status}") as info:

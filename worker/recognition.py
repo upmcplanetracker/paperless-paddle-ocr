@@ -369,7 +369,7 @@ def extract_text(
 
     def check_backend(exc: Exception) -> None:
         if ai:
-            if isinstance(exc, vision_llm.LLMTimeoutError):
+            if isinstance(exc, vision_llm.LLMUnclearError):
                 vision.confirm_llm_answers(doc_id, ai_model, exc)
         elif (engine_error := paddle_engine.ocr_engine_error(model_kwargs)) is not None:
             raise OCREngineUnavailableError(

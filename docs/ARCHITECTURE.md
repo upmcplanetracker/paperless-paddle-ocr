@@ -85,7 +85,7 @@ first marker, so a retry reads that page again.
    [Stale claims](CONFIGURATION.md#documents-stuck-with-the-processing-tag))
 2. Poll paperless-ngx for documents matching `PAPERLESS_INPUT_TAG` that
    don't have `PAPERLESS_PROCESSING_TAG` and, unless `PAPERLESS_REPROCESS=true`,
-   don't have `PAPERLESS_PROCESSED_TAG`; with AI OCR on, add every document
+   don't have `PAPERLESS_PROCESSED_TAG` (`already_done()`: the error or partial tag cancels it); with AI OCR on, add every document
    with an AI tag that isn't claimed. If the LLM is marked down, `ai_gate()`
    probes it once and holds the AI documents for this run if it still fails
 3. Re-read each document's tags, pick its model (conflicting model or AI

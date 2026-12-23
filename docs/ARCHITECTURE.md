@@ -71,7 +71,10 @@ whether the engine or the LLM is broken, in which case the document stays
 queued. A page that fails twice becomes a marker line, and `failed_pages()`
 finds the markers again, so checkpoints and cached text carry them without
 extra state. If the document fails, its checkpoint is cut back to before the
-first marker, so a retry reads that page again.
+first marker, so a retry reads that page again. If it finishes with markers,
+`settle_checkpoint()` keeps the checkpoint as `.partial`; with the partial tag
+still on the document, `open_checkpoint()` picks it up on the next request and
+only the marked pages are read and replaced.
 
 ## Run flow
 

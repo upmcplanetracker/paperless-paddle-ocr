@@ -623,13 +623,19 @@ def already_done(tag_ids: list[int]) -> bool:
     return not Config.PAPERLESS_INPUT_TAG or not retry & set(tag_ids)
 
 
-_DONE_WARNED: set[tuple[str, object]] = set()
+_DONE_WARNED: set[tuple[str, int]] = set()
 
 
 def _drop_done(docs: list[dict]) -> list[dict]:
     """Remove finished documents that still have the input tag, and say so once for each."""
     who = accounts.CURRENT_USER.label if accounts.CURRENT_USER else "default"
-    done = {d.get("id") for d in docs if already_done(get_tag_ids_from_doc(d))}
+    ai_tag_ids = resolve_ai_tag_ids()  # those are redone whatever other tags they have
+    done = {
+        d["id"]
+        for d in docs
+        if already_done(tag_ids := get_tag_ids_from_doc(d)) and not ai_tag_ids & set(tag_ids)
+    }
+    runtime.RUN_STATS.already_done |= done
     if new := {i for i in done if (who, i) not in _DONE_WARNED}:
         _DONE_WARNED.update((who, i) for i in new)
         logger.warning(
@@ -638,7 +644,7 @@ def _drop_done(docs: list[dict]) -> list[dict]:
             len(new),
             Config.PAPERLESS_INPUT_TAG,
             Config.PAPERLESS_PROCESSED_TAG,
-            ", ".join(map(str, sorted(new, key=str)[:20])) + (", ..." if len(new) > 20 else ""),
+            ", ".join(map(str, sorted(new)[:20])) + (", ..." if len(new) > 20 else ""),
             Config.PAPERLESS_PROCESSED_TAG,
         )
     return [d for d in docs if d.get("id") not in done]

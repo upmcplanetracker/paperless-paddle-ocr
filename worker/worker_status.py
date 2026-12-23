@@ -17,6 +17,10 @@ def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+# How many document IDs /status lists per reason; the counts are complete.
+MAX_IDS = 20
+
+
 class WorkerStatus:
     """What GET /status reports: state, the document in progress, the last run.
 
@@ -42,6 +46,7 @@ class WorkerStatus:
             self.next_run_at = None
 
     def end_run(self, stats: RunStats, ok: bool) -> None:
+        view_only = stats.view_only - stats.changeable
         with self._lock:
             self.state, self.current, self.runs = "idle", None, self.runs + 1
             self.last_run = {
@@ -59,6 +64,10 @@ class WorkerStatus:
                 "held": stats.docs_held,
                 "retry": stats.docs_retry,
                 "partial": stats.docs_partial,
+                "already_done": len(stats.already_done),
+                "already_done_ids": sorted(stats.already_done)[:MAX_IDS],
+                "view_only": len(view_only),
+                "view_only_ids": sorted(view_only)[:MAX_IDS],
                 "ai_pages": stats.ai_pages,
                 "ai_tokens_in": stats.ai_tokens_in if stats.ai_tokens_reported else None,
                 "ai_tokens_out": stats.ai_tokens_out if stats.ai_tokens_reported else None,

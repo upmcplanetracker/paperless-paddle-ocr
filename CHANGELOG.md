@@ -11,7 +11,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Pin pip 26.3 in the lockfiles (its vendored msgpack and urllib3 were flagged HIGH by Trivy) and ignore the CVE-2025-47273 false positive from pip's vendored setuptools listing (`.trivyignore`).
 
 ### Fixed
-- **Partial and failed documents ignored the input tag.** Re-applying it is the documented way to retry them, but the processed tag hid them, without a word in the log. It now works, and finished documents that still have the input tag are named in the log once.
+- **Partial and failed documents ignored the input tag.** Re-applying it is the documented way to retry them, but the processed tag hid them, without a word in the log. It now works, and finished documents that still have the input tag are named in the log once (unless they also have an AI tag, which redoes them).
 - **One bad page could block the AI queue forever.** A page that made the LLM server answer 500/502/504 or 403 counted as an outage: every AI document was held, and the next run started with the same page. A blank test page now decides whether the page or the server is at fault, and a document that caused an outage goes last.
 - **AI queue error-tagged during a Cloudflare outage** (520-530, server down behind the tunnel). These now count as server errors.
 - **`AI_OCR_TIMEOUT` didn't cover the whole answer.** A gateway sending keep-alive spaces could stall a run without limit, and an answer that stopped part-way was requested (and billed) again and taken for an outage.
@@ -40,6 +40,9 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Skipped (embedded text) documents now log their resulting tags.
 
 ### Added
+- **Retrying a partial document reads only its unreadable pages.** One bad page in a 1,600-page PDF no longer means reading all of it again. Remove `ocr_partial` and the processed tag as well to read every page.
+- `already_done` and `view_only` in `GET /status` (with document IDs): documents that wait forever because the processed tag or missing permissions keep them out.
+- The published images are scanned with Trivy every week, not only when they are built.
 - **PaddleOCR runs in its own process.** A page that hangs is stopped after `OCR_PAGE_TIMEOUT` (default 600s), and a crash or an out-of-memory kill costs that page instead of the worker.
 - **One bad page no longer fails a document.** Every failed page is tried twice; up to `OCR_MAX_FAILED_PAGES` (default 5) unreadable ones are marked in the text and the document gets `PAPERLESS_PARTIAL_TAG` (`ocr_partial`). Applies to PaddleOCR and AI OCR. `OCR_MAX_FAILED_PAGES=0` restores the old behaviour.
 - `partial` in `GET /status` and the run summary.

@@ -248,15 +248,16 @@ def test_answers_the_worker_depends_on(api, queued, monkeypatch):
     )
 
 
-def test_reapplied_input_tag_retries_a_partial_document(api, queued, run_worker):
-    """The processed tag it already has must not hide it."""
+def test_reapplied_input_tag_completes_a_partial_document(api, queued, run_worker):
+    """The processed tag it already has must not hide it, and good pages aren't read again."""
     doc_id = queued(200, RAISES, 220)
     run_worker()
     tags = [*_doc(api, doc_id)["tags"], _tag(api, "to_ocr")]
-    api.patch(f"{URL}/api/documents/{doc_id}/", json={"tags": tags, "content": "partial"}).raise_for_status()
-    log = run_worker()
-    assert "page 2 could not be read" in _doc(api, doc_id)["content"], log
-    assert "to_ocr" not in _tags(api, doc_id), log
+    api.patch(f"{URL}/api/documents/{doc_id}/", json={"tags": tags}).raise_for_status()
+    log = run_worker(FAKE_PADDLE_WORKS="1")
+    assert "Reading only page(s) 2 again; 2 page(s) kept" in log
+    assert _doc(api, doc_id)["content"] == "page text\n\npage text\n\npage text", log
+    assert _tags(api, doc_id) == {"keep-me", "paddle_processed", "ocr_done"}, log
 
 
 def test_notes_blank_content_and_permissions_are_understood(api, queued, monkeypatch):

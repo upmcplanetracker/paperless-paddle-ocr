@@ -1,0 +1,52 @@
+name: Scan published images
+
+# The build workflow scans an image once, before it is published. New CVEs keep
+# being found in the packages of an image that hasn't changed, so the published
+# ones are scanned again every week. A failed run (GitHub mails the owner) means
+# a fixed version exists: run "Build image" to pick it up, after merging any
+# Dependabot PR for the package.
+on:
+  schedule:
+    - cron: "23 10 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/scan-image.yml
+      - .trivyignore
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: scan-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    name: Trivy (${{ matrix.tag }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: [latest, latest-openvino]
+    steps:
+      # For .trivyignore.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Same limits as in build-image.yml.
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ghcr.io/${{ github.repository_owner }}/paperless-paddle-ocr:${{ matrix.tag }}
+          version: v0.77.0
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"

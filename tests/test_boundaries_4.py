@@ -95,6 +95,7 @@ def test_finished_document_with_the_input_tag_is_skipped_but_reported_once(queue
     pipeline.run_once()
     assert queue["content"] == "old text"
     assert caplog.text.count("remove 'paddle_processed' from it") == 1
+    assert runtime.RUN_STATS.already_done == {1}
 
 
 def test_partial_document_is_not_repeated_without_an_input_tag(monkeypatch, queue):
@@ -132,6 +133,7 @@ def test_view_only_document_is_not_downloaded(monkeypatch, queue, caplog, users,
     queue["extra"]["user_can_change"] = False
     pipeline.run_once()
     assert queue["downloads"]() == []
+    assert runtime.RUN_STATS.view_only == {1} and not runtime.RUN_STATS.changeable
     assert [r.levelname for r in caplog.records if "may view but not change" in r.getMessage()] == [level]
 
 
@@ -511,3 +513,11 @@ def test_status_survives_a_model_added_meanwhile(monkeypatch):
     records[("", "b")] = Adding(records)
     monkeypatch.setattr(accounts, "_MODEL_HEALTH", records)
     assert worker_status.STATUS.snapshot()["ai"]["models_down"] == ["a", "b"]
+
+
+def test_finished_document_with_an_ai_tag_is_not_reported_as_skipped(monkeypatch, queue, caplog):
+    """The LLM redoes it whatever other tags it has."""
+    monkeypatch.setattr(paperless_api, "resolve_ai_tag_ids", lambda: {60})
+    docs = [{"id": 1, "tags": [INPUT, PROCESSED, 60]}, {"id": 2, "tags": [INPUT, PROCESSED]}]
+    assert [d["id"] for d in paperless_api._drop_done(docs)] == [1]
+    assert runtime.RUN_STATS.already_done == {2}

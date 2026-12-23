@@ -66,6 +66,43 @@ def _checkpoint_path(doc_id: int, cache_key: str) -> Path:
     return configuration.OCR_RESULTS_CACHE_DIR / f"{doc_id}-{cache_key}.pages"
 
 
+def open_checkpoint(doc_id: int, cache_key: str, retry: bool) -> PageCheckpoint:
+    """The page checkpoint to OCR a document with.
+
+    With ``retry`` (it still has the partial tag) that is the one kept from
+    the run that left pages unreadable, if any. Otherwise that one is
+    dropped, so removing the tag asks for every page to be read again.
+    """
+    path = _checkpoint_path(doc_id, cache_key)
+    kept = PageCheckpoint(path.with_suffix(".partial"), doc_id, finished=True)
+    if retry and kept.path.is_file():
+        return kept
+    kept.discard()
+    return PageCheckpoint(path, doc_id)
+
+
+def settle_checkpoint(doc_id: int, cache_key: str, partial: bool) -> None:
+    """Drop a finished document's checkpoint, or keep it if pages were unreadable.
+
+    Kept as ``.partial``, so that it can't be taken for an interrupted run.
+    """
+    path = _checkpoint_path(doc_id, cache_key)
+    kept = path.with_suffix(".partial")
+    if not partial:
+        PageCheckpoint(path, doc_id).discard()
+        PageCheckpoint(kept, doc_id).discard()
+        return
+    try:
+        if path.is_file():
+            os.replace(path, kept)
+        os.utime(kept)  # its age counts from now
+    except FileNotFoundError:
+        pass  # a single page, or the checkpoint couldn't be written
+    except OSError as exc:
+        logger.warning("[DOC:%s] Can't keep the page checkpoint; a retry reads every page: %s", doc_id, exc)
+        PageCheckpoint(path, doc_id).discard()
+
+
 def _fsync_dir(directory: Path) -> None:
     """Flush a directory entry change (create/rename) to disk; best effort.
 
@@ -153,10 +190,14 @@ class PageCheckpoint:
     the worker was killed can't block later appends. Deleted once the full
     result is cached. Write failures are logged once and stop checkpointing
     for this document; OCR carries on.
+
+    ``finished`` marks the checkpoint of a document that was completed with
+    unreadable pages: those are read again (see settle_checkpoint()).
     """
 
-    def __init__(self, path: Path, doc_id: int | None = None) -> None:
+    def __init__(self, path: Path, doc_id: int | None = None, finished: bool = False) -> None:
         self.path = path
+        self.finished = finished
         self.doc_id = doc_id
         self._broken = False
 
@@ -204,7 +245,7 @@ class PageCheckpoint:
         """Durably record that ``page`` produced ``text``."""
         if self._broken:
             return
-        data = (json.dumps({"page": page, "text": text}, ensure_ascii=False) + "\n").encode("utf-8")
+        data = self._line(page, text).encode("utf-8")
         try:
             created = not self.path.exists()
             fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -225,6 +266,17 @@ class PageCheckpoint:
                 self.path,
                 exc,
             )
+
+    @staticmethod
+    def _line(page: int, text: str) -> str:
+        return json.dumps({"page": page, "text": text}, ensure_ascii=False) + "\n"
+
+    def rewrite(self, texts: list[str]) -> None:
+        """Replace the whole checkpoint, atomically: a page in the middle was read after all."""
+        try:
+            _atomic_write_text(self.path, "".join(self._line(n, t) for n, t in enumerate(texts, 1)))
+        except OSError as exc:
+            logger.warning("[DOC:%s] Can't update OCR checkpoint %s: %s", self.doc_id, self.path, exc)
 
     def truncate_to(self, pages: int) -> None:
         """Keep only the first ``pages`` pages, so the rest is read again."""

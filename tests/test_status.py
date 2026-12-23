@@ -70,3 +70,12 @@ def test_run_once_counts_found_documents_and_clears_current(status, monkeypatch)
     pipeline.run_once()
     assert runtime.RUN_STATS.docs_found == 1
     assert status.snapshot()["current"] is None
+
+
+def test_documents_the_worker_leaves_alone_are_listed(status):
+    stats = runtime.RunStats(already_done=set(range(1, 31)), view_only={5, 6, 7}, changeable={6})
+    status.end_run(stats, ok=True)
+    last = status.snapshot()["last_run"]
+    assert last["already_done"] == 30 and last["already_done_ids"] == list(range(1, 21))
+    # 6 may be changed by another user, who gets it done.
+    assert last["view_only"] == 2 and last["view_only_ids"] == [5, 7]

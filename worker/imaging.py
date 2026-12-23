@@ -165,6 +165,7 @@ def iter_pdf_page_images(
     doc_id: int | None = None,
     start_page: int = 1,
     embedded: dict[int, str] | None = None,
+    only: list[int] | None = None,
 ):
     """Yield (page_number, PIL.Image) one page at a time to keep memory low.
 
@@ -172,12 +173,13 @@ def iter_pdf_page_images(
     200 inches on a side) are rendered at a lower resolution instead. The
     pixmap's raw RGB samples are wrapped directly, with no PNG round-trip.
     Pages before ``start_page`` (already OCR'd, from a checkpoint) aren't
-    rendered at all. Pages listed in ``embedded`` yield their text (a str)
+    rendered at all; with ``only``, just those pages are. Pages listed in ``embedded`` yield their text (a str)
     instead of an image, and a page that can't be rendered yields the exception.
     """
     doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     try:
-        for i in range(max(0, start_page - 1), doc.page_count):
+        numbers = range(max(1, start_page), doc.page_count + 1) if only is None else only
+        for i in (n - 1 for n in numbers):
             if embedded and i + 1 in embedded:
                 yield i + 1, embedded[i + 1]
                 continue
@@ -247,10 +249,17 @@ def image_frame_count(image: Image.Image, mime_type: str) -> int:
     return 1
 
 
-def iter_image_frames(image: Image.Image, mime_type: str, doc_id: int | None = None, start_page: int = 1):
+def iter_image_frames(
+    image: Image.Image,
+    mime_type: str,
+    doc_id: int | None = None,
+    start_page: int = 1,
+    only: list[int] | None = None,
+):
     """Yield (page_number, PIL.Image) for each page of an image file,
-    starting at ``start_page``."""
-    for index in range(max(0, start_page - 1), image_frame_count(image, mime_type)):
+    starting at ``start_page``, or for the pages in ``only``."""
+    numbers = range(max(1, start_page), image_frame_count(image, mime_type) + 1) if only is None else only
+    for index in (n - 1 for n in numbers):
         try:
             image.seek(index)
             frame: Image.Image | Exception = fit_image(image, doc_id)

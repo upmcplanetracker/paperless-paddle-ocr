@@ -314,6 +314,9 @@ class RunStats:
     docs_held: int = 0  # AI documents left queued because the LLM was unreachable
     docs_retry: int = 0  # left queued by an error (download, claim, update...); a later run retries them
     queued_ids: set[int] = field(default_factory=set)  # every held or to-be-retried document
+    already_done: set[int] = field(default_factory=set)  # input tag on a finished document, so ignored
+    view_only: set[int] = field(default_factory=set)  # some user's token may not change it...
+    changeable: set[int] = field(default_factory=set)  # ...but another user's may
     paddle_seconds: float = 0.0
     ai_pages: int = 0
     ai_seconds: float = 0.0

@@ -1,7 +1,8 @@
 """A tiny stand-in for PaddleOCR, imported by the real OCR process in tests.
 
 An image's height picks the behaviour, so a test can place a bad page
-anywhere in a document. Every other image reads as "page text".
+anywhere in a document. Every other image reads as "page text", and with
+FAKE_PADDLE_WORKS set every image does.
 """
 
 import os
@@ -17,7 +18,7 @@ class PaddleOCR:
             raise ValueError("unknown model")
 
     def predict(self, image):
-        height = image.shape[0]
+        height = 0 if os.environ.get("FAKE_PADDLE_WORKS") else image.shape[0]
         if height == RAISES:
             raise RuntimeError("inference failed")
         if height == HANGS:

@@ -25,7 +25,6 @@ from worker import (
 from worker.accounts import PaperlessUser
 from worker.configuration import Config
 from worker.imaging import OCR_MIME_TYPES
-from worker.ocr_cache import PageCheckpoint
 from worker.ocr_process import OCRProcessError
 from worker.paddle_engine import ModelKwargs, ModelTagConflictError
 from worker.paperless_api import _TAG_ID_CACHE, SESSION, AITagConflictError, DocumentGoneError
@@ -109,6 +108,7 @@ def skip_view_only(doc_id: int, title: str) -> None:
     With several users its owner (or another listed user who may change it)
     does it. With one, nobody will, so that is a warning.
     """
+    runtime.RUN_STATS.view_only.add(doc_id)
     logger.log(
         logging.INFO if len(accounts.USERS) > 1 else logging.WARNING,
         "[DOC:%s] Skipping %s: this token may view but not change it",
@@ -385,6 +385,7 @@ def process_document(doc: dict) -> None:
     if doc.get("user_can_change") is False:
         skip_view_only(doc_id, title)
         return
+    runtime.RUN_STATS.changeable.add(doc_id)
 
     # The candidate list can be hours old by now (a large PDF earlier in the
     # run), so decide from the document's current tags, not the listed ones.
@@ -572,6 +573,7 @@ def process_document(doc: dict) -> None:
             return
         except requests.RequestException as exc:
             if getattr(getattr(exc, "response", None), "status_code", None) == 403:
+                runtime.RUN_STATS.changeable.discard(doc_id)
                 skip_view_only(doc_id, title)
                 return
             logger.error(
@@ -599,7 +601,8 @@ def process_document(doc: dict) -> None:
         extracted_text = cached_text
         runtime.RUN_STATS.docs_cached += 1
     else:
-        checkpoint = PageCheckpoint(ocr_cache._checkpoint_path(doc_id, cache_key), doc_id)
+        partial_tag_id = paperless_api.get_or_create_tag_id(Config.PAPERLESS_PARTIAL_TAG)
+        checkpoint = ocr_cache.open_checkpoint(doc_id, cache_key, retry=partial_tag_id in doc_tags)
         ai_stats = AIDocStats(model=ai_model or Config.AI_OCR_MODEL, tag=ai_tag_used)
         ocr_started = time.monotonic()
         try:
@@ -712,7 +715,7 @@ def process_document(doc: dict) -> None:
         # Keep the page checkpoint if the full result couldn't be cached: it
         # still holds every page, so a retry needs no OCR either way.
         if ocr_cache._save_cached_text(doc_id, cache_key, extracted_text):
-            checkpoint.discard()
+            ocr_cache.settle_checkpoint(doc_id, cache_key, bool(recognition.failed_pages(extracted_text)))
 
     extracted_text = recognition.storable_text(extracted_text)  # also covers text cached by an older release
 
@@ -721,7 +724,7 @@ def process_document(doc: dict) -> None:
         runtime.RUN_STATS.docs_partial += 1
         logger.warning(
             "[DOC:%s] Page(s) %s could not be read and are marked in the text; apply the input tag "
-            "again to retry the document",
+            "again to retry them",
             doc_id,
             ", ".join(map(str, unreadable)),
         )
@@ -804,6 +807,7 @@ def process_document(doc: dict) -> None:
             # Kept, the cached text would answer the next request to OCR it again.
             logger.info("[DOC:%s] paperless saved the update all the same", doc_id)
             ocr_cache._delete_cached_text(doc_id, cache_key)
+            ocr_cache.settle_checkpoint(doc_id, cache_key, bool(unreadable))
             ocr_cache._clear_recovery_count(doc_id)
             return
         if err_resp is not None and err_resp.status_code in (400, 413) and payload_size > 2_500_000:
@@ -819,6 +823,8 @@ def process_document(doc: dict) -> None:
         remove_processing_tag(doc_id)
         return
     ocr_cache._delete_cached_text(doc_id, cache_key)
+    # Again: a restart since the text was cached may have left the checkpoint.
+    ocr_cache.settle_checkpoint(doc_id, cache_key, bool(unreadable))
     ocr_cache._clear_recovery_count(doc_id)
 
 

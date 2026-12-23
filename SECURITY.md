@@ -42,5 +42,6 @@ Please include:
 - The container runs as a non-root user (`appuser`, uid 1000) by design;
   please report any behavior that requires or silently falls back to root.
 - Base image and dependency vulnerabilities are tracked via Dependabot
-  (pip lockfile, base image, actions). If you spot a CVE that isn't yet
+  (pip lockfile, base image, actions), and the published images are scanned
+  with Trivy when built and every week after. If you spot a CVE that isn't yet
   flagged, a report is still welcome.

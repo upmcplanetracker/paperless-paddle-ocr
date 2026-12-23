@@ -6,6 +6,7 @@ import io
 import re
 import time
 from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 from PIL import Image
@@ -214,7 +215,9 @@ def _ocr_pages(
     """OCR an iterable of (page_number, PIL.Image), closing each image after use.
 
     ``done`` holds the text of pages a checkpoint already supplied (pages
-    1..len(done)); ``pages`` must start right after them. ``on_page(page,
+    1..len(done)); ``pages`` must start right after them, except for pages
+    marked unreadable in ``done``, which may come first and are replaced.
+    ``on_page(page,
     text)`` is called after each page, before the next one starts, so a
     checkpoint is on disk before a shutdown is honoured. A requested
     shutdown is checked before every page and raises ShutdownRequested.
@@ -262,6 +265,8 @@ def _ocr_pages(
         detail=getattr(recognize, "progress_detail", None),
     )
     for page_num, image in pages:
+        again = page_num <= len(parts)
+        failed -= again  # counted above; it gets a new chance
         if isinstance(image, str):  # embedded text, nothing to recognise
             if SHUTDOWN.is_set():
                 raise ShutdownRequested
@@ -295,7 +300,10 @@ def _ocr_pages(
         text = storable_text(text)
         conf_str = f", avg conf {avg_conf:.2f}" if avg_conf is not None else ""
         logger.debug("[DOC:%s] Page %d: %d word(s)%s", doc_id, page_num, len(text.split()), conf_str)
-        parts.append(text)
+        if again:
+            parts[page_num - 1] = text
+        else:
+            parts.append(text)
         if on_page is not None:
             on_page(page_num, text)
         runtime.HEARTBEAT.beat()
@@ -307,14 +315,18 @@ def _ocr_pages(
 
 
 def _resume_from_checkpoint(checkpoint: PageCheckpoint | None, total_pages: int, doc_id: int | None):
-    """Return (done page texts, on_page callback) for a multi-page document.
+    """Return (done page texts, on_page callback, pages to read) for a multi-page document.
+
+    The last is None for "all after the done ones". For a document finished
+    with unreadable pages it lists those, so that adding the input tag again
+    doesn't mean reading 1,600 pages for the sake of one.
 
     Single-page documents aren't checkpointed (nothing to resume). A
     checkpoint with more pages than the document has can't belong to it and
     is discarded.
     """
     if checkpoint is None or total_pages < 2:
-        return [], None
+        return [], None, None
     done = checkpoint.load()
     if len(done) > total_pages:
         logger.warning(
@@ -325,11 +337,28 @@ def _resume_from_checkpoint(checkpoint: PageCheckpoint | None, total_pages: int,
         )
         checkpoint.discard()
         done = []
+    marked = [n for n, text in enumerate(done, 1) if text == failed_page_marker(n)]
+    if checkpoint.finished and marked:
+
+        def on_page(page: int, text: str) -> None:
+            if page > len(done):
+                checkpoint.append(page, text)
+            elif text != failed_page_marker(page):
+                done[page - 1] = text
+                checkpoint.rewrite(done)
+
+        logger.info(
+            "[DOC:%s] Reading only page(s) %s again; %d page(s) kept from the last OCR",
+            doc_id,
+            ", ".join(map(str, marked)),
+            len(done) - len(marked),
+        )
+        return done, on_page, [*marked, *range(len(done) + 1, total_pages + 1)]
     if done:
         logger.info(
             "[DOC:%s] Resuming OCR at page %d/%d from a checkpoint", doc_id, len(done) + 1, total_pages
         )
-    return done, checkpoint.append
+    return done, checkpoint.append, None
 
 
 def extract_text(
@@ -384,8 +413,9 @@ def extract_text(
             raise
         except Exception:
             # The document fails. Keep its good pages up to the first bad one,
-            # so applying the input tag again tries that page again.
-            if checkpoint is not None:
+            # so applying the input tag again tries that page again. A finished
+            # one is kept whole: its bad pages are read again anyway.
+            if checkpoint is not None and not checkpoint.finished:
                 texts = checkpoint.load()
                 good = next((i for i, text in enumerate(texts) if failed_pages(text)), len(texts))
                 checkpoint.truncate_to(good)
@@ -406,12 +436,15 @@ def extract_text(
             # text, which would mark the document done as if it were blank.
             raise ValueError("the PDF has no readable pages (damaged file?)")
         check_page_limit(total_pages)
-        done, on_page = _resume_from_checkpoint(checkpoint, total_pages, doc_id)
+        done, on_page, only = _resume_from_checkpoint(checkpoint, total_pages, doc_id)
         if recognize is not None:
             recognize.page = len(done)
-        logger.info("[DOC:%s] OCR'ing %d page(s) at %d DPI", doc_id, total_pages, dpi)
-        skip = {"embedded": embedded} if embedded else {}
-        pages = imaging.iter_pdf_page_images(file_content, dpi, doc_id, start_page=len(done) + 1, **skip)
+        if only is None:
+            logger.info("[DOC:%s] OCR'ing %d page(s) at %d DPI", doc_id, total_pages, dpi)
+        extra: dict[str, Any] = {"embedded": embedded} if embedded else {}
+        if only is not None:
+            extra["only"] = only
+        pages = imaging.iter_pdf_page_images(file_content, dpi, doc_id, start_page=len(done) + 1, **extra)
         parts = ocr_pages(pages, total_pages, done, on_page)
     else:
         try:
@@ -426,12 +459,12 @@ def extract_text(
         with opened as image:
             total_pages = imaging.image_frame_count(image, mime_type)
             check_page_limit(total_pages)
-            done, on_page = _resume_from_checkpoint(checkpoint, total_pages, doc_id)
+            done, on_page, only = _resume_from_checkpoint(checkpoint, total_pages, doc_id)
             if recognize is not None:
                 recognize.page = len(done)
             if total_pages > 1:
                 logger.info("[DOC:%s] OCR'ing %d image page(s)", doc_id, total_pages)
-            frames = imaging.iter_image_frames(image, mime_type, doc_id, start_page=len(done) + 1)
+            frames = imaging.iter_image_frames(image, mime_type, doc_id, start_page=len(done) + 1, only=only)
             parts = ocr_pages(frames, total_pages, done, on_page)
 
     return "\n\n".join(p for p in parts if p)

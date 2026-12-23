@@ -355,7 +355,7 @@ configuration docs.
 | `OCR_DOC_ORIENTATION` | `true` | Classify and correct whole-page rotation (0/90/180/270°) before OCR using the `PP-LCNet_x1_0_doc_ori` model. Turn off if your pages are always upright to save a little time per page |
 | `OCR_DOC_UNWARPING` | `true` | Straighten curved/warped pages (phone photos of books, folded receipts) before OCR using the `UVDoc` model. Adds noticeable time per page and can slightly degrade flat scans and digital PDFs, so consider `false` for scanner/born-digital input |
 | `OCR_PROGRESS_PERCENT` | `25` | Log an INFO progress line each time a multi-page PDF crosses this percentage of its pages (25 → 25/50/75/100%), with pages done, elapsed time and a running-average ETA. `0` disables it. Single-page documents never log progress |
-| `OCR_CACHE_DIR` | `/app/.paddle_cache` | Where model weights are downloaded/cached, where extracted OCR text is cached (under `results/`) before a paperless update, and where per-page checkpoints of a running OCR are kept (`results/*.pages`). Also holds the crash-loop ledger (`recoveries.json`), the AI outage-note markers (`ai-outage-noted*`), full texts cut off by `PAPERLESS_MAX_CONTENT_BYTES` (`truncated/`) and compiled OpenVINO models (`openvino/`). Mount this as a volume so models survive restarts/rebuilds, OCR results survive a failed update and an interrupted OCR can resume — see [Troubleshooting](#troubleshooting). Must be writable by uid 1000 in the container; the worker checks at startup |
+| `OCR_CACHE_DIR` | `/app/.paddle_cache` | Where model weights are downloaded/cached, where extracted OCR text is cached (under `results/`) before a paperless update, and where per-page checkpoints of a running OCR are kept (`results/*.pages`; `*.partial` for documents with [unreadable pages](#pages-that-cant-be-read)). Also holds the crash-loop ledger (`recoveries.json`), the AI outage-note markers (`ai-outage-noted*`), full texts cut off by `PAPERLESS_MAX_CONTENT_BYTES` (`truncated/`) and compiled OpenVINO models (`openvino/`). Mount this as a volume so models survive restarts/rebuilds, OCR results survive a failed update and an interrupted OCR can resume — see [Troubleshooting](#troubleshooting). Must be writable by uid 1000 in the container; the worker checks at startup |
 | `OCR_RESULTS_CACHE_MAX_AGE_DAYS` | `30` | Cached OCR text and checkpoints under `results/` not used for this many days are deleted after a run, except those of documents still queued. Half-written files from an interrupted write are deleted at startup. Reusing a cached result (a retried update) resets its age. Cached files are readable only by the worker's user (0600). `0` keeps them forever |
 
 ### Pages that can't be read
@@ -369,8 +369,13 @@ are kept:
 ```
 
 The document finishes as usual and also gets `PAPERLESS_PARTIAL_TAG`
-(`ocr_partial`). Add the input tag again to retry it; that reads every page
-again. It gets the error tag instead, and keeps its old text, if more than
+(`ocr_partial`). Add the input tag again to retry it: only the unreadable
+pages are read again, and the good ones are kept. For that their text stays in
+`results/*.partial` for `OCR_RESULTS_CACHE_MAX_AGE_DAYS`. Every page is read
+again if that file is gone, if the document, model or DPI changed, or if you
+also remove `ocr_partial` and the processed tag.
+
+A document gets the error tag instead, and keeps its old text, if more than
 `OCR_MAX_FAILED_PAGES` pages fail or none can be read.
 
 PaddleOCR runs in its own process. A page that hangs longer than
@@ -745,7 +750,7 @@ finds no text, the document keeps its current content.
 |---|---|---|
 | PaddleOCR (`to_ocr`) | The LLM | Add `to_ocr_ai`. Nothing to remove: the AI tag picks up documents already done |
 | The LLM (`to_ocr_ai`) | PaddleOCR | Remove the **processed tag** (`paddle_processed`) and add `to_ocr`. Removing only `ocr_done` isn't enough: `to_ocr` skips documents with the processed tag |
-| Either | The same route again | Same as above: `to_ocr_ai` alone, or `to_ocr` after removing `paddle_processed` |
+| Either | The same route again | Same as above: `to_ocr_ai` alone, or `to_ocr` after removing `paddle_processed`. If the document has `ocr_partial`, remove that too, or only its unreadable pages are read |
 
 With [one done tag](#one-done-tag-instead-of-two) (`PAPERLESS_OUTPUT_TAG` and
 `PAPERLESS_PROCESSED_TAG` both `ocr_done`), removing `ocr_done` is the same
@@ -1035,6 +1040,7 @@ interrupt a long OCR run that was still progressing.
   "current": {"document": 868, "user": "default", "engine": "paddle", "pages_done": 731, "pages_total": 1600, "started": "2026-12-14T06:02:11-05:00"},
   "last_run": {"started": "...", "finished": "2026-12-14T05:01:40-05:00", "seconds": 98.2, "ok": true,
                "found": 4, "ocrd": 3, "paddle": 2, "ai": 1, "from_cache": 0, "failed": 1, "held": 0, "retry": 0, "partial": 0,
+               "already_done": 1, "already_done_ids": [412], "view_only": 0, "view_only_ids": [],
                "ai_pages": 3, "ai_tokens_in": 4210, "ai_tokens_out": 980, "llm_errors": 0},
   "ai": {"enabled": true, "backend_down": false, "models_down": []},
   "runs": 12, "started": "2026-12-14T00:00:05-05:00", "health_detail": "busy, last progress 4s ago"
@@ -1044,7 +1050,11 @@ interrupt a long OCR run that was still progressing.
 `state` is `starting`, `running`, `idle` or `stopping`; `current` is the
 document being OCR'd (`null` between documents); times carry their UTC
 offset. `retry` counts documents an error left queued (a failed download or
-update); `ocrd` can include them, since the OCR itself succeeded. It holds counts and document IDs only (no titles, text or keys) and
+update); `ocrd` can include them, since the OCR itself succeeded.
+`already_done` counts finished documents that still have the input tag and
+are skipped because of the processed tag; `view_only` those that no
+configured user's token may change. Neither gets done until you act, so they
+are worth a widget. Their `_ids` list the first 20. The endpoint holds counts and document IDs only (no titles, text or keys) and
 needs no token. Like `/health`, it doesn't need a host port: reach it over the
 container network.
 
@@ -1066,6 +1076,8 @@ A [Homepage](https://gethomepage.dev) `customapi` widget:
           label: Last run OCR'd
         - field: {last_run: failed}
           label: Failed
+        - field: {last_run: already_done}
+          label: Ignored (already done)
 ```
 
 ## Notifications

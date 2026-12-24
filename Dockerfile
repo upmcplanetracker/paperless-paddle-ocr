@@ -70,6 +70,8 @@ RUN lock=requirements.txt; [ "$VARIANT" = openvino ] && lock=requirements-openvi
 # Application code (vision_llm.py is the optional AI OCR client)
 COPY ocr_worker.py vision_llm.py ./
 COPY worker/ ./worker/
+# MIT requires the notice to ship with every copy.
+COPY LICENSE ./
 
 # Non-root user for security. The model cache dir is created and owned by
 # this user up front so PaddleOCR can download/cache weights at runtime

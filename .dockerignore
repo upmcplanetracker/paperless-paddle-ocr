@@ -8,7 +8,6 @@
 tests/
 docs/
 *.md
-LICENSE
 
 .venv/
 venv/

@@ -10,6 +10,9 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ### Security
 - Pin pip 26.3 in the lockfiles (its vendored msgpack and urllib3 were flagged HIGH by Trivy) and ignore the CVE-2025-47273 false positive from pip's vendored setuptools listing (`.trivyignore`).
 
+### Changed
+- License notices: the copyright line names silentprior and this fork instead of a template placeholder, the image contains `LICENSE`, and the README says that PyMuPDF is AGPL-3.0.
+
 ### Fixed
 - **Partial and failed documents ignored the input tag.** Re-applying it is the documented way to retry them, but the processed tag hid them, without a word in the log. It now works, and finished documents that still have the input tag are named in the log once (unless they also have an AI tag, which redoes them).
 - **One bad page could block the AI queue forever.** A page that made the LLM server answer 500/502/504 or 403 counted as an outage: every AI document was held, and the next run started with the same page. A blank test page now decides whether the page or the server is at fault, and a document that caused an outage goes last.

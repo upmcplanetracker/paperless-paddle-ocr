@@ -129,9 +129,14 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, tests, dependency lockfile
 
 ## License
 
-[MIT](LICENSE). This project talks to paperless-ngx over its HTTP API only.
-It doesn't bundle or link against paperless-ngx or PaddleOCR source code, so
-their licenses (GPL-3.0 and Apache-2.0) don't apply to this repository.
+[MIT](LICENSE), for both the original code (© silentprior and contributors) and my changes.
+
+The Docker images also contain software under other licenses. The one to know about is
+[PyMuPDF](https://github.com/pymupdf/PyMuPDF), which renders the PDFs: it is
+**AGPL-3.0** (or a paid license from Artifex). The code here stays MIT, but as I
+understand it (I'm not a lawyer), anyone who passes on the image, or a program built from this code with PyMuPDF,
+has to follow the AGPL for the whole, which includes making the source available.
+paperless-ngx (GPL-3.0) is only reached over its HTTP API and isn't included.
 
 ## Hobby project
 

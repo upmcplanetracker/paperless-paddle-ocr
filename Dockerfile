@@ -12,9 +12,11 @@ ARG VARIANT=cpu
 # - libgl1        : OpenGL, required by OpenCV (a PaddleOCR dependency)
 # - libglib2.0-0t64, libsm6, libxext6, libxrender1 : required by OpenCV/Paddle
 # - libgomp1      : OpenMP, used by Paddle's CPU math kernels
+# - fonts-droid-fallback : draws Chinese, Japanese and Korean text whose font
+#                   isn't in the PDF; without it PDFium leaves that text blank
 #
 # Note: poppler-utils is intentionally NOT installed — PDF pages are
-# rendered with PyMuPDF (a pure Python wheel), so no external PDF binary
+# rendered with PDFium (from the pypdfium2 wheel), so no external PDF binary
 # is required.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
@@ -24,6 +26,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxext6 \
     libxrender1 \
     libgomp1 \
+    fonts-droid-fallback \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -70,6 +73,8 @@ RUN lock=requirements.txt; [ "$VARIANT" = openvino ] && lock=requirements-openvi
 # Application code (vision_llm.py is the optional AI OCR client)
 COPY ocr_worker.py vision_llm.py ./
 COPY worker/ ./worker/
+# MIT requires the notice to ship with every copy.
+COPY LICENSE ./
 
 # Non-root user for security. The model cache dir is created and owned by
 # this user up front so PaddleOCR can download/cache weights at runtime

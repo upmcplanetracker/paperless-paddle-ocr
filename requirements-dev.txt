@@ -1,11 +1,12 @@
 # Lightweight runtime deps needed to import ocr_worker.py under test.
-# paddlepaddle / paddleocr / pymupdf are intentionally NOT installed here --
+# paddlepaddle / paddleocr are intentionally NOT installed here --
 # they're large binary packages and the test suite stubs them out
 # (see tests/conftest.py) so the suite stays fast and doesn't need an OCR
 # runtime just to check the plumbing logic.
 requests>=2.32,<3
 numpy>=1.26,<2.4
 Pillow>=10.4
+pypdfium2>=5.15.2,<6
 
 pytest>=9.2.0
 pytest-mock>=3.17.0

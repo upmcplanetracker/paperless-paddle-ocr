@@ -5,7 +5,8 @@
 | | Original | This fork |
 |---|---|---|
 | Repo | [silentprior/paperless-paddle-ocr](https://github.com/silentprior/paperless-paddle-ocr) | [upmcplanetracker/paperless-paddle-ocr](https://github.com/upmcplanetracker/paperless-paddle-ocr) |
-| Version compared | v1.1.0 ([`4f15924`](https://github.com/silentprior/paperless-paddle-ocr/commit/4f15924eac9344c1607636a1d1724368d9cdaed6), 2026-10-01), its latest `main` | v1.8.8 (`85ff34e`, 2026-12-23) |
+| Version compared | v1.1.0 ([`4f15924`](https://github.com/silentprior/paperless-paddle-ocr/commit/4f15924eac9344c1607636a1d1724368d9cdaed6), 2026-10-01), its latest `main` | v1.9.0 |
+| License | MIT (the name in its copyright line was never filled in) | MIT |
 
 The fork starts at that same v1.1.0 commit, so it contains everything in the original's `main`. This page covers what a user would notice; the full history is in [CHANGELOG.md](../CHANGELOG.md).
 
@@ -23,6 +24,7 @@ The fork starts at that same v1.1.0 commit, so it contains everything in the ori
 | **Health check** | Always `OK` while the process runs | Fails if a run stalls; `/status` gives details |
 | **Intel GPU** | No (OpenVINO by editing `requirements.txt` and rebuilding) | Separate `:latest-openvino` image, experimental |
 | **Image** | Docker Hub, `amd64` + `arm64` | GHCR, **`amd64` only** |
+| **PDF library** | PyMuPDF (AGPL-3.0) | PDFium (BSD-3-Clause and Apache-2.0) |
 | **Base and dependencies** | Python 3.11, minimum versions | Python 3.13, hashed lockfile |
 
 ## Added
@@ -53,6 +55,8 @@ Every setting of the original still exists under the same name. These behave dif
 - **Failed documents leave the queue.** The input tag is removed and the error tag added; re-apply the input tag to retry. The original keeps the input tag and tries again on every poll.
 - **Born-digital PDFs may not be OCR'd.** If no page needs it, the document gets `ocr_skipped`. Set `PAPERLESS_USE_EMBEDDED_TEXT=false` for the original behaviour.
 - **Invalid settings stop the worker at startup**, with a list of what is wrong. In the original, a typo in a true/false setting means `false`.
+- **A PDF cut off before its end fails** with the error tag, because PDFium can't open it. The original reads what is left of it, without a warning. A PDF with a broken index is still read, with a warning in the log.
+- **Fonts missing from the PDF.** Western text, Chinese, Japanese and Korean are drawn with a substitute font. For other scripts, such as Russian or Greek, and for accented letters outside Western European languages, the page counts as unreadable and the log names the font. PyMuPDF in the original has substitutes for more scripts.
 - **Extra tags** can appear: `ocr_skipped` and `ocr_partial`.
 - **No `arm64` image.** Use the original on a Raspberry Pi or other ARM machine.
 

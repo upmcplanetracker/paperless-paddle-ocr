@@ -19,7 +19,7 @@ Please include:
 
 - The image tag/version affected
 - Whether the issue is in this worker's own code, or in an upstream
-  dependency (PaddleOCR, PyMuPDF, the base image, etc.)
+  dependency (PaddleOCR, PDFium, the base image, etc.)
 - Any relevant logs (with `PAPERLESS_API_TOKEN` and other secrets redacted)
 
 ## Scope notes

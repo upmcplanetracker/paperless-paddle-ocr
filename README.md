@@ -31,7 +31,7 @@ document, or when you want PaddleOCR's accuracy on scans or non-Latin scripts.
 - **Multiple users**: one worker can [OCR for several paperless users](docs/CONFIGURATION.md#multiple-users), each with their own token and optional LLM key
 - **Optional webhook** so a paperless Workflow starts OCR the moment a document is tagged
 - **Self-healing**: a stopped or crashed worker resumes a document at the page it reached, and OCR text is cached so a failed update never redoes the OCR
-- **No poppler or system OCR binaries**: PDFs are rendered with PyMuPDF
+- **No poppler or system OCR binaries**: PDFs are rendered with PDFium
 - **Runs as non-root** with a `HEALTHCHECK` that fails if a run stalls, and a [`/status` JSON endpoint](docs/CONFIGURATION.md#status-endpoint) for dashboards like Homepage
 
 ## Quickstart
@@ -103,7 +103,7 @@ The full reference is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 ## How it works
 
 Each run claims documents carrying the input tag, downloads them, renders PDF
-pages with PyMuPDF, reuses [embedded text](docs/CONFIGURATION.md#embedded-pdf-text) where it can be trusted, runs PaddleOCR (or, for `to_ocr_ai`, the vision LLM), and
+pages with PDFium, reuses [embedded text](docs/CONFIGURATION.md#embedded-pdf-text) where it can be trusted, runs PaddleOCR (or, for `to_ocr_ai`, the vision LLM), and
 `PATCH`es the text back into the document's `content`. Your PDF files are [never modified](docs/CONFIGURATION.md#where-the-text-is-stored). Tags are updated to mark the document done or failed.
 To redo a document with the other engine, see
 [Re-running a document the other way](docs/CONFIGURATION.md#re-running-a-document-the-other-way)
@@ -117,6 +117,7 @@ How it fits with paperless ingestion, workflows and suggestions: [docs/PIPELINE.
 - GPU: Intel only, through the `:latest-openvino` image (no CUDA image)
 - Text over paperless' 2.5 MB request limit is only stored if you allow truncation ([`PAPERLESS_MAX_CONTENT_BYTES`](docs/CONFIGURATION.md#update-fails-with-an-oversized-document-bad-request--400)) or raise the limit in paperless
 - Run **one worker per paperless instance**. More than one isn't supported ([why](docs/CONFIGURATION.md#one-worker-per-paperless-instance))
+- PDF text in Russian, Greek, Polish and other non-Western alphabets can't be OCR'd if its font isn't in the PDF; the page is reported as unreadable
 - Image files over about 179 megapixels can't be opened, so they fail with the error tag ([details](docs/CONFIGURATION.md#images-over-about-179-megapixels))
 - `linux/amd64` only: paddlepaddle stopped publishing Linux aarch64 wheels after 3.2.2. I have no arm64 hardware to test with; open an issue if you can help
 - Each document is OCR'd with one model, so documents mixing two non-Latin scripts read best in the script the chosen model covers
@@ -129,9 +130,12 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, tests, dependency lockfile
 
 ## License
 
-[MIT](LICENSE). This project talks to paperless-ngx over its HTTP API only.
-It doesn't bundle or link against paperless-ngx or PaddleOCR source code, so
-their licenses (GPL-3.0 and Apache-2.0) don't apply to this repository.
+[MIT](LICENSE), for both the original code (© silentprior and contributors) and my changes.
+
+The Docker images also contain software under other licenses, such as PaddleOCR
+(Apache-2.0), PDFium (BSD-3-Clause and Apache-2.0) and the Droid fallback font
+(Apache-2.0). paperless-ngx (GPL-3.0) is only reached over its HTTP API and
+isn't included.
 
 ## Hobby project
 

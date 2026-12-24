@@ -10,6 +10,14 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ### Security
 - Pin pip 26.3 in the lockfiles (its vendored msgpack and urllib3 were flagged HIGH by Trivy) and ignore the CVE-2025-47273 false positive from pip's vendored setuptools listing (`.trivyignore`).
 
+### Changed
+- **PDFium replaces PyMuPDF** for rendering PDF pages and reading their embedded text. PyMuPDF is AGPL-3.0, which would apply to the whole image; PDFium is permissively licensed and was already in it through PaddleX. Embedded text comes out without runs of padding spaces and doubled letters in fake-bold text. What else changes:
+  - A page is OCR'd instead of using its embedded text more often: when it has text in a layer, or letters drawn one by one in a font that has no substitute.
+  - Russian, Greek, Polish and other non-Western text can't be drawn if its font isn't in the PDF. Such a page counts as unreadable, and the log names the font. Chinese, Japanese and Korean use the new fallback font (`fonts-droid-fallback`).
+  - A PDF cut off before its end fails with the error tag instead of being read in part.
+  - PDFs with wrong entries in their index are repaired, and reported as damaged.
+- License notices: the copyright line names silentprior and this fork instead of a template placeholder, and the image contains `LICENSE`.
+
 ### Fixed
 - **Partial and failed documents ignored the input tag.** Re-applying it is the documented way to retry them, but the processed tag hid them, without a word in the log. It now works, and finished documents that still have the input tag are named in the log once (unless they also have an AI tag, which redoes them).
 - **One bad page could block the AI queue forever.** A page that made the LLM server answer 500/502/504 or 403 counted as an outage: every AI document was held, and the next run started with the same page. A blank test page now decides whether the page or the server is at fault, and a document that caused an outage goes last.

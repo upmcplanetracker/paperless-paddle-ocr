@@ -12,7 +12,7 @@ it starts and, if need be, kills:
 +-----------------+   download doc / PATCH content +------------------+
                                                             |
                                                             v
-                                                  PyMuPDF renders PDF
+                                                  PDFium renders PDF 
                                                   pages -> PIL images
                                                             |
                                                             v
@@ -40,7 +40,8 @@ only imports from those above it in this table:
 |---|---|
 | `configuration` | `Config` from the environment, cache directories |
 | `runtime` | Logging, exceptions, shutdown, heartbeat, progress, `RunStats` |
-| `imaging` | File type detection, PDF rendering, embedded text, image preparation |
+| `imaging` | File type detection, PDF pages, choosing embedded text, image preparation |
+| `pdf_page` | Everything that calls PDFium: opening, rendering and inspecting pages |
 | `ocr_process`, `ocr_child` | The PaddleOCR process: the worker's side and the child's |
 | `paddle_engine` | Model choice, building engines, reading one image |
 | `tag_config`, `accounts` | Which tags queue a document; users and their LLM's health |
@@ -103,7 +104,7 @@ only the marked pages are read and replaced.
    OCR text is already cached). If it can't, the run stops with every document still queued
    (`OCREngineUnavailableError`)
 5. Apply `PAPERLESS_PROCESSING_TAG` to claim the document before OCR
-6. If it's a PDF, render each page to an image with PyMuPDF; otherwise use
+6. If it's a PDF, render each page to an image with PDFium; otherwise use
    the image directly. Run PaddleOCR over each page/image with the default
    model, or with the model picked by the document's `OCR_TAG_MODELS` tag.
    Pages with trusted embedded text use it as is.
@@ -288,14 +289,24 @@ PaddleX assumes it is given (it passes numpy input through untouched).
 PDF pages and image files share `_ocr_pages()`, which handles progress
 logging and heartbeats; `OCR_MAX_PAGE_PIXELS` caps the size of each page.
 
-## Why PyMuPDF instead of `pdf2image`/poppler
+## Why PDFium instead of poppler or PyMuPDF
 
 The original prototype used `pdf2image`, which shells out to `poppler-utils`
 (`pdftoppm`). That means an extra system package, an extra subprocess per
 page, and an extra failure mode ("poppler not found"/version mismatches).
-PyMuPDF is a self-contained Python wheel with no external binary, and lets
-pages be rendered and processed one at a time (`iter_pdf_page_images`)
-without loading the whole PDF's rendered pages into memory at once.
+PDFium comes as a self-contained Python wheel (`pypdfium2`) with no external
+binary, and lets pages be rendered and processed one at a time
+(`iter_pdf_page_images`) without loading the whole PDF's rendered pages into
+memory at once.
+
+Until v1.8.9 this was PyMuPDF, which is AGPL-3.0: an image that contains it
+can't be passed on under MIT alone. PaddleX already depends on `pypdfium2`, so
+switching removed a package. PDFium isn't thread-safe, so only the main loop
+may call `pdf_page`. It has few substitutes for fonts that aren't in the PDF and
+leaves other letters blank, so `check_drawable()` turns a page that would lose
+text into a visible failure, and the image installs a font for Chinese,
+Japanese and Korean. It ignores a page's `UserUnit`, which only matters for
+pages over 200 inches, and those are scaled down by `OCR_MAX_PAGE_PIXELS` anyway.
 
 ## Why PP-OCRv6's `predict()` instead of `ocr.ocr()`
 
@@ -313,8 +324,8 @@ deployment is set up.
 
 ## Testing without the OCR runtime
 
-`paddlepaddle`/`paddleocr`/`pymupdf` are large binary dependencies. Unit
-tests stub them out (see `tests/conftest.py`) so the suite can validate the
+`paddlepaddle`/`paddleocr` are large binary dependencies. Unit
+tests stub them out (see `tests/conftest.py`; PDFs are real, from `tests/pdfs.py`) so the suite can validate the
 plumbing (tag handling, pagination, dry-run behavior, config parsing)
 without installing gigabytes of ML runtime. Anything that needs real OCR
 behavior belongs in a manual/integration test against a real paperless-ngx

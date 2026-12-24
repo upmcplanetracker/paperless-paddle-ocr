@@ -1,6 +1,6 @@
 # A throwaway paperless-ngx for test_paperless.py. Nothing is persisted.
 #   docker compose -f tests/integration/docker-compose.yml up -d
-#   pip install -r requirements-dev.txt pymupdf
+#   pip install -r requirements-dev.txt
 #   pytest -m integration tests/integration
 # Dependabot keeps the paperless version current, so a release that changes
 # the API fails the "Integration" job of its pull request first.

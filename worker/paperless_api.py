@@ -342,8 +342,8 @@ def _check_download_size(doc_id: int, resp: requests.Response) -> None:
 
     With a Content-Length or chunked encoding, urllib3 already fails a body
     that ends early. A response with neither ends whenever the connection
-    closes, so a dropped one looks complete, and PyMuPDF "repairs" the short
-    PDF into one with blank pages. Only then is the size paperless has on
+    closes, so a dropped one looks complete, and PDFium may repair the short
+    PDF into one with missing pages. Only then is the size paperless has on
     record compared (its metadata call is slow, so it isn't made every time).
     If that size can't be read, the download is used, with a warning.
     """

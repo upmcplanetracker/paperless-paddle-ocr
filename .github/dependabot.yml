@@ -20,12 +20,6 @@ updates:
         update-types:
           - "minor"
           - "patch"
-    ignore:
-      # PyMuPDF 2.x bundles pymupdf-layout/pymupdf4llm and pulls in
-      # onnxruntime; the worker only renders pages, so stay on 1.x
-      # (matches the <2 cap in requirements.in).
-      - dependency-name: "pymupdf"
-        versions: [">=2"]
   - package-ecosystem: "docker"
     directory: "/"
     schedule:

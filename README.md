@@ -31,7 +31,7 @@ document, or when you want PaddleOCR's accuracy on scans or non-Latin scripts.
 - **Multiple users**: one worker can [OCR for several paperless users](docs/CONFIGURATION.md#multiple-users), each with their own token and optional LLM key
 - **Optional webhook** so a paperless Workflow starts OCR the moment a document is tagged
 - **Self-healing**: a stopped or crashed worker resumes a document at the page it reached, and OCR text is cached so a failed update never redoes the OCR
-- **No poppler or system OCR binaries**: PDFs are rendered with PyMuPDF
+- **No poppler or system OCR binaries**: PDFs are rendered with PDFium
 - **Runs as non-root** with a `HEALTHCHECK` that fails if a run stalls, and a [`/status` JSON endpoint](docs/CONFIGURATION.md#status-endpoint) for dashboards like Homepage
 
 ## Quickstart
@@ -103,7 +103,7 @@ The full reference is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 ## How it works
 
 Each run claims documents carrying the input tag, downloads them, renders PDF
-pages with PyMuPDF, reuses [embedded text](docs/CONFIGURATION.md#embedded-pdf-text) where it can be trusted, runs PaddleOCR (or, for `to_ocr_ai`, the vision LLM), and
+pages with PDFium, reuses [embedded text](docs/CONFIGURATION.md#embedded-pdf-text) where it can be trusted, runs PaddleOCR (or, for `to_ocr_ai`, the vision LLM), and
 `PATCH`es the text back into the document's `content`. Your PDF files are [never modified](docs/CONFIGURATION.md#where-the-text-is-stored). Tags are updated to mark the document done or failed.
 To redo a document with the other engine, see
 [Re-running a document the other way](docs/CONFIGURATION.md#re-running-a-document-the-other-way)
@@ -131,12 +131,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, tests, dependency lockfile
 
 [MIT](LICENSE), for both the original code (© silentprior and contributors) and my changes.
 
-The Docker images also contain software under other licenses. The one to know about is
-[PyMuPDF](https://github.com/pymupdf/PyMuPDF), which renders the PDFs: it is
-**AGPL-3.0** (or a paid license from Artifex). The code here stays MIT, but as I
-understand it (I'm not a lawyer), anyone who passes on the image, or a program built from this code with PyMuPDF,
-has to follow the AGPL for the whole, which includes making the source available.
-paperless-ngx (GPL-3.0) is only reached over its HTTP API and isn't included.
+The Docker images also contain software under other licenses, such as PaddleOCR
+(Apache-2.0) and PDFium (BSD-3-Clause and Apache-2.0). paperless-ngx (GPL-3.0) is only
+reached over its HTTP API and isn't included.
 
 ## Hobby project
 

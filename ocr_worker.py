@@ -6,7 +6,7 @@ Polls a paperless-ngx instance for documents tagged for OCR, runs PaddleOCR
 (PP-OCRv6) against the PDF/image content, and writes the extracted text back
 to the document via the paperless-ngx API.
 
-PDF pages are rendered with PyMuPDF (no poppler / system OCR binaries
+PDF pages are rendered with PDFium (no poppler / system OCR binaries
 needed). Text is extracted with the current PaddleOCR `predict()` API
 (the old `ocr.ocr()` API used in earlier PaddleOCR releases is deprecated
 and was removed from this script).

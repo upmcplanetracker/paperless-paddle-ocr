@@ -2,52 +2,114 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from pdfs import image, make_pdf, text
 
 from worker import configuration, imaging, paddle_engine, paperless_api, pipeline, recognition
 
 TEXT = "Invoice 1042 from Example Co. Total due 118.50 by 1 March. Thank you."
 
 
-def _page(text=TEXT, render=0, images=(), widget=None, annot=None, curves=0):
-    """A stand-in for pymupdf.Page with only what the detector reads."""
-    return SimpleNamespace(
-        get_text=lambda *a, **k: text,
-        get_texttrace=lambda: [{"type": render, "opacity": 1}],
-        first_widget=widget,
-        first_annot=annot,
-        cropbox=SimpleNamespace(width=600, height=800),
-        get_image_info=lambda: [{"bbox": box} for box in images],
-        get_drawings=lambda: [{"items": [("c",)] * curves}],
-    )
+LINK = "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] >>"
+CURVES = "0 0 m " + "1 1 2 2 3 3 c " * 201 + "S\n"
+
+
+def _embedded(*contents, **kwargs):
+    """Embedded text per page of a PDF with these content streams."""
+    found, total = imaging.find_embedded_text(make_pdf(*contents, **kwargs))
+    assert total == len(contents)
+    return found
 
 
 def test_born_digital_page_is_accepted():
-    assert imaging.embedded_page_text(_page()) == TEXT
-
-
-def test_small_logo_is_accepted():
-    assert imaging.embedded_page_text(_page(images=[(0, 0, 100, 60)])) == TEXT
+    assert _embedded(text(TEXT)) == {1: TEXT}
 
 
 @pytest.mark.parametrize(
-    "page",
+    ("content", "kwargs"),
     [
-        _page(text="short"),
-        _page(text="" * 80),
-        _page(render=3),
-        _page(images=[(0, 0, 600, 800)]),
-        _page(widget=object()),
-        _page(annot=object()),
-        _page(curves=500),
+        (image(100, 60), {}),
+        (image(600, 800, x=600), {}),  # off the page
+        (CURVES.replace("1 1 2 2 3 3 c ", "", 1), {}),
+        ("", {"annots": (LINK,)}),
     ],
-    ids=["little-text", "bad-encoding", "ocr-layer", "scan", "form", "annotation", "outlines"],
+    ids=["small-logo", "image-off-page", "200-curves", "link"],
 )
-def test_doubtful_pages_need_ocr(page):
-    assert imaging.embedded_page_text(page) is None
+def test_harmless_extras_are_accepted(content, kwargs):
+    assert _embedded(text(TEXT) + content, **kwargs) == {1: TEXT}
+
+
+@pytest.mark.parametrize(
+    ("content", "kwargs"),
+    [
+        (text("short"), {}),
+        (text(TEXT + "\\001" * 10), {}),
+        (text(TEXT, mode=3), {}),
+        (text(TEXT) + text("hidden", y=600, mode=3), {}),
+        (text(TEXT) + text("clip", y=600, mode=7), {}),
+        ("/G0 gs " + text(TEXT), {}),
+        (text(TEXT) + image(600, 800), {}),
+        (text(TEXT) + "/Fm1 Do\n", {"form": image(200, 200)}),  # scaled to 400 x 400
+        (text(TEXT) + "/Fm1 Do\n", {"form": text("hidden", y=300, mode=3)}),
+        (text(TEXT), {"annots": ("<< /Type /Annot /Subtype /Widget /FT /Tx /Rect [0 0 10 10] >>",)}),
+        (text(TEXT), {"annots": (LINK, "<< /Type /Annot /Subtype /FreeText /Rect [0 0 10 10] >>")}),
+        (text(TEXT) + CURVES, {}),
+        (text(TEXT, x=700), {}),
+    ],
+    ids=[
+        "little-text",
+        "bad-encoding",
+        "ocr-layer",
+        "some-hidden-text",
+        "clip-only-text",
+        "transparent",
+        "scan",
+        "image-in-form",
+        "hidden-text-in-form",
+        "form-field",
+        "annotation",
+        "outlines",
+        "text-off-page",
+    ],
+)
+def test_doubtful_pages_need_ocr(content, kwargs):
+    assert _embedded(content, **kwargs) == {}
+
+
+def test_text_is_sorted_by_position_not_drawing_order():
+    drawn = text("Total 118.50", y=100) + text("amount", x=300) + text(TEXT, y=600) + text("Item", x=50)
+    assert _embedded(drawn) == {1: f"Item amount\n{TEXT}\nTotal 118.50"}
+
+
+@pytest.mark.parametrize(
+    ("rotate", "matrix"),
+    [(90, "0 1 -1 0 600 0"), (180, "-1 0 0 -1 600 800"), (270, "0 -1 1 0 0 800")],
+)
+def test_text_of_a_rotated_page_is_sorted_as_displayed(rotate, matrix):
+    lines = text("Second line", y=300) + text(TEXT, y=400)
+    assert _embedded(f"q {matrix} cm {lines} Q", page=f"/Rotate {rotate}") == {1: f"{TEXT}\nSecond line"}
+
+
+def test_cropped_page_ignores_what_the_crop_hides():
+    drawn = text(TEXT) + text("printer mark", y=20)
+    assert _embedded(drawn, page="/CropBox [0 100 600 800]") == {1: TEXT}
+
+
+def test_pages_are_judged_separately():
+    assert _embedded(text(TEXT), image(600, 800), text(TEXT)) == {1: TEXT, 3: TEXT}
+
+
+@pytest.mark.parametrize("cut", [0.5, 0.95])
+def test_truncated_pdf_is_ocrd_in_full(cut, caplog):
+    data = make_pdf(text(TEXT), text(TEXT))
+    found, _ = imaging.find_embedded_text(data[: int(len(data) * cut)])
+    assert found == {}
+
+
+def test_unreadable_pdf_falls_back_to_ocr():
+    assert imaging.find_embedded_text(b"%PDF-1.7 not really") == ({}, 0)
 
 
 def test_embedded_pages_are_merged_in_page_order(monkeypatch):

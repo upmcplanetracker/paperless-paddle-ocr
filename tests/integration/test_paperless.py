@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 import requests
+from pdfs import make_pdf, text
 
 pytestmark = pytest.mark.integration
 
@@ -76,21 +77,18 @@ def _tags(api, doc_id):
 
 
 @pytest.fixture
-def queued(api, monkeypatch):
+def queued(api):
     """Upload a PDF whose pages have the given heights and tag it to_ocr; returns its ID."""
-    monkeypatch.delitem(sys.modules, "pymupdf")  # conftest's stand-in
-    import pymupdf
-
     created = []
 
     def upload(*heights):
         title = f"it-{uuid.uuid4().hex}"
-        pdf = pymupdf.open()
-        for height in heights:
-            pdf.new_page(width=200, height=height).insert_text((10, 20), title)
+        pdf = make_pdf(
+            *[text(title, x=10, y=height - 20) for height in heights], sizes=[(200, h) for h in heights]
+        )
         api.post(
             f"{URL}/api/documents/post_document/",
-            files={"document": (f"{title}.pdf", pdf.tobytes(), "application/pdf")},
+            files={"document": (f"{title}.pdf", pdf, "application/pdf")},
             data={"title": title},
         ).raise_for_status()
         deadline = time.monotonic() + 120

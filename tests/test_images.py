@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import io
 import logging
-from types import SimpleNamespace
 
 import numpy as np
-import pymupdf
 import pytest
+from pdfs import make_pdf, text
 from PIL import Image
 
 from worker import configuration, imaging, paddle_engine, recognition
@@ -126,57 +125,72 @@ def test_single_image_is_ocrd_once(fake_ocr):
 # --- PDF rendering -------------------------------------------------------------
 
 
-class _FakePage:
-    def __init__(self, width_pt, height_pt):
-        self.rect = SimpleNamespace(width=width_pt, height=height_pt)
-        self.zooms = []
-
-    def get_pixmap(self, matrix, alpha):
-        zoom = matrix
-        self.zooms.append(zoom)
-        w, h = int(self.rect.width * zoom), int(self.rect.height * zoom)
-        return SimpleNamespace(n=3, width=w, height=h, samples=bytes(w * h * 3))
-
-
-class _FakeDoc:
-    def __init__(self, pages):
-        self.pages = pages
-        self.page_count = len(pages)
-
-    def __getitem__(self, i):
-        return self.pages[i]
-
-    def close(self):
-        pass
-
-
-@pytest.fixture
-def fake_pdf(monkeypatch):
-    def install(pages):
-        doc = _FakeDoc(pages)
-        monkeypatch.setattr(pymupdf, "open", lambda **_k: doc)
-        monkeypatch.setattr(pymupdf, "Matrix", lambda zx, _zy: zx)
-        return doc
-
-    return install
-
-
-def test_normal_pdf_page_renders_at_configured_dpi(monkeypatch, fake_pdf):
+def test_pdf_pages_render_at_the_configured_dpi(monkeypatch):
     monkeypatch.setattr(configuration.Config, "OCR_MAX_PAGE_PIXELS", 50_000_000)
-    page = _FakePage(612, 792)  # US Letter
-    fake_pdf([page])
-    [(num, image)] = list(imaging.iter_pdf_page_images(b"%PDF", 200))
-    assert num == 1
-    assert page.zooms == [pytest.approx(200 / 72)]
-    assert image.mode == "RGB"
-    assert image.size == (int(612 * 200 / 72), int(792 * 200 / 72))
+    data = make_pdf(text("Hello"), "1 0 0 rg 0 0 400 200 re f", sizes=[(612, 792), (400, 200)])
+    pages = list(imaging.iter_pdf_page_images(data, 200))
+    assert [n for n, _ in pages] == [1, 2]
+    assert [image.mode for _, image in pages] == ["RGB", "RGB"]
+    assert pages[0][1].size == (1700, 2200)
+    assert pages[0][1].getpixel((5, 5)) == (255, 255, 255)
+    assert pages[0][1].convert("L").getextrema()[0] < 50  # the text is there
+    assert pages[1][1].getpixel((50, 50)) == (255, 0, 0)  # not swapped to blue
 
 
-def test_oversized_pdf_page_is_rendered_smaller(monkeypatch, fake_pdf, caplog):
+def test_rotated_pdf_page_renders_upright():
+    [(_, image)] = imaging.iter_pdf_page_images(make_pdf(text("Hello"), page="/Rotate 90"), 72)
+    assert image.size == (800, 600)
+
+
+def test_oversized_pdf_page_is_rendered_smaller(monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="paperless-paddle-ocr")
     monkeypatch.setattr(configuration.Config, "OCR_MAX_PAGE_PIXELS", 1_000_000)
-    page = _FakePage(14400, 14400)  # 200 x 200 inches, the PDF maximum
-    fake_pdf([page])
-    [(_, image)] = list(imaging.iter_pdf_page_images(b"%PDF", 200, doc_id=5))
+    data = make_pdf("", sizes=[(14400, 14400)])  # 200 x 200 inches, the PDF maximum
+    [(_, image)] = imaging.iter_pdf_page_images(data, 200, doc_id=5)
     assert image.width * image.height <= 1_000_000
     assert "rendering at" in caplog.text
+
+
+def test_pages_already_read_or_embedded_are_not_rendered(monkeypatch):
+    rendered = []
+    render = imaging.pdf_page.render
+    monkeypatch.setattr(
+        imaging.pdf_page, "render", lambda page, scale: rendered.append(page) or render(page, scale)
+    )
+    data = make_pdf("", "", "", "")
+    pages = list(imaging.iter_pdf_page_images(data, 20, start_page=2, embedded={3: "digital"}))
+    assert [n for n, _ in pages] == [2, 3, 4]
+    assert pages[1][1] == "digital"
+    assert len(rendered) == 2
+    assert [n for n, _ in imaging.iter_pdf_page_images(data, 20, only=[4])] == [4]
+
+
+def test_a_page_that_cannot_be_rendered_does_not_end_the_document(monkeypatch):
+    render = imaging.pdf_page.render
+    calls = []
+
+    def flaky(page, scale):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("bad page")
+        return render(page, scale)
+
+    monkeypatch.setattr(imaging.pdf_page, "render", flaky)
+    [(_, first), (_, second)] = imaging.iter_pdf_page_images(make_pdf("", ""), 20)
+    assert isinstance(first, RuntimeError)
+    assert isinstance(second, Image.Image)
+
+
+def test_damaged_pdf_is_reported(caplog):
+    data = make_pdf("", "")
+    assert imaging.pdf_page_count(data) == 2
+    assert "damaged" not in caplog.text
+    broken_index = data.replace(b"startxref\n", b"startxref\n9")
+    assert imaging.pdf_page_count(broken_index) == 2
+    assert "damaged" in caplog.text
+
+
+def test_pdf_cut_off_before_its_trailer_is_an_error():
+    data = make_pdf("", "")
+    with pytest.raises(Exception, match="Failed to load document"):
+        imaging.pdf_page_count(data[: data.index(b"xref")])

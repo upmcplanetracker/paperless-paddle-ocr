@@ -63,8 +63,8 @@ jobs:
           VERSION: ${{ matrix.paperless }}
         run: sed -i -E "s|(paperless-ngx/paperless-ngx:).*|\1$VERSION|" tests/integration/docker-compose.yml
       - run: docker compose -f tests/integration/docker-compose.yml up -d
-      # PyMuPDF at the version the image uses; PaddleOCR is faked here.
-      - run: pip install -r requirements-dev.txt "$(grep -oE '^pymupdf==[0-9.]+' requirements.txt)"
+      # PDFium at the version the image uses; PaddleOCR is faked here.
+      - run: pip install -r requirements-dev.txt "$(grep -oE '^pypdfium2==[0-9.]+' requirements.txt)"
       - run: pytest -m integration tests/integration
       - name: paperless log
         if: failure()

@@ -5,10 +5,9 @@ from __future__ import annotations
 import re
 
 import numpy as np
-import pymupdf
 from PIL import Image, ImageOps
 
-from worker import runtime
+from worker import pdf_page, runtime
 from worker.configuration import Config
 from worker.runtime import SHUTDOWN, ShutdownRequested, logger
 
@@ -78,29 +77,15 @@ def embedded_page_text(page) -> str | None:
     and nothing that could hold more (images, outlined text, form fields,
     annotations). Invisible text is a scanner's or Tesseract's OCR layer.
     """
-    text = page.get_text("text", sort=True).strip()
-    chars = "".join(text.split())
-    if len(chars) < EMBEDDED_MIN_CHARS:
+    text, bad = pdf_page.page_text(page)
+    length = len("".join(text.split()))
+    if length < EMBEDDED_MIN_CHARS or bad / length > EMBEDDED_MAX_BAD_CHAR_RATIO:
         return None
-    # isprintable() is False for control and private-use characters.
-    bad = sum(1 for c in chars if c == "\ufffd" or not c.isprintable())
-    if bad / len(chars) > EMBEDDED_MAX_BAD_CHAR_RATIO:
+    if pdf_page.has_annotations(page) or pdf_page.has_hidden_text(page):
         return None
-    if any(span["type"] == 3 or span["opacity"] == 0 for span in page.get_texttrace()):
+    if pdf_page.image_coverage(page) > EMBEDDED_MAX_IMAGE_COVERAGE:
         return None
-    if page.first_widget or page.first_annot:
-        return None
-    # Image boxes and cropbox share unrotated coordinates. Overlaps are
-    # counted twice, which only makes OCR more likely.
-    width, height = page.cropbox.width, page.cropbox.height
-    covered = 0.0
-    for info in page.get_image_info():
-        x0, y0, x1, y1 = info["bbox"]
-        covered += max(0.0, min(x1, width) - max(x0, 0.0)) * max(0.0, min(y1, height) - max(y0, 0.0))
-    if covered > EMBEDDED_MAX_IMAGE_COVERAGE * width * height:
-        return None
-    curves = sum(1 for path in page.get_drawings() for item in path["items"] if item[0] == "c")
-    if curves > EMBEDDED_MAX_CURVES:
+    if pdf_page.count_curves(page, EMBEDDED_MAX_CURVES) > EMBEDDED_MAX_CURVES:
         return None
     return text
 
@@ -112,16 +97,20 @@ def find_embedded_text(pdf_bytes: bytes, doc_id: int | None = None) -> tuple[dic
     """
     found: dict[int, str] = {}
     try:
-        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        doc = pdf_page.open_pdf(pdf_bytes)
         try:
-            total = doc.page_count
-            # A repaired (damaged) file may have lost text or pages.
-            if getattr(doc, "is_repaired", False):
+            total = len(doc)
+            # A damaged file may have lost text or pages.
+            if pdf_page.is_damaged(doc):
                 return {}, total
             for i in range(total):
                 if SHUTDOWN.is_set():
                     raise ShutdownRequested
-                text = embedded_page_text(doc[i])
+                page = doc[i]
+                try:
+                    text = embedded_page_text(page)
+                finally:
+                    page.close()
                 if text is not None:
                     found[i + 1] = text
                 runtime.HEARTBEAT.beat()
@@ -135,28 +124,25 @@ def find_embedded_text(pdf_bytes: bytes, doc_id: int | None = None) -> tuple[dic
 
 def _render_page(doc, i: int, dpi: int, doc_id: int | None) -> Image.Image:
     """Render page ``i`` (from 0), at a lower DPI if OCR_MAX_PAGE_PIXELS requires it."""
-    base_zoom = dpi / 72
+    base_scale = dpi / 72
     page = doc[i]
-    zoom = base_zoom * capped_scale(
-        page.rect.width * base_zoom, page.rect.height * base_zoom, Config.OCR_MAX_PAGE_PIXELS
-    )
-    if zoom < base_zoom:
-        logger.info(
-            "[DOC:%s] Page %d is %.0fx%.0f pt; rendering at %.0f DPI instead of %d "
-            "to stay under OCR_MAX_PAGE_PIXELS",
-            doc_id,
-            i + 1,
-            page.rect.width,
-            page.rect.height,
-            zoom * 72,
-            dpi,
-        )
-    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
-    mode = "RGB" if pix.n == 3 else "L"
-    # frombytes copies the samples, so the pixmap can be freed now.
-    img = Image.frombytes(mode, (pix.width, pix.height), pix.samples)
-    del pix
-    return img
+    try:
+        width, height = page.get_size()
+        scale = base_scale * capped_scale(width * base_scale, height * base_scale, Config.OCR_MAX_PAGE_PIXELS)
+        if scale < base_scale:
+            logger.info(
+                "[DOC:%s] Page %d is %.0fx%.0f pt; rendering at %.0f DPI instead of %d "
+                "to stay under OCR_MAX_PAGE_PIXELS",
+                doc_id,
+                i + 1,
+                width,
+                height,
+                scale * 72,
+                dpi,
+            )
+        return pdf_page.render(page, scale)
+    finally:
+        page.close()
 
 
 def iter_pdf_page_images(
@@ -170,15 +156,14 @@ def iter_pdf_page_images(
     """Yield (page_number, PIL.Image) one page at a time to keep memory low.
 
     Pages that would exceed OCR_MAX_PAGE_PIXELS at ``dpi`` (a PDF page can be
-    200 inches on a side) are rendered at a lower resolution instead. The
-    pixmap's raw RGB samples are wrapped directly, with no PNG round-trip.
+    200 inches on a side) are rendered at a lower resolution instead.
     Pages before ``start_page`` (already OCR'd, from a checkpoint) aren't
     rendered at all; with ``only``, just those pages are. Pages listed in ``embedded`` yield their text (a str)
     instead of an image, and a page that can't be rendered yields the exception.
     """
-    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    doc = pdf_page.open_pdf(pdf_bytes)
     try:
-        numbers = range(max(1, start_page), doc.page_count + 1) if only is None else only
+        numbers = range(max(1, start_page), len(doc) + 1) if only is None else only
         for i in (n - 1 for n in numbers):
             if embedded and i + 1 in embedded:
                 yield i + 1, embedded[i + 1]
@@ -195,20 +180,20 @@ def iter_pdf_page_images(
 def pdf_page_count(pdf_bytes: bytes, doc_id: int | None = None) -> int:
     """Return the number of pages in a PDF without rendering anything.
 
-    PyMuPDF silently repairs a damaged PDF (e.g. a truncated archive file)
-    when it opens it, which can drop pages; say so, so a short result
-    written back to paperless isn't a silent loss.
+    PDFium silently rebuilds the index of a damaged PDF (e.g. a truncated
+    archive file) when it opens it, which can drop pages; say so, so a short
+    result written back to paperless isn't a silent loss.
     """
-    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    doc = pdf_page.open_pdf(pdf_bytes)
     try:
-        if getattr(doc, "is_repaired", False):
+        if pdf_page.is_damaged(doc):
             logger.warning(
                 "[DOC:%s] PDF is damaged and was repaired when opened (%d page(s) readable); "
                 "check the OCR'd text is complete",
                 doc_id,
-                doc.page_count,
+                len(doc),
             )
-        return doc.page_count
+        return len(doc)
     finally:
         doc.close()
 

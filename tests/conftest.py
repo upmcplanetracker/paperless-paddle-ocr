@@ -1,17 +1,16 @@
 """
 Shared pytest setup.
 
-The worker imports `pymupdf`, and reads several environment variables, at
-*module import time*; PaddleOCR only runs in a child process. To unit test the plumbing
-logic (tag handling, config parsing, paperless API helpers) without
-installing the heavy paddlepaddle/paddleocr/pymupdf binary packages, this
-file installs fake stand-ins and sets the required env vars before
-any test module imports the worker.
+The worker reads several environment variables at *module import time*;
+PaddleOCR only runs in a child process. To unit test everything around it
+without installing the heavy paddlepaddle/paddleocr packages, this file
+replaces the engine and sets the required env vars before any test module
+imports the worker. PDFs are real: see pdfs.py.
 
 pytest always imports a directory's conftest.py before collecting test
 files in that directory, so the module-level code below runs first.
 
-If you're adding a test that needs real OCR/PDF behaviour, write an
+If you're adding a test that needs real OCR behaviour, write an
 integration test gated behind the `integration` marker instead of relying
 on these stubs (see pyproject.toml for marker registration).
 """
@@ -22,7 +21,6 @@ import os
 import shutil
 import sys
 import tempfile
-import types
 from pathlib import Path
 
 import pytest
@@ -48,13 +46,6 @@ class _FakeEngine:
 
     def predict(self, _image, timeout=None):  # pragma: no cover - not exercised
         return []
-
-
-if "pymupdf" not in sys.modules:
-    _fake_pymupdf = types.ModuleType("pymupdf")
-    _fake_pymupdf.Matrix = lambda *a, **k: None
-    _fake_pymupdf.open = lambda *a, **k: None
-    sys.modules["pymupdf"] = _fake_pymupdf
 
 
 @pytest.fixture(autouse=True)

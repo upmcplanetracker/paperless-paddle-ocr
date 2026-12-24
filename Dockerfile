@@ -14,7 +14,7 @@ ARG VARIANT=cpu
 # - libgomp1      : OpenMP, used by Paddle's CPU math kernels
 #
 # Note: poppler-utils is intentionally NOT installed — PDF pages are
-# rendered with PyMuPDF (a pure Python wheel), so no external PDF binary
+# rendered with PDFium (from the pypdfium2 wheel), so no external PDF binary
 # is required.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \

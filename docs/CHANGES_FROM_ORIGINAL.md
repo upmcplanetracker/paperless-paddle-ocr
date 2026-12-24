@@ -8,7 +8,7 @@
 | Version compared | v1.1.0 ([`4f15924`](https://github.com/silentprior/paperless-paddle-ocr/commit/4f15924eac9344c1607636a1d1724368d9cdaed6), 2026-10-01), its latest `main` | v1.9.0 |
 | License | MIT (the name in its copyright line was never filled in) | MIT |
 
-The fork starts at that same v1.1.0 commit, so it contains everything in the original's `main`. Both use PyMuPDF, which is AGPL-3.0; [what that means](../README.md#license). This page covers what a user would notice; the full history is in [CHANGELOG.md](../CHANGELOG.md).
+The fork starts at that same v1.1.0 commit, so it contains everything in the original's `main`. This page covers what a user would notice; the full history is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## At a glance
 
@@ -24,6 +24,7 @@ The fork starts at that same v1.1.0 commit, so it contains everything in the ori
 | **Health check** | Always `OK` while the process runs | Fails if a run stalls; `/status` gives details |
 | **Intel GPU** | No (OpenVINO by editing `requirements.txt` and rebuilding) | Separate `:latest-openvino` image, experimental |
 | **Image** | Docker Hub, `amd64` + `arm64` | GHCR, **`amd64` only** |
+| **PDF library** | PyMuPDF (AGPL-3.0) | PDFium (BSD-3-Clause and Apache-2.0) |
 | **Base and dependencies** | Python 3.11, minimum versions | Python 3.13, hashed lockfile |
 
 ## Added

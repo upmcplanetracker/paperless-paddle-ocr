@@ -10,10 +10,10 @@ requests>=2.32,<3
 numpy>=1.26
 Pillow>=10.4
 
-# PDF rendering: self-contained wheel, no poppler / system binaries needed.
-# Capped below 2.0: PyMuPDF 2.x bundles pymupdf-layout/pymupdf4llm and pulls
-# in onnxruntime, none of which is used for plain page rendering.
-pymupdf>=1.28.2,<2
+# PDF rendering and embedded text: self-contained wheel, no poppler / system
+# binaries needed. Permissively licensed, unlike PyMuPDF (AGPL-3.0), and
+# PaddleX needs it anyway. Capped because worker/pdf_page.py uses its raw API.
+pypdfium2>=5.15.2,<6
 
 # OCR engine. PP-OCRv6 needs PaddleOCR >= 3.7 (Paddle 3.x). The floor is 3.8,
 # the release the lock and the private _PPOCRV6_LANGS import were last

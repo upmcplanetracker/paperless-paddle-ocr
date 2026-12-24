@@ -11,7 +11,8 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Pin pip 26.3 in the lockfiles (its vendored msgpack and urllib3 were flagged HIGH by Trivy) and ignore the CVE-2025-47273 false positive from pip's vendored setuptools listing (`.trivyignore`).
 
 ### Changed
-- License notices: the copyright line names silentprior and this fork instead of a template placeholder, the image contains `LICENSE`, and the README says that PyMuPDF is AGPL-3.0.
+- **PDFium replaces PyMuPDF** for rendering PDF pages and reading their embedded text. PyMuPDF is AGPL-3.0, which would apply to the whole image; PDFium is permissively licensed and was already in it through PaddleX. Embedded text comes out in better reading order, without runs of padding spaces and doubled letters in fake-bold text. A few more pages with broken formula fonts are OCR'd instead, and a PDF cut off before its end now fails with the error tag instead of being read in part.
+- License notices: the copyright line names silentprior and this fork instead of a template placeholder, and the image contains `LICENSE`.
 
 ### Fixed
 - **Partial and failed documents ignored the input tag.** Re-applying it is the documented way to retry them, but the processed tag hid them, without a word in the log. It now works, and finished documents that still have the input tag are named in the log once (unless they also have an AI tag, which redoes them).

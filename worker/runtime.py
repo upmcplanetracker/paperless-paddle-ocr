@@ -4,20 +4,52 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import os
+import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 
 import requests
 
 from worker.configuration import Config
 
+_URL_LOGIN = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s\"'<>]+@")
+_SECRET_NAMES = ("PAPERLESS_API_TOKEN", "PAPERLESS_WEBHOOK_TOKEN", "AI_OCR_API_KEY")
+# Shorter values would mask ordinary words; real tokens are far longer.
+_MIN_SECRET_LENGTH = 8
+
+
+def configured_secrets(environ: Mapping[str, str] | None = None) -> list[str]:
+    """Every configured token and key, per-user ones included, longest first."""
+    env = os.environ if environ is None else environ
+    values = {value.strip() for name, value in env.items() if name.startswith(_SECRET_NAMES)}
+    return sorted((v for v in values if len(v) >= _MIN_SECRET_LENGTH), key=len, reverse=True)
+
+
+def redact(text: str, secrets: Iterable[str]) -> str:
+    """``text`` without ``secrets`` and without the login of any URL in it."""
+    for secret in secrets:
+        text = text.replace(secret, "[redacted]")
+    return _URL_LOGIN.sub(r"\1[redacted]@", text)
+
 
 class OffsetFormatter(logging.Formatter):
     """Log timestamps in local time (``TZ``) with the UTC offset, e.g.
     ``2026-12-14 06:57:01,123 -0500``, so a line is unambiguous next to
-    journald's or paperless' own timestamps whatever zone each uses."""
+    journald's or paperless' own timestamps whatever zone each uses.
+
+    Tokens, API keys and logins in URLs are masked, tracebacks included:
+    requests puts the full URL into its errors, and an LLM gateway may quote
+    the key it rejected."""
+
+    def __init__(self, fmt: str, secrets: Iterable[str] = ()) -> None:
+        super().__init__(fmt)
+        self._secrets = tuple(secrets)
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact(super().format(record), self._secrets)
 
     def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:  # noqa: N802
         ct = self.converter(record.created)
@@ -50,7 +82,9 @@ LOG_ACTIVITY = LogActivity()
 logging.basicConfig(level=getattr(logging, Config.LOG_LEVEL, logging.INFO))
 
 for _handler in logging.getLogger().handlers:
-    _handler.setFormatter(OffsetFormatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+    _handler.setFormatter(
+        OffsetFormatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s", configured_secrets())
+    )
     _handler.addFilter(LOG_ACTIVITY)
 
 logger = logging.getLogger("paperless-paddle-ocr")

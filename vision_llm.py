@@ -206,7 +206,8 @@ class VisionLLMSettings:
 
     @property
     def host(self) -> str:
-        return urlsplit(self.base_url).netloc
+        """host[:port], without the login a base URL may carry: it is used in document notes."""
+        return urlsplit(self.base_url).netloc.rpartition("@")[2]
 
     def signature(self) -> str:
         """Identity of everything that changes the transcription, so a cached

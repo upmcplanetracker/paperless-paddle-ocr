@@ -8,6 +8,9 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- Logins in URLs (`http://user:password@host`), tokens and API keys are masked in every log line, tracebacks included. A login in `AI_OCR_BASE_URL` was logged at startup and in errors, and appeared in the outage note on the document.
+- A login in `PAPERLESS_BASE_URL` is a configuration error. It replaced the API token, so it never worked, and was logged.
+- An update that is redirected to another host fails instead of sending the document's text there.
 - Pin pip 26.3 in the lockfiles (its vendored msgpack and urllib3 were flagged HIGH by Trivy) and ignore the CVE-2025-47273 false positive from pip's vendored setuptools listing (`.trivyignore`).
 
 ### Changed

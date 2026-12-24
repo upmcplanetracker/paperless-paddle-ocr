@@ -167,6 +167,11 @@ def validate_runtime_config() -> list[str]:
             errors.append(
                 f"PAPERLESS_BASE_URL must start with http:// or https:// (got {Config.PAPERLESS_BASE_URL!r})."
             )
+        elif "@" in parts.netloc:
+            # requests would send the login instead of the token, so every call would fail.
+            errors.append(
+                "PAPERLESS_BASE_URL must not contain a user name or password; the token is the login."
+            )
 
     for name, value, minimum in (
         ("PAPERLESS_HTTP_TIMEOUT", Config.PAPERLESS_HTTP_TIMEOUT, None),

@@ -28,7 +28,7 @@ before the worker exits, so a typo can't quietly change behaviour:
 
 | Variable | Default | Description |
 |---|---|---|
-| `PAPERLESS_BASE_URL` | *(required)* | Base URL of your paperless-ngx instance, starting with `http://` or `https://` |
+| `PAPERLESS_BASE_URL` | *(required)* | Base URL of your paperless-ngx instance, starting with `http://` or `https://`, without a user name or password |
 | `PAPERLESS_API_TOKEN` | *(required, unless `PAPERLESS_USERS` is set)* | API token (Settings → My Profile → API Token in paperless-ngx). If paperless rejects it (401/403) the worker exits at startup with that error instead of waiting out `PAPERLESS_STARTUP_TIMEOUT` (with `PAPERLESS_USERS`, only when every user's token is rejected) |
 | `PAPERLESS_VERIFY_SSL` | `true` | Set `false` to skip TLS cert verification (e.g. self-signed certs) |
 | `PAPERLESS_HTTP_TIMEOUT` | `300` | Read timeout in seconds for every paperless API call (connect timeout is fixed at 10s). Raise it if paperless is slow to accept very large content updates |
@@ -518,7 +518,7 @@ nothing and the worker behaves as before.
 |---|---|---|
 | `AI_OCR_PROVIDER` | *(off)* | `ollama`, `litellm`, `openai-compatible`, `openai`, `azure`, `openrouter`, `huggingface`, `gemini` or `anthropic` (see below) |
 | `AI_OCR_MODEL` | *(required)* | Model name as the provider spells it (`qwen2.5vl:7b`, `anthropic/claude-sonnet-4.5`, ...). Must accept images. For `azure` this is the **deployment name** |
-| `AI_OCR_BASE_URL` | provider default | Required for `ollama`, `litellm`, `openai-compatible` and `azure`. Overrides the default for the others (e.g. an enterprise gateway) |
+| `AI_OCR_BASE_URL` | provider default | Required for `ollama`, `litellm`, `openai-compatible` and `azure`. Overrides the default for the others (e.g. an enterprise gateway). A login (`http://user:password@host`) works when no key is set, and is masked in the logs |
 | `AI_OCR_API_KEY` | *(none)* | Required for the hosted providers. Put it in the env file, not in the compose file or the Quadlet |
 | `PAPERLESS_AI_INPUT_TAG` | `to_ocr_ai` | The tag that routes a document to the LLM. Created in paperless at startup. Needs `PAPERLESS_INPUT_TAG` to be set too, and must differ from every other tag setting |
 | `AI_OCR_TAG_MODELS` | *(none)* | Extra AI tags that use a different model on the same backend: `tag=model, tag=model`. See [A model per AI tag](#a-model-per-ai-tag) |

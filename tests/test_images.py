@@ -7,6 +7,7 @@ import logging
 
 import numpy as np
 import pytest
+from pdfs import image as picture
 from pdfs import make_pdf, text
 from PIL import Image
 
@@ -201,18 +202,41 @@ def test_wrong_index_entry_does_not_blank_the_page(caplog):
     assert "damaged" in caplog.text
 
 
-def test_field_without_a_form_is_rendered():
-    data = make_pdf(
-        "",
-        annots=(
-            "<< /Type /Annot /Subtype /Widget /FT /Tx /F 4 /Rect [100 100 200 200] /AP << /N APPEARANCE 0 R >> >>",
-        ),
-        form="0 g 0 0 2000 2000 re f",
+def _with_orphaned_field(**kwargs):
+    """A page with a black form field at (100, 100)-(200, 200), in a PDF that has no form."""
+    field = (
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /F 4 /Rect [100 100 200 200] /AP << /N APPEARANCE 0 R >> >>"
     )
+    data = make_pdf("", annots=(field,), form="0 g 0 0 2000 2000 re f", **kwargs)
     form = data[: data.index(b"/Subtype /Form")].count(b" 0 obj")
-    data = data.replace(b"APPEARANCE 0 R", b"%-10d 0 R" % form)
-    [(_, image)] = imaging.iter_pdf_page_images(data, 72)
+    return data.replace(b"APPEARANCE 0 R", b"%-10d 0 R" % form)
+
+
+def test_field_without_a_form_is_rendered():
+    [(_, image)] = imaging.iter_pdf_page_images(_with_orphaned_field(), 72)
     assert image.getpixel((150, 650)) == (0, 0, 0)
+
+
+def test_drawing_an_orphaned_field_keeps_an_inherited_page_size():
+    data = _with_orphaned_field(inherited="/MediaBox [0 0 1191 842]")
+    [(_, image)] = imaging.iter_pdf_page_images(data, 72)
+    assert image.size == (1191, 842)
+    assert image.getpixel((150, 692)) == (0, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "drawn",
+    [
+        picture(600, 800) + text("ABC", font="F2"),
+        text("Plain") + text("ABCDEF", x=700, font="F2"),
+        text("Plain") + "/G0 gs " + text("ABCDEF", y=600, font="F2"),
+        text("Plain") + "/OC /OC1 BDC " + text("ABCDEF", y=600, font="F2") + "EMC\n",
+    ],
+    ids=["stamp-on-scan", "off-page", "transparent", "hidden-layer"],
+)
+def test_undrawable_text_that_does_not_matter_keeps_the_page(drawn):
+    [(_, image)] = imaging.iter_pdf_page_images(make_pdf(drawn), 72)
+    assert isinstance(image, Image.Image)
 
 
 def test_page_whose_font_cannot_be_drawn_is_an_error_not_a_blank_page():

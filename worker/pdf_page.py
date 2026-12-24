@@ -31,6 +31,7 @@ _MAX_UNDRAWN_RATIO = 0.05
 
 _LEGIBLE_SIZE = 1.0  # points; smaller letters are ignored
 _MAX_LONE_SPACES = 20  # on a page without letters
+_SCAN_COVERAGE = 0.5  # share of the page covered by images
 _FLAT = 0.02  # of a letter's size
 
 _OBJECT_START = re.compile(rb"\s*(\d+)\s+\d+\s+obj")
@@ -107,6 +108,8 @@ def load_for_rendering(doc: pdfium.PdfDocument, index: int) -> pdfium.PdfPage:
     if doc.formenv is None and pdfium_c.FPDF_ANNOT_WIDGET in _annotation_types(page):
         # Fields without a form, as left by tools that extract or merge pages.
         # PDFium only draws them once they are part of the page.
+        # Flatten ignores an inherited page size and would cut the page to 612 x 792.
+        page.set_mediabox(*page.get_bbox())
         pdfium_c.FPDFPage_Flatten(page, pdfium_c.FLAT_NORMALDISPLAY)
         page.close()
         page = doc[index]
@@ -240,21 +243,23 @@ def has_hidden_text(page: pdfium.PdfPage) -> bool:
 
     Layers can be switched off, and PDFium returns their text either way.
     """
+    return any(
+        kind == pdfium_c.FPDF_PAGEOBJ_TEXT and _is_hidden(obj) for obj, kind, _matrix in _objects(page)
+    )
+
+
+def _is_hidden(obj) -> bool:
+    """True if a text object is invisible, fully transparent or in a layer."""
     red, green, blue, alpha = (ctypes.c_uint() for _ in range(4))
-    for obj, kind, _matrix in _objects(page):
-        if kind != pdfium_c.FPDF_PAGEOBJ_TEXT:
-            continue
-        mode = pdfium_c.FPDFTextObj_GetTextRenderMode(obj)
-        if mode in _UNPAINTED or _in_layer(obj):
-            return True
-        color = (
-            pdfium_c.FPDFPageObj_GetStrokeColor
-            if mode in (pdfium_c.FPDF_TEXTRENDERMODE_STROKE, pdfium_c.FPDF_TEXTRENDERMODE_STROKE_CLIP)
-            else pdfium_c.FPDFPageObj_GetFillColor
-        )
-        if color(obj, red, green, blue, alpha) and alpha.value == 0:
-            return True
-    return False
+    mode = pdfium_c.FPDFTextObj_GetTextRenderMode(obj)
+    if mode in _UNPAINTED or _in_layer(obj):
+        return True
+    color = (
+        pdfium_c.FPDFPageObj_GetStrokeColor
+        if mode in (pdfium_c.FPDF_TEXTRENDERMODE_STROKE, pdfium_c.FPDF_TEXTRENDERMODE_STROKE_CLIP)
+        else pdfium_c.FPDFPageObj_GetFillColor
+    )
+    return bool(color(obj, red, green, blue, alpha)) and alpha.value == 0
 
 
 def _in_layer(obj) -> bool:
@@ -284,19 +289,31 @@ def _foreign_fonts(page: pdfium.PdfPage) -> Iterator[tuple]:
 
 
 def count_shapeless(page: pdfium.PdfPage) -> int:
-    """Return how many text objects in fonts that aren't in the PDF have no size.
+    """Return how many letters drawn one by one have no shape in PDFium, and so are lost.
 
     PDFium leaves out a text object with a single letter it has no shape for,
-    in page_text() as well as in the image. What remains looks like a space, so
-    this counts both.
+    in page_text() as well as in the image. What remains looks like a space, but
+    unlike spaces, such letters come right after each other.
     """
     x0, y0, x1, y1 = (ctypes.c_float() for _ in range(4))
-    return sum(
-        bool(pdfium_c.FPDFPageObj_GetBounds(obj, x0, y0, x1, y1))
-        and x0.value == x1.value
-        and y0.value == y1.value
-        for obj, _font in _foreign_fonts(page)
-    )
+    size, matrix = ctypes.c_float(), pdfium_c.FS_MATRIX()
+    count = 0
+    last: tuple[float, float] | None = None
+    for obj, _font in _foreign_fonts(page):
+        empty = (
+            pdfium_c.FPDFPageObj_GetBounds(obj, x0, y0, x1, y1)
+            and x0.value == x1.value
+            and y0.value == y1.value
+        )
+        if not empty:
+            last = None
+            continue
+        pdfium_c.FPDFTextObj_GetFontSize(obj, size)
+        pdfium_c.FPDFPageObj_GetMatrix(obj, matrix)
+        reach = 1.5 * abs(size.value) * math.hypot(matrix.a, matrix.b)
+        count += last is not None and 0 < math.dist(last, (x0.value, y0.value)) < reach
+        last = x0.value, y0.value
+    return count
 
 
 def check_drawable(page: pdfium.PdfPage) -> int:
@@ -311,6 +328,8 @@ def check_drawable(page: pdfium.PdfPage) -> int:
     letters = undrawn = 0
     left, right, bottom, top = (ctypes.c_double() for _ in range(4))
     room = pdfium_c.FS_RECTF()
+    page_left, page_bottom, page_right, page_top = page.get_bbox()
+    visible: dict[int | None, bool] = {}  # by text object
     textpage = page.get_textpage()
     try:
         for i in range(textpage.count_chars()):
@@ -320,9 +339,17 @@ def check_drawable(page: pdfium.PdfPage) -> int:
             if not chr(code).isalnum():
                 continue
             obj = pdfium_c.FPDFText_GetTextObject(textpage, i)
-            if not obj or pdfium_c.FPDFTextObj_GetTextRenderMode(obj) in _UNPAINTED:
+            if not obj:
+                continue
+            address = ctypes.cast(obj, ctypes.c_void_p).value
+            if address not in visible:
+                visible[address] = not _is_hidden(obj)
+            if not visible[address]:
                 continue
             if not pdfium_c.FPDFText_GetLooseCharBox(textpage, i, ctypes.byref(room)):
+                continue
+            x, y = (room.left + room.right) / 2, (room.top + room.bottom) / 2
+            if not (page_left <= x <= page_right and page_bottom <= y <= page_top):
                 continue
             size = min(abs(room.top - room.bottom), abs(room.right - room.left))
             if size < _LEGIBLE_SIZE:
@@ -336,10 +363,11 @@ def check_drawable(page: pdfium.PdfPage) -> int:
     finally:
         textpage.close()
     shapeless = count_shapeless(page)
-    if shapeless > max(letters, _MAX_LONE_SPACES):  # more than there can be spaces
+    if shapeless > max(letters, _MAX_LONE_SPACES):  # more than there can be runs of spaces
         undrawn += shapeless
         letters += shapeless
-    if undrawn > _MAX_UNDRAWN_RATIO * letters:
+    # On a scan the text is in the image; what can't be drawn is a stamp or an OCR layer.
+    if undrawn > _MAX_UNDRAWN_RATIO * letters and image_coverage(page) < _SCAN_COVERAGE:
         raise UndrawableTextError(
             f"{undrawn} of {letters} letters can't be drawn, because their font isn't in the PDF "
             f"({', '.join(sorted(fonts))}); OCR would miss them"

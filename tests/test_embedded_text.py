@@ -126,6 +126,11 @@ def test_sideways_text_on_an_unrotated_page_is_sorted_as_read():
     assert _embedded(f"q 0 1 -1 0 600 0 cm {lines} Q") == {1: f"{TEXT}\nSecond line"}
 
 
+def test_lone_spaces_do_not_force_ocr():
+    drawn = text(TEXT) + "".join(text(" ", x=50 + 60 * i, y=600) for i in range(5))
+    assert _embedded(drawn) == {1: TEXT}
+
+
 def test_pages_are_judged_separately():
     assert _embedded(text(TEXT), image(600, 800), text(TEXT)) == {1: TEXT, 3: TEXT}
 

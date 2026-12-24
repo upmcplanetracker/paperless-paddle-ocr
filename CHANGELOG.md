@@ -12,7 +12,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 - **PDFium replaces PyMuPDF** for rendering PDF pages and reading their embedded text. PyMuPDF is AGPL-3.0, which would apply to the whole image; PDFium is permissively licensed and was already in it through PaddleX. Embedded text comes out without runs of padding spaces and doubled letters in fake-bold text. What else changes:
-  - A page is OCR'd instead of using its embedded text more often: when it has text in a layer, or lone spaces or letters in a font that isn't in the PDF.
+  - A page is OCR'd instead of using its embedded text more often: when it has text in a layer, or letters drawn one by one in a font that has no substitute.
   - Russian, Greek, Polish and other non-Western text can't be drawn if its font isn't in the PDF. Such a page counts as unreadable, and the log names the font. Chinese, Japanese and Korean use the new fallback font (`fonts-droid-fallback`).
   - A PDF cut off before its end fails with the error tag instead of being read in part.
   - PDFs with wrong entries in their index are repaired, and reported as damaged.

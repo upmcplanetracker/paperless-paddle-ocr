@@ -1,0 +1,61 @@
+# Changes from the original repo
+
+**Last compared: 2026-12-24**
+
+| | Original | This fork |
+|---|---|---|
+| Repo | [silentprior/paperless-paddle-ocr](https://github.com/silentprior/paperless-paddle-ocr) | [upmcplanetracker/paperless-paddle-ocr](https://github.com/upmcplanetracker/paperless-paddle-ocr) |
+| Version compared | v1.1.0 ([`4f15924`](https://github.com/silentprior/paperless-paddle-ocr/commit/4f15924eac9344c1607636a1d1724368d9cdaed6), 2026-10-01), its latest `main` | v1.8.8 (`85ff34e`, 2026-12-23) |
+
+The fork starts at that same v1.1.0 commit, so it contains everything in the original's `main`. This page covers what a user would notice; the full history is in [CHANGELOG.md](../CHANGELOG.md).
+
+## At a glance
+
+| | Original | This fork |
+|---|---|---|
+| **OCR engines** | PaddleOCR | PaddleOCR, plus an optional vision LLM (`to_ocr_ai` tag) |
+| **PDF pages that already have text** | OCR'd anyway | Embedded text reused, page by page |
+| **Languages** | `OCR_LANG` is passed on, but the PP-OCRv6 model is always used | A model that fits the script; can be chosen per document with a tag |
+| **Start of a run** | Polling | Polling or a paperless webhook |
+| **Paperless users** | One | One or several |
+| **Interrupted document** | Stays tagged as processing and is skipped from then on | Resumes at the page it reached |
+| **A page that can't be read** | The document fails | Retried, then marked in the text; the rest is saved |
+| **Health check** | Always `OK` while the process runs | Fails if a run stalls; `/status` gives details |
+| **Intel GPU** | No (OpenVINO by editing `requirements.txt` and rebuilding) | Separate `:latest-openvino` image, experimental |
+| **Image** | Docker Hub, `amd64` + `arm64` | GHCR, **`amd64` only** |
+| **Base and dependencies** | Python 3.11, minimum versions | Python 3.13, hashed lockfile |
+
+## Added
+
+- **AI OCR** through Ollama, LiteLLM, OpenAI, OpenRouter, Anthropic, Gemini and others, for handwriting and poor scans. Off by default. When on, page images go to the server you configure. [Details](CONFIGURATION.md#ai-ocr-vision-llm)
+- **Models per document**: `OCR_TAG_MODELS` for PaddleOCR, `AI_OCR_TAG_MODELS` for the LLM. [Details](CONFIGURATION.md#choosing-a-model-per-document)
+- **Webhook trigger**, so tagging a document can start OCR at once. [Details](CONFIGURATION.md#webhook-trigger)
+- **Multiple users** with one worker. [Details](CONFIGURATION.md#multiple-users)
+- **Oversized text**: `PAPERLESS_MAX_CONTENT_BYTES` can shorten text that exceeds paperless' request limit and keeps the full copy on disk. The original keeps the text cached and retries.
+- **Logs and status**: progress with an ETA, a summary per run, a heartbeat, and [`GET /status`](CONFIGURATION.md#status-endpoint).
+- **Podman Quadlet** files, next to Docker Compose.
+
+## Fixed or hardened
+
+- Tag edits made in paperless during a run are kept. The original writes back the tag list it read when the run started.
+- An empty OCR result no longer erases the document's existing text.
+- All pages of a multi-page TIFF are read, not just the first. Grayscale, CMYK and 16-bit images are converted first, and photos are rotated upright.
+- Every paperless request has a timeout. In the original only the startup check does.
+- Stopping the container finishes the current page and releases the document.
+- PaddleOCR runs in its own process, so a hang or crash costs one page, not the worker.
+- The Compose file drops all capabilities and doesn't publish the health port.
+- Tests also run against a real paperless-ngx, and images are scanned with Trivy before publishing.
+
+## Switching from the original
+
+Every setting of the original still exists under the same name. These behave differently:
+
+- **Failed documents leave the queue.** The input tag is removed and the error tag added; re-apply the input tag to retry. The original keeps the input tag and tries again on every poll.
+- **Born-digital PDFs may not be OCR'd.** If no page needs it, the document gets `ocr_skipped`. Set `PAPERLESS_USE_EMBEDDED_TEXT=false` for the original behaviour.
+- **Invalid settings stop the worker at startup**, with a list of what is wrong. In the original, a typo in a true/false setting means `false`.
+- **Extra tags** can appear: `ocr_skipped` and `ocr_partial`.
+- **No `arm64` image.** Use the original on a Raspberry Pi or other ARM machine.
+
+## When the original is the better choice
+
+You need `arm64`, or you want a small, single-file worker that is easy to read: about 740 lines, against several thousand here.

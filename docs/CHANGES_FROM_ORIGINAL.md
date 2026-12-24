@@ -55,6 +55,7 @@ Every setting of the original still exists under the same name. These behave dif
 - **Failed documents leave the queue.** The input tag is removed and the error tag added; re-apply the input tag to retry. The original keeps the input tag and tries again on every poll.
 - **Born-digital PDFs may not be OCR'd.** If no page needs it, the document gets `ocr_skipped`. Set `PAPERLESS_USE_EMBEDDED_TEXT=false` for the original behaviour.
 - **Invalid settings stop the worker at startup**, with a list of what is wrong. In the original, a typo in a true/false setting means `false`.
+- **A PDF cut off before its end fails** with the error tag, because PDFium can't open it. The original reads what is left of it, without a warning. A PDF with a broken index is still read, with a warning in the log.
 - **Extra tags** can appear: `ocr_skipped` and `ocr_partial`.
 - **No `arm64` image.** Use the original on a Raspberry Pi or other ARM machine.
 

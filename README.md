@@ -7,7 +7,8 @@
 > logging, a liveness-aware health check, an optional webhook trigger,
 > stale-claim recovery, per-document language/model selection, optional AI
 > (vision LLM) OCR and multi-user support. Images are published to
-> `ghcr.io/upmcplanetracker/paperless-paddle-ocr` (linux/amd64; `:latest`, and `:latest-openvino` for Intel GPUs). See [CHANGELOG.md](CHANGELOG.md).
+> `ghcr.io/upmcplanetracker/paperless-paddle-ocr` (linux/amd64; `:latest`, and `:latest-openvino` for Intel GPUs). See
+> **[Changes from the original repo](docs/CHANGES_FROM_ORIGINAL.md)** and [CHANGELOG.md](CHANGELOG.md).
 
 > [!WARNING]
 > **AI-assisted code.** The changes in this fork were written heavily with

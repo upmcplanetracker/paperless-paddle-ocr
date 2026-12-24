@@ -5,9 +5,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 
-def text(line: str, x: float = 50, y: float = 700, mode: int = 0, size: int = 10) -> str:
-    """Content stream operators that draw ``line`` in text render mode ``mode``."""
-    return f"BT /F1 {size} Tf {mode} Tr {x} {y} Td ({line}) Tj ET\n"
+def text(line: str, x: float = 50, y: float = 700, mode: int = 0, size: int = 10, font: str = "F1") -> str:
+    """Content stream operators that draw ``line`` in text render mode ``mode``.
+
+    Fonts: F1 is Helvetica, F2 an Arial whose letters A-F are the Cyrillic
+    А-Е, F3 has an emoji for the letter A. None is embedded.
+    """
+    return f"BT /{font} {size} Tf {mode} Tr {x} {y} Td ({line}) Tj ET\n"
 
 
 def image(width: float, height: float, x: float = 0, y: float = 0) -> str:
@@ -21,11 +25,15 @@ def make_pdf(
     page: str = "",
     annots: tuple[str, ...] = (),
     form: str = "",
+    inherited: str = "",
 ) -> bytes:
     """A PDF with one page per content stream.
 
-    Pages are 600 x 800 points unless ``sizes`` lists other sizes. ``page`` is added to every page's dictionary, ``annots`` are annotation
-    dictionaries for every page, and ``form`` is the content of form XObject /Fm1.
+    Pages are 600 x 800 points unless ``sizes`` lists other sizes. ``page`` is
+    added to every page's dictionary, ``annots`` are annotation dictionaries
+    for every page, and ``form`` is the content of form XObject /Fm1.
+    ``inherited`` goes on the page tree and replaces the pages' own MediaBox.
+    /OC1 is a layer that is switched off.
     """
     objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b""]
 
@@ -42,26 +50,41 @@ def make_pdf(
         "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 >>",
         "\x80",
     )
-    fonts = f"/Font << /F1 {font} 0 R >>"
+    cyrillic = add(
+        "<< /Type /Font /Subtype /TrueType /BaseFont /Arial /FirstChar 65 /LastChar 70 "
+        "/Widths [600 600 600 600 600 600] /Encoding << /Type /Encoding /Differences "
+        "[65 /afii10017 /afii10018 /afii10019 /afii10020 /afii10021 /afii10022] >> >>"
+    )
+    unicode_map = add("<< >>", "1 beginbfchar <41> <D83DDE00> endbfchar")
+    emoji = add(f"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode {unicode_map} 0 R >>")
+    fonts = f"/Font << /F1 {font} 0 R /F2 {cyrillic} 0 R /F3 {emoji} 0 R >>"
+    layer = add("<< /Type /OCG /Name (Off) >>")
+    objects[0] = (
+        f"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [{layer} 0 R] /D << /OFF [{layer} 0 R] >> >> >>"
+    ).encode()
     inner = add(
         f"<< /Type /XObject /Subtype /Form /BBox [0 0 2000 2000] /Matrix [2 0 0 2 0 0] "
         f"/Resources << {fonts} /XObject << /Im1 {picture} 0 R >> >> >>",
         form,
     )
     transparent = add("<< /Type /ExtGState /ca 0 >>")
-    resources = f"<< {fonts} /XObject << /Im1 {picture} 0 R /Fm1 {inner} 0 R >> /ExtGState << /G0 {transparent} 0 R >> >>"
+    resources = (
+        f"<< {fonts} /XObject << /Im1 {picture} 0 R /Fm1 {inner} 0 R >> /ExtGState << /G0 {transparent} 0 R >> "
+        f"/Properties << /OC1 {layer} 0 R >> >>"
+    )
     notes = " ".join(f"{add(a)} 0 R" for a in annots)
     kids = []
     for content, (width, height) in zip(contents, sizes or [(600, 800)] * len(contents), strict=True):
+        media = "" if inherited else f"/MediaBox [0 0 {width} {height}]"
         stream = add("<< >>", content)
         kids.append(
             add(
-                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Contents {stream} 0 R "
+                f"<< /Type /Page /Parent 2 0 R {media} /Contents {stream} 0 R "
                 f"/Resources {resources} /Annots [{notes}] {page} >>"
             )
         )
     objects[1] = (
-        f"<< /Type /Pages /Count {len(kids)} /Kids [{' '.join(f'{k} 0 R' for k in kids)}] >>".encode()
+        f"<< /Type /Pages /Count {len(kids)} /Kids [{' '.join(f'{k} 0 R' for k in kids)}] {inherited} >>".encode()
     )
 
     out = bytearray(b"%PDF-1.7\n")

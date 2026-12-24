@@ -185,7 +185,10 @@ page is checked, and its embedded text is used only if **all** of these hold:
 
 - at least 50 non-space characters
 - no more than 5% unreadable characters (broken font encoding)
-- no invisible text (how scanners and Tesseract add their OCR layer)
+- no invisible text (how scanners and Tesseract add their OCR layer), and no
+  text in layers, which can be switched off
+- no single letters or spaces drawn on their own in a font that isn't in the
+  PDF, because some of them could be missing from the embedded text
 - images cover no more than 15% of the page
 - no form fields or annotations
 - no more than 200 curves (text drawn as outlines)

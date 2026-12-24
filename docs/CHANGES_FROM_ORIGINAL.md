@@ -56,6 +56,7 @@ Every setting of the original still exists under the same name. These behave dif
 - **Born-digital PDFs may not be OCR'd.** If no page needs it, the document gets `ocr_skipped`. Set `PAPERLESS_USE_EMBEDDED_TEXT=false` for the original behaviour.
 - **Invalid settings stop the worker at startup**, with a list of what is wrong. In the original, a typo in a true/false setting means `false`.
 - **A PDF cut off before its end fails** with the error tag, because PDFium can't open it. The original reads what is left of it, without a warning. A PDF with a broken index is still read, with a warning in the log.
+- **Fonts missing from the PDF.** Western text, Chinese, Japanese and Korean are drawn with a substitute font. For other scripts, such as Russian or Greek, and for accented letters outside Western European languages, the page counts as unreadable and the log names the font. PyMuPDF in the original has substitutes for more scripts.
 - **Extra tags** can appear: `ocr_skipped` and `ocr_partial`.
 - **No `arm64` image.** Use the original on a Raspberry Pi or other ARM machine.
 

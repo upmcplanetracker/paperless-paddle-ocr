@@ -190,6 +190,62 @@ def test_damaged_pdf_is_reported(caplog):
     assert "damaged" in caplog.text
 
 
+def test_wrong_index_entry_does_not_blank_the_page(caplog):
+    data = make_pdf(text("Hello"), sizes=[(200, 800)])
+    entry = b"%010d 00000 n" % data.index(b"%d 0 obj" % (data[: data.index(b"BT /F1")].count(b" 0 obj")))
+    assert entry in data
+    broken = data.replace(entry, b"0000000012 00000 n")
+    [(_, image)] = imaging.iter_pdf_page_images(broken, 72)
+    assert image.convert("L").getextrema()[0] < 50
+    assert imaging.pdf_page_count(broken) == 1
+    assert "damaged" in caplog.text
+
+
+def test_field_without_a_form_is_rendered():
+    data = make_pdf(
+        "",
+        annots=(
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /F 4 /Rect [100 100 200 200] /AP << /N APPEARANCE 0 R >> >>",
+        ),
+        form="0 g 0 0 2000 2000 re f",
+    )
+    form = data[: data.index(b"/Subtype /Form")].count(b" 0 obj")
+    data = data.replace(b"APPEARANCE 0 R", b"%-10d 0 R" % form)
+    [(_, image)] = imaging.iter_pdf_page_images(data, 72)
+    assert image.getpixel((150, 650)) == (0, 0, 0)
+
+
+def test_page_whose_font_cannot_be_drawn_is_an_error_not_a_blank_page():
+    [(_, result)] = imaging.iter_pdf_page_images(make_pdf(text("ABCDEF", font="F2")), 72)
+    assert isinstance(result, imaging.pdf_page.UndrawableTextError)
+    assert "Arial" in str(result)
+
+
+def test_undrawable_letters_drawn_one_by_one_are_noticed():
+    letters = "".join(text("ABCDEF"[i % 6], x=50 + 9 * i, font="F2") for i in range(40))
+    [(_, result)] = imaging.iter_pdf_page_images(make_pdf(letters), 72)
+    assert isinstance(result, imaging.pdf_page.UndrawableTextError)
+
+
+def test_separate_spaces_are_not_mistaken_for_lost_letters():
+    words = "".join(text("word", x=50 + 30 * i) + text(" ", x=75 + 30 * i) for i in range(15)) * 3
+    for drawn in (words, text(" ") * 5):
+        [(_, image)] = imaging.iter_pdf_page_images(make_pdf(drawn), 72)
+        assert isinstance(image, Image.Image)
+
+
+def test_a_few_undrawable_letters_are_logged(caplog):
+    drawn = text("Plain letters " * 5) + text("AB", y=600, font="F2")
+    [(_, image)] = imaging.iter_pdf_page_images(make_pdf(drawn), 72)
+    assert isinstance(image, Image.Image)
+    assert "2 letter(s) can't be drawn" in caplog.text
+
+
+def test_invisible_ocr_layer_does_not_need_its_font():
+    [(_, image)] = imaging.iter_pdf_page_images(make_pdf(text("ABCDEF", font="F2", mode=3)), 72)
+    assert isinstance(image, Image.Image)
+
+
 def test_pdf_cut_off_before_its_trailer_is_an_error():
     data = make_pdf("", "")
     with pytest.raises(Exception, match="Failed to load document"):

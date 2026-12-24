@@ -82,7 +82,7 @@ def test_percent_above_100_is_clamped(caplog):
 
 
 def _stub_pdf_pipeline(monkeypatch, pages: int) -> None:
-    """Replace rendering and OCR so extract_text runs without paddle/pymupdf."""
+    """Replace rendering and OCR so extract_text runs without PaddleOCR or a PDF."""
     monkeypatch.setattr(paddle_engine, "get_ocr_engine", lambda *_args: None)
     monkeypatch.setattr(imaging, "pdf_page_count", lambda _b, *_args: pages)
     monkeypatch.setattr(

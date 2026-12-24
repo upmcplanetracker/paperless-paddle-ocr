@@ -12,6 +12,8 @@ ARG VARIANT=cpu
 # - libgl1        : OpenGL, required by OpenCV (a PaddleOCR dependency)
 # - libglib2.0-0t64, libsm6, libxext6, libxrender1 : required by OpenCV/Paddle
 # - libgomp1      : OpenMP, used by Paddle's CPU math kernels
+# - fonts-droid-fallback : draws Chinese, Japanese and Korean text whose font
+#                   isn't in the PDF; without it PDFium leaves that text blank
 #
 # Note: poppler-utils is intentionally NOT installed — PDF pages are
 # rendered with PDFium (from the pypdfium2 wheel), so no external PDF binary
@@ -24,6 +26,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxext6 \
     libxrender1 \
     libgomp1 \
+    fonts-droid-fallback \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

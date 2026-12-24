@@ -38,6 +38,23 @@ assert paddle_engine.PPOCRV6_LANGS_FROM_PADDLEOCR, "PaddleOCR moved _PPOCRV6_LAN
 assert "pymupdf" not in sys.modules
 assert "paddle" not in sys.modules, "the worker process must not load Paddle"
 
+# Japanese in a font that isn't in the PDF: needs the image's fallback font.
+japanese = (
+    b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+    b"2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n"
+    b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Contents 4 0 R"
+    b"/Resources<</Font<</F1 5 0 R>>>>>>endobj\n"
+    b"4 0 obj<</Length 48>>stream\nBT /F1 24 Tf 20 40 Td <90bf8b818f91> Tj ET        \nendstream endobj\n"
+    b"5 0 obj<</Type/Font/Subtype/Type0/BaseFont/HeiseiMin-W3/Encoding/90ms-RKSJ-H"
+    b"/DescendantFonts[6 0 R]>>endobj\n"
+    b"6 0 obj<</Type/Font/Subtype/CIDFontType0/BaseFont/HeiseiMin-W3/DW 1000"
+    b"/CIDSystemInfo<</Registry(Adobe)/Ordering(Japan1)/Supplement 2>>>>endobj\n"
+    b"trailer<</Size 7/Root 1 0 R>>\nstartxref\n0\n%%EOF\n"
+)
+[(_, drawn)] = imaging.iter_pdf_page_images(japanese, 72)
+assert not isinstance(drawn, Exception), drawn
+assert drawn.convert("L").getextrema()[0] < 128, "no fallback font for Japanese"
+
 found = recognition.extract_text(data, "application/pdf")
 print(repr(found))
 assert "12345" in found and "Second" in found

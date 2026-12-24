@@ -57,6 +57,8 @@ def test_harmless_extras_are_accepted(content, kwargs):
         (text(TEXT), {"annots": (LINK, "<< /Type /Annot /Subtype /FreeText /Rect [0 0 10 10] >>")}),
         (text(TEXT) + CURVES, {}),
         (text(TEXT, x=700), {}),
+        (text(TEXT) + "/OC /OC1 BDC " + text("draft", y=600) + "EMC\n", {}),
+        (text(TEXT) + "".join(text(c, x=50 + 9 * i, y=600, font="F2") for i, c in enumerate("ABC")), {}),
     ],
     ids=[
         "little-text",
@@ -72,6 +74,8 @@ def test_harmless_extras_are_accepted(content, kwargs):
         "annotation",
         "outlines",
         "text-off-page",
+        "hidden-layer",
+        "letters-pdfium-drops",
     ],
 )
 def test_doubtful_pages_need_ocr(content, kwargs):
@@ -95,6 +99,31 @@ def test_text_of_a_rotated_page_is_sorted_as_displayed(rotate, matrix):
 def test_cropped_page_ignores_what_the_crop_hides():
     drawn = text(TEXT) + text("printer mark", y=20)
     assert _embedded(drawn, page="/CropBox [0 100 600 800]") == {1: TEXT}
+
+
+def test_page_size_inherited_from_the_page_tree():
+    drawn = text(TEXT) + text("top", y=830) + text("far right", x=1000)
+    assert _embedded(drawn, inherited="/MediaBox [0 0 1191 842]") == {1: f"top\n{TEXT} far right"}
+
+
+def test_crop_inherited_from_the_page_tree():
+    drawn = text(TEXT) + text("printer mark", y=20)
+    boxes = "/MediaBox [0 0 600 800] /CropBox [0 100 600 800]"
+    assert _embedded(drawn, inherited=boxes) == {1: TEXT}
+
+
+def test_hyphen_at_a_line_end_keeps_its_line():
+    drawn = text("Ref ABC-", y=600) + text(TEXT, y=300) + text("middle line", y=450)
+    assert _embedded(drawn) == {1: f"Ref ABC-\nmiddle line\n{TEXT}"}
+
+
+def test_emoji_survives():
+    assert _embedded(text(TEXT) + text("A", y=600, font="F3")) == {1: f"{TEXT}\n\U0001f600"}
+
+
+def test_sideways_text_on_an_unrotated_page_is_sorted_as_read():
+    lines = text("Second line", y=300) + text(TEXT, y=400)
+    assert _embedded(f"q 0 1 -1 0 600 0 cm {lines} Q") == {1: f"{TEXT}\nSecond line"}
 
 
 def test_pages_are_judged_separately():

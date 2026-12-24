@@ -81,7 +81,7 @@ def embedded_page_text(page) -> str | None:
     length = len("".join(text.split()))
     if length < EMBEDDED_MIN_CHARS or bad / length > EMBEDDED_MAX_BAD_CHAR_RATIO:
         return None
-    if pdf_page.has_annotations(page) or pdf_page.has_hidden_text(page):
+    if pdf_page.has_annotations(page) or pdf_page.has_hidden_text(page) or pdf_page.count_shapeless(page):
         return None
     if pdf_page.image_coverage(page) > EMBEDDED_MAX_IMAGE_COVERAGE:
         return None
@@ -125,8 +125,17 @@ def find_embedded_text(pdf_bytes: bytes, doc_id: int | None = None) -> tuple[dic
 def _render_page(doc, i: int, dpi: int, doc_id: int | None) -> Image.Image:
     """Render page ``i`` (from 0), at a lower DPI if OCR_MAX_PAGE_PIXELS requires it."""
     base_scale = dpi / 72
-    page = doc[i]
+    page = pdf_page.load_for_rendering(doc, i)
     try:
+        undrawn = pdf_page.check_drawable(page)
+        if undrawn:
+            logger.warning(
+                "[DOC:%s] Page %d: %d letter(s) can't be drawn, because their font isn't in the PDF; "
+                "OCR will miss them",
+                doc_id,
+                i + 1,
+                undrawn,
+            )
         width, height = page.get_size()
         scale = base_scale * capped_scale(width * base_scale, height * base_scale, Config.OCR_MAX_PAGE_PIXELS)
         if scale < base_scale:

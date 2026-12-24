@@ -6,7 +6,12 @@ which can use PDFium too, runs in its own process.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import logging
+import math
+import re
+from collections import Counter
 from collections.abc import Iterator
 
 import pypdfium2 as pdfium
@@ -21,10 +26,35 @@ _EMPTY_ANNOTATIONS = (pdfium_c.FPDF_ANNOT_LINK, pdfium_c.FPDF_ANNOT_POPUP)
 
 _MAX_FORM_DEPTH = 15  # nested form XObjects
 
+# A page where more of the text than this can't be drawn isn't worth OCR'ing.
+_MAX_UNDRAWN_RATIO = 0.05
+
+_LEGIBLE_SIZE = 1.0  # points; smaller letters are ignored
+_MAX_LONE_SPACES = 20  # on a page without letters
+_FLAT = 0.02  # of a letter's size
+
+_OBJECT_START = re.compile(rb"\s*(\d+)\s+\d+\s+obj")
+_INDEX_SECTION = re.compile(rb"\s*(\d+)\s+(\d+)\s*?[\r\n]\s*(?=\d{10} \d{5} [nf])")
+_INDEX_ENTRY = re.compile(rb"(\d{10}) \d{5} ([nf])\s*")
+_PREVIOUS_INDEX = re.compile(rb"/Prev\s+(\d+)")
+
+# It answers every XFA form with advice on rebuilding PDFium.
+logging.getLogger("pypdfium2").setLevel(logging.ERROR)
+
+
+class UndrawableTextError(RuntimeError):
+    """The page's text needs a font that is neither in the PDF nor in the image."""
+
 
 def open_pdf(pdf_bytes: bytes) -> pdfium.PdfDocument:
     """Open a PDF, with its form fields so that they are rendered too. The caller closes it."""
-    doc = pdfium.PdfDocument(pdf_bytes)
+    doc = None
+    if _index_is_wrong(pdf_bytes):
+        # PDFium trusts the index and would show the misplaced objects as blank.
+        # Without a pointer to it, it searches the file for its objects instead.
+        with contextlib.suppress(pdfium.PdfiumError):
+            doc = pdfium.PdfDocument(pdf_bytes.replace(b"startxref", b"startxxxx"))
+    doc = doc or pdfium.PdfDocument(pdf_bytes)
     try:
         doc.init_forms()  # must come before any page is loaded
     except pdfium.PdfiumError:
@@ -38,6 +68,51 @@ def is_damaged(doc: pdfium.PdfDocument) -> bool:
     return not pdfium_c.FPDF_DocumentHasValidCrossReferenceTable(doc)
 
 
+def _index_is_wrong(pdf_bytes: bytes) -> bool:
+    """True if an entry of a classic cross-reference table doesn't point at its object.
+
+    Newer files keep the index in a compressed stream, which isn't checked.
+    """
+    header = max(0, pdf_bytes.find(b"%PDF-", 0, 1024))  # offsets count from here
+    found = re.match(rb"startxref\s+(\d+)", pdf_bytes[max(0, pdf_bytes.rfind(b"startxref")) :][:64])
+    seen_tables: set[int] = set()
+    seen_objects: set[int] = set()
+    while found and (start := header + int(found[1])) not in seen_tables:
+        seen_tables.add(start)
+        if pdf_bytes[start : start + 4] != b"xref":
+            return False
+        position = start + 4
+        while section := _INDEX_SECTION.match(pdf_bytes, position):
+            position = section.end()
+            for number in range(int(section[1]), int(section[1]) + int(section[2])):
+                entry = _INDEX_ENTRY.match(pdf_bytes, position)
+                if not entry:
+                    return True
+                position = entry.end()
+                if number in seen_objects:
+                    continue  # replaced by a later update of the file
+                seen_objects.add(number)
+                if entry[2] == b"n" and int(entry[1]):
+                    target = _OBJECT_START.match(pdf_bytes, header + int(entry[1]))
+                    if not target or int(target[1]) != number:
+                        return True
+        trailer = pdf_bytes[position : pdf_bytes.find(b"startxref", position)]
+        found = _PREVIOUS_INDEX.search(trailer)
+    return False
+
+
+def load_for_rendering(doc: pdfium.PdfDocument, index: int) -> pdfium.PdfPage:
+    """Load page ``index`` (from 0) so that render() shows everything on it. The caller closes it."""
+    page = doc[index]
+    if doc.formenv is None and pdfium_c.FPDF_ANNOT_WIDGET in _annotation_types(page):
+        # Fields without a form, as left by tools that extract or merge pages.
+        # PDFium only draws them once they are part of the page.
+        pdfium_c.FPDFPage_Flatten(page, pdfium_c.FLAT_NORMALDISPLAY)
+        page.close()
+        page = doc[index]
+    return page
+
+
 def render(page: pdfium.PdfPage, scale: float) -> Image.Image:
     """Render a page on white as an RGB image, at ``scale`` pixels per point."""
     bitmap = page.render(scale=scale, rev_byteorder=True)
@@ -48,17 +123,19 @@ def render(page: pdfium.PdfPage, scale: float) -> Image.Image:
         bitmap.close()
 
 
-def has_annotations(page: pdfium.PdfPage) -> bool:
-    """True if the page has form fields or annotations other than links."""
+def _annotation_types(page: pdfium.PdfPage) -> list[int]:
+    types = []
     for i in range(pdfium_c.FPDFPage_GetAnnotCount(page)):
         annot = pdfium_c.FPDFPage_GetAnnot(page, i)
-        if not annot:
-            continue
-        subtype = pdfium_c.FPDFAnnot_GetSubtype(annot)
-        pdfium_c.FPDFPage_CloseAnnot(annot)
-        if subtype not in _EMPTY_ANNOTATIONS:
-            return True
-    return False
+        if annot:
+            types.append(pdfium_c.FPDFAnnot_GetSubtype(annot))
+            pdfium_c.FPDFPage_CloseAnnot(annot)
+    return types
+
+
+def has_annotations(page: pdfium.PdfPage) -> bool:
+    """True if the page has form fields or annotations other than links."""
+    return any(kind not in _EMPTY_ANNOTATIONS for kind in _annotation_types(page))
 
 
 def page_text(page: pdfium.PdfPage) -> tuple[str, int]:
@@ -68,9 +145,9 @@ def page_text(page: pdfium.PdfPage) -> tuple[str, int]:
     by position, and lines side by side are joined. Text outside the visible
     page is left out.
     """
-    left, bottom, right, top = page.get_cropbox()
-    rotation = page.get_rotation()
+    left, bottom, right, top = page.get_bbox()
     textpage = page.get_textpage()
+    rotation = _text_direction(textpage)
     box = pdfium_c.FS_RECTF()
     bad = 0
     lines: list[tuple[float, float, float, str]] = []  # top, bottom, left (y down), text
@@ -100,30 +177,45 @@ def page_text(page: pdfium.PdfPage) -> tuple[str, int]:
             x, y = (box.left + box.right) / 2, (box.top + box.bottom) / 2
             if not (left <= x <= right and bottom <= y <= top):
                 continue
-            if pdfium_c.FPDFText_IsHyphen(textpage, i) == 1:
+            ends_line = pdfium_c.FPDFText_IsHyphen(textpage, i) == 1  # PDFium adds no line break here
+            if ends_line:
                 char = "-"
             elif pdfium_c.FPDFText_HasUnicodeMapError(textpage, i) == 1:
                 char = "\ufffd"
             if char in "\r\n":
                 end_line()
                 continue
-            if not char.isspace() and (char == "\ufffd" or not char.isprintable()):
+            half = 0xD800 <= code <= 0xDFFF  # of a character beyond U+FFFF, such as an emoji
+            if not half and not char.isspace() and (char == "\ufffd" or not char.isprintable()):
                 bad += 1
             chars.append(char)
-            edges.append(_as_displayed(box, rotation))
+            edges.append(_as_read(box, rotation))
+            if ends_line:
+                end_line()
         end_line()
     finally:
         textpage.close()
-    return _join_lines(lines), bad
+    text = _join_lines(lines).encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    return text, bad
 
 
-def _as_displayed(box, rotation: int) -> tuple[float, float, float]:
-    """(top, bottom, left) of a box on the rotated page, with y growing downwards."""
-    if rotation == 90:
+def _text_direction(textpage: pdfium.PdfTextPage) -> int:
+    """The direction most of the text runs in: 0, 90, 180 or 270 degrees counterclockwise."""
+    directions: Counter[int] = Counter()
+    for i in range(textpage.count_chars()):
+        if pdfium_c.FPDFText_IsGenerated(textpage, i) != 1:
+            angle = pdfium_c.FPDFText_GetCharAngle(textpage, i)  # clockwise, in radians; -1 on failure
+            directions[-round(angle * 2 / math.pi) % 4 * 90 if angle >= 0 else 0] += 1
+    return directions.most_common(1)[0][0] if directions else 0
+
+
+def _as_read(box, direction: int) -> tuple[float, float, float]:
+    """(top, bottom, left) of a box with the page turned so that its text is upright, y growing downwards."""
+    if direction == 90:
         return box.left, box.right, box.bottom
-    if rotation == 180:
+    if direction == 180:
         return box.bottom, box.top, -box.right
-    if rotation == 270:
+    if direction == 270:
         return -box.right, -box.left, -box.top
     return -box.top, -box.bottom, box.left
 
@@ -144,13 +236,16 @@ def _join_lines(lines: list[tuple[float, float, float, str]]) -> str:
 
 
 def has_hidden_text(page: pdfium.PdfPage) -> bool:
-    """True if any text on the page is invisible or fully transparent."""
+    """True if any text on the page is invisible, fully transparent or in a layer.
+
+    Layers can be switched off, and PDFium returns their text either way.
+    """
     red, green, blue, alpha = (ctypes.c_uint() for _ in range(4))
     for obj, kind, _matrix in _objects(page):
         if kind != pdfium_c.FPDF_PAGEOBJ_TEXT:
             continue
         mode = pdfium_c.FPDFTextObj_GetTextRenderMode(obj)
-        if mode in _UNPAINTED:
+        if mode in _UNPAINTED or _in_layer(obj):
             return True
         color = (
             pdfium_c.FPDFPageObj_GetStrokeColor
@@ -162,9 +257,105 @@ def has_hidden_text(page: pdfium.PdfPage) -> bool:
     return False
 
 
+def _in_layer(obj) -> bool:
+    """True if a page object belongs to an optional content group."""
+    name = (ctypes.c_ushort * 8)()
+    length = ctypes.c_ulong()
+    for i in range(pdfium_c.FPDFPageObj_CountMarks(obj)):
+        mark = pdfium_c.FPDFPageObj_GetMark(obj, i)
+        if pdfium_c.FPDFPageObjMark_GetName(mark, name, ctypes.sizeof(name), length) and (
+            bytes(name)[: length.value] == "OC\0".encode("utf-16-le")
+        ):
+            return True
+    return False
+
+
+def _foreign_fonts(page: pdfium.PdfPage) -> Iterator[tuple]:
+    """Yield (text object, its font) for painted text whose font isn't in the PDF."""
+    for obj, kind, _matrix in _objects(page):
+        if kind == pdfium_c.FPDF_PAGEOBJ_TEXT:
+            font = pdfium_c.FPDFTextObj_GetFont(obj)
+            if (
+                font
+                and pdfium_c.FPDFFont_GetIsEmbedded(font) == 0
+                and pdfium_c.FPDFTextObj_GetTextRenderMode(obj) not in _UNPAINTED
+            ):
+                yield obj, font
+
+
+def count_shapeless(page: pdfium.PdfPage) -> int:
+    """Return how many text objects in fonts that aren't in the PDF have no size.
+
+    PDFium leaves out a text object with a single letter it has no shape for,
+    in page_text() as well as in the image. What remains looks like a space, so
+    this counts both.
+    """
+    x0, y0, x1, y1 = (ctypes.c_float() for _ in range(4))
+    return sum(
+        bool(pdfium_c.FPDFPageObj_GetBounds(obj, x0, y0, x1, y1))
+        and x0.value == x1.value
+        and y0.value == y1.value
+        for obj, _font in _foreign_fonts(page)
+    )
+
+
+def check_drawable(page: pdfium.PdfPage) -> int:
+    """Return how many letters PDFium can't draw because their font isn't in the PDF.
+
+    It leaves them blank, so OCR would miss them without a trace. Raises
+    UndrawableTextError if they are a relevant part of the page's text.
+    """
+    fonts = {_font_name(font) for _obj, font in _foreign_fonts(page)}
+    if not fonts:
+        return 0
+    letters = undrawn = 0
+    left, right, bottom, top = (ctypes.c_double() for _ in range(4))
+    room = pdfium_c.FS_RECTF()
+    textpage = page.get_textpage()
+    try:
+        for i in range(textpage.count_chars()):
+            code = pdfium_c.FPDFText_GetUnicode(textpage, i)
+            if pdfium_c.FPDFText_IsGenerated(textpage, i) == 1 or not 32 < code <= 0x10FFFF:
+                continue
+            if not chr(code).isalnum():
+                continue
+            obj = pdfium_c.FPDFText_GetTextObject(textpage, i)
+            if not obj or pdfium_c.FPDFTextObj_GetTextRenderMode(obj) in _UNPAINTED:
+                continue
+            if not pdfium_c.FPDFText_GetLooseCharBox(textpage, i, ctypes.byref(room)):
+                continue
+            size = min(abs(room.top - room.bottom), abs(room.right - room.left))
+            if size < _LEGIBLE_SIZE:
+                continue
+            letters += 1
+            font = pdfium_c.FPDFTextObj_GetFont(obj)
+            if font and pdfium_c.FPDFFont_GetIsEmbedded(font) == 0:
+                pdfium_c.FPDFText_GetCharBox(textpage, i, left, right, bottom, top)
+                # The box of a missing shape is flat.
+                undrawn += min(top.value - bottom.value, right.value - left.value) < _FLAT * size
+    finally:
+        textpage.close()
+    shapeless = count_shapeless(page)
+    if shapeless > max(letters, _MAX_LONE_SPACES):  # more than there can be spaces
+        undrawn += shapeless
+        letters += shapeless
+    if undrawn > _MAX_UNDRAWN_RATIO * letters:
+        raise UndrawableTextError(
+            f"{undrawn} of {letters} letters can't be drawn, because their font isn't in the PDF "
+            f"({', '.join(sorted(fonts))}); OCR would miss them"
+        )
+    return undrawn
+
+
+def _font_name(font) -> str:
+    buffer = ctypes.create_string_buffer(128)
+    pdfium_c.FPDFFont_GetBaseFontName(font, buffer, len(buffer))
+    return buffer.value.decode("utf-8", "replace") or "unnamed font"
+
+
 def image_coverage(page: pdfium.PdfPage) -> float:
     """Share of the visible page covered by images. Overlaps are counted twice."""
-    left, bottom, right, top = page.get_cropbox()
+    left, bottom, right, top = page.get_bbox()
     area = (right - left) * (top - bottom)
     if area <= 0:
         return 1.0

@@ -133,9 +133,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, tests, dependency lockfile
 [MIT](LICENSE), for both the original code (© silentprior and contributors) and my changes.
 
 The Docker images also contain software under other licenses, such as PaddleOCR
-(Apache-2.0) PDFium (BSD-3-Clause and
-Apache-2.0) and the Droid fallback font (Apache-2.0). paperless-ngx (GPL-3.0) is only
-reached over its HTTP API and isn't included.
+(Apache-2.0), PDFium (BSD-3-Clause and Apache-2.0) and the Droid fallback font
+(Apache-2.0). paperless-ngx (GPL-3.0) is only reached over its HTTP API and
+isn't included.
 
 ## Hobby project
 

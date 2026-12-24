@@ -302,10 +302,10 @@ memory at once.
 Until v1.8.9 this was PyMuPDF, which is AGPL-3.0: an image that contains it
 can't be passed on under MIT alone. PaddleX already depends on `pypdfium2`, so
 switching removed a package. PDFium isn't thread-safe, so only the main loop
-may call `pdf_page`. It has few
-substitutes for fonts that aren't in the PDF and leaves other letters blank, so
-`check_drawable()` turns a page that would lose text into a visible failure, and
-the image installs a font for Chinese, Japanese and Korean. It ignores a page's `UserUnit`, which only matters for
+may call `pdf_page`. It has few substitutes for fonts that aren't in the PDF and
+leaves other letters blank, so `check_drawable()` turns a page that would lose
+text into a visible failure, and the image installs a font for Chinese,
+Japanese and Korean. It ignores a page's `UserUnit`, which only matters for
 pages over 200 inches, and those are scaled down by `OCR_MAX_PAGE_PIXELS` anyway.
 
 ## Why PP-OCRv6's `predict()` instead of `ocr.ocr()`

@@ -8,6 +8,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- A log message takes one line, whatever a document's title contains. Paperless can take titles from e-mail subjects, so a line break could fake log lines, and terminal codes could clear or rewrite the terminal showing the log.
 - Logins in URLs (`http://user:password@host`), tokens and API keys are masked in every log line, tracebacks included. A login in `AI_OCR_BASE_URL` was logged at startup and in errors, and appeared in the outage note on the document.
 - A login in `PAPERLESS_BASE_URL` is a configuration error. It replaced the API token, so it never worked, and was logged.
 - An update that is redirected to another host fails instead of sending the document's text there.

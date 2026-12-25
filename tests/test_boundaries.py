@@ -248,6 +248,12 @@ def test_bad_token_fails_startup_immediately(monkeypatch):
         (b"BMW service record, 2019\nOil change", None),  # a text document, not a bitmap
         (b"Notes on the %PDF- header format", None),
         (b"RIFF\x00\x00\x00\x00WEBPVP8 ", "image/webp"),
+        (b"GIF89a....", "image/gif"),
+        (b"GIF a day calendar", None),
+        (b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avifmif1miaf....", "image/avif"),
+        (b"\x00\x00\x00\x1cftypmif1\x00\x00\x00\x00mif1avifmiaf....", "image/avif"),
+        (b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic....avif", None),  # Pillow can't read HEIC
+        (b"\x00\x00\x00\x0cJXL \r\n\x87\n", None),
         (b"<!DOCTYPE html><title>Sign in</title>", None),
         (b"plain text", None),
         (b"", None),
@@ -318,6 +324,53 @@ def test_office_original_without_archive_is_still_skipped(monkeypatch, doc_env):
     pipeline.process_document({"id": 1, "title": "x", "tags": [INPUT, OTHER]})
 
     assert current[1] == [OTHER]
+
+
+@pytest.mark.parametrize("has_archive", [True, False])
+@pytest.mark.parametrize("mime", ["image/heic", "image/jxl"])
+def test_image_only_paperless_can_read(monkeypatch, doc_env, caplog, mime, has_archive):
+    """With PAPERLESS_DOWNLOAD_ORIGINAL, HEIC photos left the queue without OCR."""
+    caplog.set_level("INFO")
+    current, _ = doc_env
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_DOWNLOAD_ORIGINAL", True)
+    monkeypatch.setattr(paperless_api, "fetch_document_file_info", lambda _id: (mime, has_archive))
+    asked = []
+
+    def get(url, params=None, **_kwargs):
+        if url.endswith("/download/"):
+            asked.append(params)
+        content, served_as = (
+            (b"\x00\x00\x00\x18ftyp????", mime) if params else (b"%PDF-1.7", "application/pdf")
+        )
+        return _response(content=content, headers={"Content-Type": served_as, "Content-Length": "8"})
+
+    monkeypatch.setattr(paperless_api.SESSION, "get", get)
+    seen = []
+    monkeypatch.setattr(recognition, "extract_text", lambda _c, mime, **_k: seen.append(mime) or "text")
+
+    pipeline.process_document({"id": 1, "title": "x", "tags": [INPUT]})
+
+    if has_archive:
+        assert asked == [{"original": "true"}, None]
+        assert seen == ["application/pdf"]
+        assert sorted(current[1]) == [PROCESSED]
+        assert f"Can't read {mime}" in caplog.text
+    else:
+        assert asked == [{"original": "true"}]
+        assert not seen and current[1] == []
+
+
+def test_archive_that_is_no_pdf_either_keeps_the_document_queued(monkeypatch, doc_env):
+    """The second download must not lead to a third."""
+    current, _ = doc_env
+    monkeypatch.setattr(configuration.Config, "PAPERLESS_DOWNLOAD_ORIGINAL", True)
+    monkeypatch.setattr(paperless_api, "fetch_document_file_info", lambda _id: ("image/heic", True))
+    get_mock = _serve_download(monkeypatch, b"<html>Sign in</html>", "text/html")
+
+    pipeline.process_document({"id": 1, "title": "x", "tags": [INPUT]})
+
+    assert sum(c.args[0].endswith("/download/") for c in get_mock.call_args_list) == 2
+    assert current[1] == [INPUT]
 
 
 def test_unavailable_engine_stops_the_run_without_touching_documents(monkeypatch, doc_env):

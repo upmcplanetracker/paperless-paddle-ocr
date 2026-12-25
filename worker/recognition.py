@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import re
 import time
 from collections.abc import Callable
@@ -448,7 +447,7 @@ def extract_text(
         parts = ocr_pages(pages, total_pages, done, on_page)
     else:
         try:
-            opened = Image.open(io.BytesIO(file_content))
+            opened = imaging.open_image(file_content, mime_type)
         except Image.DecompressionBombError as exc:
             raise ImageTooLargeError(
                 f"image is too large to open ({str(exc).split(',')[0]}); Pillow refuses images over "

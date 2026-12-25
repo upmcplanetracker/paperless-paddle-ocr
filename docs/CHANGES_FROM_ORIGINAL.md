@@ -5,7 +5,7 @@
 | | Original | This fork |
 |---|---|---|
 | Repo | [silentprior/paperless-paddle-ocr](https://github.com/silentprior/paperless-paddle-ocr) | [upmcplanetracker/paperless-paddle-ocr](https://github.com/upmcplanetracker/paperless-paddle-ocr) |
-| Version compared | v1.1.0 ([`4f15924`](https://github.com/silentprior/paperless-paddle-ocr/commit/4f15924eac9344c1607636a1d1724368d9cdaed6), 2026-10-01), its latest `main` | v1.9.2 |
+| Version compared | v1.1.0 ([`4f15924`](https://github.com/silentprior/paperless-paddle-ocr/commit/4f15924eac9344c1607636a1d1724368d9cdaed6), 2026-10-01), its latest `main` | v1.10.0 |
 | License | MIT (the name in its copyright line was never filled in) | MIT |
 
 The fork starts at that same v1.1.0 commit, so it contains everything in the original's `main`. This page covers what a user would notice; the full history is in [CHANGELOG.md](../CHANGELOG.md).
@@ -42,6 +42,7 @@ The fork starts at that same v1.1.0 commit, so it contains everything in the ori
 - Tag edits made in paperless during a run are kept. The original writes back the tag list it read when the run started.
 - An empty OCR result no longer erases the document's existing text.
 - All pages of a multi-page TIFF are read, not just the first. Grayscale, CMYK and 16-bit images are converted first, and photos are rotated upright.
+- GIF and AVIF images are read too. The original takes a GIF that has no archived PDF out of the queue without OCR.
 - Every paperless request has a timeout. In the original only the startup check does.
 - Stopping the container finishes the current page and releases the document.
 - PaddleOCR runs in its own process, so a hang or crash costs one page, not the worker.

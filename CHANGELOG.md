@@ -11,6 +11,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - A log message takes one line, whatever a document's title contains. Paperless can take titles from e-mail subjects, so a line break could fake log lines, and terminal codes could clear or rewrite the terminal showing the log.
 - Logins in URLs (`http://user:password@host`), tokens and API keys are masked in every log line, tracebacks included. A login in `AI_OCR_BASE_URL` was logged at startup and in errors, and appeared in the outage note on the document.
 - A login in `PAPERLESS_BASE_URL` is a configuration error. It replaced the API token, so it never worked, and was logged.
+- An image is only opened with the decoder for the type its first bytes show, instead of with any Pillow has.
 - An update that is redirected to another host fails instead of sending the document's text there.
 - Pin pip 26.3 in the lockfiles (its vendored msgpack and urllib3 were flagged HIGH by Trivy) and ignore the CVE-2025-47273 false positive from pip's vendored setuptools listing (`.trivyignore`).
 
@@ -23,6 +24,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - License notices: the copyright line names silentprior and this fork instead of a template placeholder, and the image contains `LICENSE`.
 
 ### Fixed
+- **HEIC and GIF images were skipped with `PAPERLESS_DOWNLOAD_ORIGINAL=true`**: the input tag was removed without OCR. GIF is now read directly. For an image type the worker can't read, such as HEIC, it OCRs paperless' archived PDF instead.
 - **Partial and failed documents ignored the input tag.** Re-applying it is the documented way to retry them, but the processed tag hid them, without a word in the log. It now works, and finished documents that still have the input tag are named in the log once (unless they also have an AI tag, which redoes them).
 - **One bad page could block the AI queue forever.** A page that made the LLM server answer 500/502/504 or 403 counted as an outage: every AI document was held, and the next run started with the same page. A blank test page now decides whether the page or the server is at fault, and a document that caused an outage goes last.
 - **AI queue error-tagged during a Cloudflare outage** (520-530, server down behind the tunnel). These now count as server errors.
@@ -52,6 +54,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Skipped (embedded text) documents now log their resulting tags.
 
 ### Added
+- AVIF images can be OCR'd, for when paperless accepts them. Other image types paperless adds later, such as JPEG XL, are read from its archived PDF.
 - **Retrying a partial document reads only its unreadable pages.** One bad page in a 1,600-page PDF no longer means reading all of it again. Remove `ocr_partial` and the processed tag as well to read every page.
 - `already_done` and `view_only` in `GET /status` (with document IDs): documents that wait forever because the processed tag or missing permissions keep them out.
 - The published images are scanned with Trivy every week, not only when they are built.

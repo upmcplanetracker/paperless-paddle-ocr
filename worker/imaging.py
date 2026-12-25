@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import re
 
 import numpy as np
@@ -11,14 +12,18 @@ from worker import pdf_page, runtime
 from worker.configuration import Config
 from worker.runtime import SHUTDOWN, ShutdownRequested, logger
 
-OCR_MIME_TYPES = {
-    "application/pdf",
-    "image/jpeg",
-    "image/png",
-    "image/tiff",
-    "image/bmp",
-    "image/webp",
+# Image types the worker reads itself, and Pillow's names for them. For other
+# images paperless' archived PDF is used (pipeline.skip_non_ocr_download).
+_PILLOW_FORMATS = {
+    "image/jpeg": "JPEG",
+    "image/png": "PNG",
+    "image/tiff": "TIFF",
+    "image/bmp": "BMP",
+    "image/webp": "WEBP",
+    "image/gif": "GIF",
+    "image/avif": "AVIF",
 }
+OCR_MIME_TYPES = {"application/pdf", *_PILLOW_FORMATS}
 
 _HIGH_BIT_DEPTH_MODES = frozenset({"I", "I;16", "I;16B", "I;16L", "I;16N", "F"})
 
@@ -232,10 +237,19 @@ def fit_image(image: Image.Image, doc_id: int | None = None) -> Image.Image:
     return image
 
 
+def open_image(content: bytes, mime_type: str) -> Image.Image:
+    """Open an image as the type it was identified as.
+
+    Without ``formats`` Pillow tries each of its several dozen decoders on a
+    file that the right one refuses.
+    """
+    return Image.open(io.BytesIO(content), formats=[_PILLOW_FORMATS[mime_type]])
+
+
 def image_frame_count(image: Image.Image, mime_type: str) -> int:
     """Pages to OCR in an image file: every frame of a multi-page TIFF, else 1.
 
-    Animated WebP/PNG/GIF frames are animation, not pages, so only the
+    Animated WebP/PNG/GIF/AVIF frames are animation, not pages, so only the
     first one is read.
     """
     if mime_type == "image/tiff":
@@ -291,4 +305,10 @@ def sniff_mime_type(content: bytes) -> str | None:
         return "image/bmp"
     if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
         return "image/webp"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    # The file type box lists every format the file follows. HEIC starts the
+    # same way, but Pillow can't read it.
+    if head[4:8] == b"ftyp" and re.search(rb"avi[fs]", head[8 : int.from_bytes(head[:4], "big")]):
+        return "image/avif"
     return None

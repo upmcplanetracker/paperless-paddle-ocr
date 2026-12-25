@@ -126,8 +126,48 @@ _UNSUPPORTED: set[int] = set()
 _BROKE_AI: set[int] = set()
 
 
-def skip_non_ocr_download(doc_id: int, served_as: str, size: int, input_tag_id: int | None) -> None:
+def download_document(doc_id: int, input_tag_id: int | None, original: bool) -> tuple[bytes, str] | None:
+    """Return (file, MIME type) of the document's original or archived file.
+
+    Returns None if there is nothing to OCR; that is logged, and the document
+    was taken out of the queue or kept in it.
+    """
+    url = f"{Config.PAPERLESS_BASE_URL}/api/documents/{doc_id}/download/"
+    params = {"original": "true"} if original else None
+    try:
+        # Uncompressed, so paperless sends a Content-Length to check against.
+        resp = SESSION.get(url, params=params, headers={"Accept-Encoding": "identity"})
+        resp.raise_for_status()
+        paperless_api._check_download_size(doc_id, resp, original)
+    except requests.RequestException as exc:
+        logger.error("[DOC:%s] Download failed, keeping it queued: %s", doc_id, exc)
+        runtime.RUN_STATS.retry_later(doc_id)
+        return None
+
+    content = resp.content
+    runtime.HEARTBEAT.beat()
+    served_as = resp.headers.get("Content-Type", "").split(";")[0].strip()
+    mime_type = imaging.sniff_mime_type(content)
+    if mime_type is None:
+        if skip_non_ocr_download(doc_id, served_as, len(content), input_tag_id, original):
+            return download_document(doc_id, input_tag_id, original=False)
+        return None
+    if mime_type != served_as:
+        logger.info(
+            "[DOC:%s] Download served as %r is a %s; OCR'ing it as that", doc_id, served_as, mime_type
+        )
+    return content, mime_type
+
+
+def skip_non_ocr_download(
+    doc_id: int, served_as: str, size: int, input_tag_id: int | None, original: bool
+) -> bool:
     """Handle a download that isn't a PDF or image the worker can read.
+
+    Returns True if the archived PDF should be OCR'd instead: the original
+    was asked for and is an image of a type only paperless can read, such as
+    HEIC. Other types (Office documents, e-mails) are skipped, because their
+    archived PDF was made from the text paperless already has.
 
     The input tag is removed only when paperless itself says the document is
     a type the worker can't OCR (and there is no archived PDF to OCR
@@ -140,7 +180,7 @@ def skip_non_ocr_download(doc_id: int, served_as: str, size: int, input_tag_id: 
         original_mime, has_archive = paperless_api.fetch_document_file_info(doc_id)
     except DocumentGoneError:
         logger.info("[DOC:%s] Deleted from paperless while it was being downloaded; skipping", doc_id)
-        return
+        return False
     except requests.RequestException as exc:
         logger.error(
             "[DOC:%s] Download is not a PDF or image (served as %r, %d bytes) and paperless' record "
@@ -151,9 +191,9 @@ def skip_non_ocr_download(doc_id: int, served_as: str, size: int, input_tag_id: 
             exc,
         )
         runtime.RUN_STATS.retry_later(doc_id)
-        return
+        return False
 
-    expect_pdf = has_archive and not Config.PAPERLESS_DOWNLOAD_ORIGINAL
+    expect_pdf = has_archive and not original
     if expect_pdf or original_mime in OCR_MIME_TYPES:
         logger.error(
             "[DOC:%s] paperless has this document as %s but the download (served as %r, %d bytes) "
@@ -164,7 +204,11 @@ def skip_non_ocr_download(doc_id: int, served_as: str, size: int, input_tag_id: 
             size,
         )
         runtime.RUN_STATS.retry_later(doc_id)
-        return
+        return False
+
+    if has_archive and original_mime.startswith("image/"):
+        logger.info("[DOC:%s] Can't read %s; OCR'ing paperless' archived PDF instead", doc_id, original_mime)
+        return True
 
     logger.info("[DOC:%s] Skipping unsupported file type: %s", doc_id, original_mime)
     if not input_tag_id:
@@ -176,6 +220,7 @@ def skip_non_ocr_download(doc_id: int, served_as: str, size: int, input_tag_id: 
         except (requests.RequestException, DocumentGoneError) as exc:
             logger.error("[DOC:%s] Failed to remove input tag: %s", doc_id, exc)
             runtime.RUN_STATS.retry_later(doc_id)
+    return False
 
 
 def recover_stale_claims() -> None:
@@ -461,29 +506,10 @@ def process_document(doc: dict) -> None:
             ", ".join(model_tags),
         )
 
-    download_url = f"{Config.PAPERLESS_BASE_URL}/api/documents/{doc_id}/download/"
-    download_params = {"original": "true"} if Config.PAPERLESS_DOWNLOAD_ORIGINAL else None
-    try:
-        # Uncompressed, so paperless sends a Content-Length to check against.
-        resp = SESSION.get(download_url, params=download_params, headers={"Accept-Encoding": "identity"})
-        resp.raise_for_status()
-        paperless_api._check_download_size(doc_id, resp)
-    except requests.RequestException as exc:
-        logger.error("[DOC:%s] Download failed, keeping it queued: %s", doc_id, exc)
-        runtime.RUN_STATS.retry_later(doc_id)
+    download = download_document(doc_id, input_tag_id, Config.PAPERLESS_DOWNLOAD_ORIGINAL)
+    if download is None:
         return
-
-    file_content = resp.content
-    runtime.HEARTBEAT.beat()
-    served_as = resp.headers.get("Content-Type", "").split(";")[0].strip()
-    mime_type = imaging.sniff_mime_type(file_content)
-    if mime_type is None:
-        skip_non_ocr_download(doc_id, served_as, len(file_content), input_tag_id)
-        return
-    if mime_type != served_as:
-        logger.info(
-            "[DOC:%s] Download served as %r is a %s; OCR'ing it as that", doc_id, served_as, mime_type
-        )
+    file_content, mime_type = download
 
     # Key for the OCR result cache. The document list is fetched with
     # fields=id,title,tags, so paperless never supplies a checksum here;

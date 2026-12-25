@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from pdfs import image as picture
 from pdfs import make_pdf, text
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from worker import configuration, imaging, paddle_engine, recognition
 
@@ -274,3 +274,34 @@ def test_pdf_cut_off_before_its_trailer_is_an_error():
     data = make_pdf("", "")
     with pytest.raises(Exception, match="Failed to load document"):
         imaging.pdf_page_count(data[: data.index(b"xref")])
+
+
+# --- opening image files ------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["JPEG", "MPO", "PNG", "TIFF", "BMP", "WEBP", "GIF", "AVIF"])
+def test_every_accepted_type_opens(name):
+    buf = io.BytesIO()
+    Image.new("RGB", (40, 30), (200, 10, 10)).save(buf, name)
+    mime = imaging.sniff_mime_type(buf.getvalue())
+    assert mime in imaging.OCR_MIME_TYPES
+    with imaging.open_image(buf.getvalue(), mime) as image:
+        [(number, frame)] = imaging.iter_image_frames(image, mime)
+        assert number == 1
+        assert imaging.to_bgr_array(frame).shape == (30, 40, 3)
+
+
+def test_only_the_first_gif_frame_is_a_page():
+    buf = io.BytesIO()
+    frames = [Image.new("RGB", (8, 8), colour) for colour in ("red", "blue")]
+    frames[0].save(buf, "GIF", save_all=True, append_images=frames[1:])
+    with imaging.open_image(buf.getvalue(), "image/gif") as image:
+        assert image.n_frames == 2
+        assert imaging.image_frame_count(image, "image/gif") == 1
+
+
+def test_no_other_decoder_is_tried():
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8)).save(buf, "PNG")
+    with pytest.raises(UnidentifiedImageError):
+        imaging.open_image(buf.getvalue(), "image/jpeg")

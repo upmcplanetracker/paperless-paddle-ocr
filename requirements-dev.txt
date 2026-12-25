@@ -5,7 +5,7 @@
 # runtime just to check the plumbing logic.
 requests>=2.32,<3
 numpy>=1.26,<2.4
-Pillow>=10.4
+Pillow>=11.3
 pypdfium2>=5.15.2,<6
 
 pytest>=9.2.0

@@ -33,7 +33,7 @@ before the worker exits, so a typo can't quietly change behaviour:
 | `PAPERLESS_VERIFY_SSL` | `true` | Set `false` to skip TLS cert verification (e.g. self-signed certs) |
 | `PAPERLESS_HTTP_TIMEOUT` | `300` | Read timeout in seconds for every paperless API call (connect timeout is fixed at 10s). Raise it if paperless is slow to accept very large content updates |
 | `PAPERLESS_ATOMIC_TAGS` | `true` | Change tags with paperless' `bulk_edit` (`modify_tags`), which adds and removes single tags on the server, so a tag you change at the same moment as the worker is never lost. Only used up to paperless 3.4: later versions [queue such changes](#tag-edits-made-at-the-moment-the-worker-writes), so there the worker uses `PATCH`. `false` writes the whole tag list with `PATCH`, as older releases did. If paperless (or a proxy) has no `bulk_edit` endpoint the worker falls back to `PATCH` by itself and logs it once |
-| `PAPERLESS_DOWNLOAD_ORIGINAL` | `false` | OCR the originally uploaded file (`/download/?original=true`) instead of the archived PDF paperless made from it. The archived PDF is the default because paperless also creates one for types the worker can't read itself (Office documents, e-mails); with `true` those are skipped as unsupported |
+| `PAPERLESS_DOWNLOAD_ORIGINAL` | `false` | OCR the originally uploaded file (`/download/?original=true`) instead of the archived PDF paperless made from it. The archived PDF is the default because paperless also creates one for types the worker can't read itself (Office documents, e-mails); with `true` those are skipped as unsupported. [Images the worker can't read](#image-files) still use the archived PDF |
 
 ### Multiple users
 
@@ -137,7 +137,7 @@ workflows that remove the input tag afterwards.
 | Conflicting model tags | removed | never applied | error tag added |
 | AI OCR: server unusable (can't connect, bad key, unknown `AI_OCR_MODEL`) | kept, retried | removed | none; AI documents are held, other documents carry on, and every run retries ([AI OCR](#ai-ocr-vision-llm)) |
 | AI OCR: one [routed model](#a-model-per-ai-tag) unknown to the server or text-only | kept, retried | removed | none; only that tag's documents are held, every run retries one ([Failures](#failures)) |
-| Unsupported file type (paperless records it as something other than a PDF/image, with no archived PDF) | removed | never applied | none |
+| Unsupported file type (not a PDF or an [image the worker reads](#image-files), with no archived PDF to use instead) | removed | never applied | none |
 | Download isn't the document (e.g. a proxy or login page) | kept, retried | never applied | none; logged as an error |
 | OCR engine can't load (model download failed) | kept, retried | never applied | none; the run stops and the next run retries |
 | Final update rejected (e.g. 400 on a huge PDF) | kept, retried | removed | none; the OCR text is cached so the retry doesn't OCR again |
@@ -393,10 +393,15 @@ Images are converted to the 3-channel colour format PaddleOCR expects, so
 grayscale and black-and-white scans, CMYK JPEGs, 16-bit TIFFs and
 transparent PNGs all work (transparency is flattened onto white). The EXIF
 orientation of phone photos is applied before OCR. Every page of a
-multi-page TIFF is OCR'd; for animated WebP/PNG/GIF only the first frame is.
+multi-page TIFF is OCR'd; for animated WebP/PNG/GIF/AVIF only the first frame is.
 By default paperless hands the worker its archived PDF of an image, so
 these rules apply with `PAPERLESS_DOWNLOAD_ORIGINAL=true` or when paperless
-kept no archive version. Images over about 179 megapixels can't be opened
+kept no archive version.
+
+The worker reads JPEG, PNG, TIFF, BMP, WebP, GIF and AVIF itself. For any other
+image, such as HEIC, it uses the archived PDF even with
+`PAPERLESS_DOWNLOAD_ORIGINAL=true`; without one the document is skipped as
+unsupported. Images over about 179 megapixels can't be opened
 at all; see [Known limitations](#images-over-about-179-megapixels).
 
 ### Languages and models

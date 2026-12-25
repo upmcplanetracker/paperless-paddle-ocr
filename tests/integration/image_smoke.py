@@ -13,6 +13,7 @@ import io  # noqa: E402
 
 import pypdfium2 as pdfium  # noqa: E402
 import pypdfium2.raw as pdfium_c  # noqa: E402
+from PIL import Image  # noqa: E402
 
 from worker import configuration, imaging, paddle_engine, recognition  # noqa: E402
 from worker.ocr_process import OCR_PROCESS  # noqa: E402
@@ -54,6 +55,14 @@ japanese = (
 [(_, drawn)] = imaging.iter_pdf_page_images(japanese, 72)
 assert not isinstance(drawn, Exception), drawn
 assert drawn.convert("L").getextrema()[0] < 128, "no fallback font for Japanese"
+
+# Every image type the worker accepts must be built into this Pillow.
+for name in ("JPEG", "PNG", "TIFF", "BMP", "WEBP", "GIF", "AVIF"):
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 48), "white").save(buf, name)
+    mime = imaging.sniff_mime_type(buf.getvalue())
+    with imaging.open_image(buf.getvalue(), mime) as picture:
+        picture.load()
 
 found = recognition.extract_text(data, "application/pdf")
 print(repr(found))

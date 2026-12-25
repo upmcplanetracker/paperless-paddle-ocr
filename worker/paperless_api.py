@@ -339,7 +339,7 @@ def fetch_document_file_info(doc_id: int) -> tuple[str, bool]:
     return mime_type, bool(data.get("archived_file_name"))
 
 
-def _check_download_size(doc_id: int, resp: requests.Response) -> None:
+def _check_download_size(doc_id: int, resp: requests.Response, original: bool) -> None:
     """Raise UnexpectedResponseError if a download is shorter than the stored file.
 
     With a Content-Length or chunked encoding, urllib3 already fails a body
@@ -358,7 +358,7 @@ def _check_download_size(doc_id: int, resp: requests.Response) -> None:
     except requests.RequestException as exc:
         logger.warning("[DOC:%s] Couldn't check that the download is complete: %s", doc_id, exc)
         return
-    archived = bool(meta.get("has_archive_version")) and not Config.PAPERLESS_DOWNLOAD_ORIGINAL
+    archived = bool(meta.get("has_archive_version")) and not original
     expected = meta.get("archive_size" if archived else "original_size")
     if _is_id(expected) and expected != len(resp.content):
         raise UnexpectedResponseError(

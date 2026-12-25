@@ -8,7 +8,7 @@
 
 requests>=2.32,<3
 numpy>=1.26
-Pillow>=10.4
+Pillow>=11.3  # the first with AVIF built in
 
 # PDF rendering and embedded text: self-contained wheel, no poppler / system
 # binaries needed. Permissively licensed, unlike PyMuPDF (AGPL-3.0), and

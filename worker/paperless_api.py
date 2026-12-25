@@ -6,6 +6,7 @@ import re
 import time
 from collections.abc import Mapping
 from typing import NoReturn
+from urllib.parse import urlsplit
 
 import requests
 
@@ -39,12 +40,13 @@ class TimeoutSession(requests.Session):
         After a 301/302/303 requests drops the body, and mostly switches to
         GET. paperless answers that empty request with 200, so the update
         looked saved and the cached OCR text was deleted. 307/308 keep the
-        method and the body and are still followed.
+        method and the body and are still followed, but only on the same
+        host: the body is a document's text, and requests drops the token on
+        the way to another host, so that write could only fail there.
         """
-        if prepared_request.method not in ("GET", "HEAD", "OPTIONS") and response.status_code in (
-            301,
-            302,
-            303,
+        left_host = urlsplit(prepared_request.url).hostname != urlsplit(response.url).hostname
+        if prepared_request.method not in ("GET", "HEAD", "OPTIONS") and (
+            response.status_code in (301, 302, 303) or left_host
         ):
             raise UnexpectedResponseError(
                 f"{prepared_request.method} {response.url} was redirected (HTTP {response.status_code} -> "

@@ -102,3 +102,29 @@ def test_document_text_does_not_follow_a_redirect_to_another_host():
             server.shutdown()
             server.server_close()
     assert received == ["paperless"]
+
+
+def test_a_title_cannot_break_out_of_its_log_line():
+    formatter = runtime.OffsetFormatter("%(levelname)s - %(message)s")
+    title = "Invoice\x1b[2J\x1b]0;x\x07\r\n2026-01-01 - ERROR - forged\u2028\u202egpj\x9b31m\ud83d"
+    line = formatter.format(
+        logging.LogRecord("x", logging.INFO, "f", 1, "[DOC:%s] %s: skipped", (7, title), None)
+    )
+    assert line.isprintable()
+    assert line.startswith("INFO - [DOC:7] Invoice") and line.endswith(": skipped")
+
+
+def test_tracebacks_keep_their_lines_but_not_terminal_codes():
+    try:
+        raise ValueError("bad\x1b[2J")
+    except ValueError:
+        record = logging.LogRecord("x", logging.ERROR, "f", 1, "failed", (), sys.exc_info())
+    text = runtime.OffsetFormatter("%(message)s").format(record)
+    assert text.count("\n") >= 3 and "\x1b" not in text
+
+
+@pytest.mark.parametrize(
+    "text", ["Rechnung für Müller", "請求書", "👩\u200d🚀", "می\u200cخواهم", "", " a  b "]
+)
+def test_ordinary_text_is_logged_as_it_is(text):
+    assert runtime.printable(text) == text

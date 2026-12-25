@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 
@@ -35,6 +36,31 @@ def redact(text: str, secrets: Iterable[str]) -> str:
     return _URL_LOGIN.sub(r"\1[redacted]@", text)
 
 
+# Invisible characters that spell words in some scripts and join emoji.
+_JOINERS = "\u200c\u200d"
+
+
+def printable(text: str, keep: str = "") -> str:
+    """``text`` as harmless text on one line; characters in ``keep`` stay.
+
+    Paperless can take a document's title from the subject of an e-mail, so
+    anyone may have written it. A line break in one could fake a log line, and
+    a terminal escape clear or rewrite the screen of whoever reads the log.
+    """
+    if text.isprintable():
+        return text
+    out = []
+    for char in text:
+        kind = unicodedata.category(char)
+        if char in keep or char in _JOINERS:
+            out.append(char)
+        elif kind in ("Cc", "Zl", "Zp", "Cs"):  # control, line and paragraph separators, half a character
+            out.append(" ")
+        elif kind != "Cf":  # direction marks and other invisible formatting
+            out.append(char)
+    return "".join(out)
+
+
 class OffsetFormatter(logging.Formatter):
     """Log timestamps in local time (``TZ``) with the UTC offset, e.g.
     ``2026-12-14 06:57:01,123 -0500``, so a line is unambiguous next to
@@ -42,14 +68,21 @@ class OffsetFormatter(logging.Formatter):
 
     Tokens, API keys and logins in URLs are masked, tracebacks included:
     requests puts the full URL into its errors, and an LLM gateway may quote
-    the key it rejected."""
+    the key it rejected.
+
+    A message takes one line whatever is in it (see ``printable``); only a
+    traceback has more."""
 
     def __init__(self, fmt: str, secrets: Iterable[str] = ()) -> None:
         super().__init__(fmt)
         self._secrets = tuple(secrets)
 
     def format(self, record: logging.LogRecord) -> str:
-        return redact(super().format(record), self._secrets)
+        return printable(redact(super().format(record), self._secrets), keep="\n")
+
+    def formatMessage(self, record: logging.LogRecord) -> str:  # noqa: N802
+        record.message = printable(record.message)
+        return super().formatMessage(record)
 
     def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:  # noqa: N802
         ct = self.converter(record.created)

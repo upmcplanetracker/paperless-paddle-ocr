@@ -1,11 +1,11 @@
 # Changes from the original repo
 
-**Last compared: 2026-12-24**
+**Last compared: 2026-12-25**
 
 | | Original | This fork |
 |---|---|---|
 | Repo | [silentprior/paperless-paddle-ocr](https://github.com/silentprior/paperless-paddle-ocr) | [upmcplanetracker/paperless-paddle-ocr](https://github.com/upmcplanetracker/paperless-paddle-ocr) |
-| Version compared | v1.1.0 ([`4f15924`](https://github.com/silentprior/paperless-paddle-ocr/commit/4f15924eac9344c1607636a1d1724368d9cdaed6), 2026-10-01), its latest `main` | v1.9.1 |
+| Version compared | v1.1.0 ([`4f15924`](https://github.com/silentprior/paperless-paddle-ocr/commit/4f15924eac9344c1607636a1d1724368d9cdaed6), 2026-10-01), its latest `main` | v1.9.2 |
 | License | MIT (the name in its copyright line was never filled in) | MIT |
 
 The fork starts at that same v1.1.0 commit, so it contains everything in the original's `main`. This page covers what a user would notice; the full history is in [CHANGELOG.md](../CHANGELOG.md).
@@ -47,6 +47,7 @@ The fork starts at that same v1.1.0 commit, so it contains everything in the ori
 - PaddleOCR runs in its own process, so a hang or crash costs one page, not the worker.
 - The Compose file drops all capabilities and doesn't publish the health port.
 - Tokens, API keys and logins in URLs are masked in the logs.
+- A document title with line breaks or terminal codes can't fake log lines or change the terminal.
 - Tests also run against a real paperless-ngx, and images are scanned with Trivy before publishing.
 
 ## Switching from the original

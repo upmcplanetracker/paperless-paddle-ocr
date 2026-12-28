@@ -35,16 +35,17 @@ def to_bgr_array(image: Image.Image) -> np.ndarray:
     OpenCV-style BGR, and its preprocessing indexes ``shape[2]``. A
     grayscale or 1-bit scan (a 2-D array), a CMYK JPEG or an RGBA PNG would
     otherwise fail or be misread. Transparent areas are flattened onto
-    white, since text is normally dark on a light page; 16-bit and float
-    images are scaled to 8-bit.
+    white, since text is normally dark on a light page; that includes a PNG
+    whose transparency is one of its colors. 16-bit and float images are
+    scaled to 8-bit; float ones mostly run from 0 to 1, which would be black.
     """
     if image.mode in _HIGH_BIT_DEPTH_MODES:
-        arr = np.asarray(image, dtype=np.float64)
+        arr = np.nan_to_num(np.asarray(image, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
         peak = float(arr.max()) if arr.size else 0.0
-        if peak > 255:
+        if peak > 255 or (image.mode == "F" and peak > 0):
             arr = arr * (255.0 / peak)
-        image = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "L")
-    if image.mode in ("RGBA", "LA", "PA") or (image.mode == "P" and "transparency" in image.info):
+        image = Image.fromarray(np.clip(np.rint(arr), 0, 255).astype(np.uint8), "L")
+    if image.has_transparency_data:
         rgba = image.convert("RGBA")
         flat = Image.new("RGB", rgba.size, (255, 255, 255))
         flat.paste(rgba, mask=rgba.getchannel("A"))

@@ -40,7 +40,13 @@ def _env_of(pid):
 
 def test_reads_pages_and_keeps_one_process(child):
     engine = OcrEngine()
-    assert engine.predict(page()) == [{"rec_texts": ["page text"], "rec_scores": [0.9]}]
+    assert engine.predict(page()) == [
+        {
+            "rec_texts": ["page text"],
+            "rec_scores": [0.9],
+            "rec_polys": [[[10.0, 10.0], [90.0, 10.0], [90.0, 30.0], [10.0, 30.0]]],
+        }
+    ]
     pid = child._proc.pid
     engine.predict(page())
     assert child._proc.pid == pid != os.getpid()

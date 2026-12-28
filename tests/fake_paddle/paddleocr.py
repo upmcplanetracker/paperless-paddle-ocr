@@ -9,6 +9,8 @@ import os
 import signal
 import time
 
+import numpy as np
+
 RAISES, HANGS, KILLED, NOISY_EXIT = 301, 302, 303, 304
 
 
@@ -27,4 +29,5 @@ class PaddleOCR:
             os.kill(os.getpid(), signal.SIGKILL)
         if height == NOISY_EXIT:
             os._exit(3)
-        return [{"rec_texts": ["page text"], "rec_scores": [0.9]}]
+        corners = np.array([[10, 10], [90, 10], [90, 30], [10, 30]], dtype=np.int16)
+        return [{"rec_texts": ["page text"], "rec_scores": [0.9], "rec_polys": [corners]}]

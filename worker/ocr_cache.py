@@ -55,6 +55,8 @@ def _render_signature(ai: bool) -> str:
         changed.append("no-orientation")
     if not Config.OCR_DOC_UNWARPING:
         changed.append("no-unwarping")
+    if not Config.OCR_JOIN_ROWS:
+        changed.append("no-rows")
     return "|".join(changed)
 
 

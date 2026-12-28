@@ -7,6 +7,11 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-28
+
+### Added
+- **Table rows stay on one line.** PaddleOCR reports each cell separately, and every one got a line of its own. Now `Total` and its amount are on the same line, also on slightly crooked scans. `OCR_JOIN_ROWS=false` brings back the old layout, which suits pages set in several columns better. Existing documents only change if you OCR them again.
+
 ## [1.10.2] - 2026-12-28
 
 ### Fixed
@@ -538,7 +543,8 @@ Fork of silentprior/paperless-paddle-ocr v1.1.0, published to
 - Replaced the deprecated `PaddleOCR.ocr()` call with `PaddleOCR.predict()`.
 - Replaced `pdf2image`/poppler-based PDF rendering with PyMuPDF.
 
-[Unreleased]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.10.2...HEAD
+[Unreleased]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.11.0...HEAD
+[1.11.0]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.10.2...v1.11.0
 [1.10.2]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.10.1...v1.10.2
 [1.3.0 to 1.10.1]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.2.0...v1.10.1
 [1.2.0]: https://github.com/upmcplanetracker/paperless-paddle-ocr/releases/tag/v1.2.0

@@ -12,6 +12,8 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ### Added
 - **Table rows stay on one line.** PaddleOCR reports each cell separately, and every one got a line of its own. Now `Total` and its amount are on the same line, also on slightly crooked scans. `OCR_JOIN_ROWS=false` brings back the old layout, which suits pages set in several columns better. Existing documents only change if you OCR them again.
 
+## [1.10.2] - 2026-12-28
+
 ### Fixed
 - **PNG images with a transparent color came out black.** Transparency was put on white only when it had its own channel. Image optimizers often store a transparent page as one clear color instead, usually black: black text on it was unreadable, and the document was marked done without text.
 - **TIFF images with values from 0 to 1** (floating point, from imaging software) came out black, with the same result.
@@ -542,7 +544,8 @@ Fork of silentprior/paperless-paddle-ocr v1.1.0, published to
 - Replaced `pdf2image`/poppler-based PDF rendering with PyMuPDF.
 
 [Unreleased]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.11.0...HEAD
-[1.11.0]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.10.1...v1.11.0
+[1.11.0]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.10.2...v1.11.0
+[1.10.2]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.10.1...v1.10.2
 [1.3.0 to 1.10.1]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.2.0...v1.10.1
 [1.2.0]: https://github.com/upmcplanetracker/paperless-paddle-ocr/releases/tag/v1.2.0
 [1.1.0]: https://github.com/silentprior/paperless-paddle-ocr/releases/tag/v1.1.0

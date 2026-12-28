@@ -6,7 +6,7 @@
 requests>=2.32,<3
 numpy>=1.26,<2.4
 Pillow>=11.3
-pypdfium2>=5.15.2,<6
+pypdfium2>=5.16.0,<6
 
 pytest>=9.2.0
 pytest-mock>=3.17.0

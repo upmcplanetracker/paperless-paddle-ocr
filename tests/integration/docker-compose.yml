@@ -6,7 +6,7 @@
 # the API fails the "Integration" job of its pull request first.
 services:
   broker:
-    image: docker.io/valkey/valkey:8-alpine
+    image: docker.io/valkey/valkey:9-alpine
   paperless:
     image: ghcr.io/paperless-ngx/paperless-ngx:3.6.3
     depends_on: [broker]

@@ -6,6 +6,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+import requests
 
 import vision_llm
 from worker import paperless_api, runtime, startup, vision
@@ -102,6 +103,29 @@ def test_document_text_does_not_follow_a_redirect_to_another_host():
             server.shutdown()
             server.server_close()
     assert received == ["paperless"]
+
+
+@pytest.mark.parametrize(
+    ("location", "allowed"),
+    [
+        ("https://paperless.lan/new/", True),
+        ("http://paperless.lan/new/", False),  # no longer encrypted
+        ("https://paperless.lan:8443/new/", False),  # something else on that machine
+        ("https://elsewhere.lan/new/", False),
+    ],
+)
+def test_document_text_only_follows_a_redirect_that_keeps_the_token(location, allowed):
+    session = paperless_api.TimeoutSession(5)
+    answer = requests.Response()
+    answer.status_code, answer.url = 308, "https://paperless.lan/api/documents/1/"
+    answer.headers["Location"] = location
+    request = requests.Request("PATCH", location, json={"content": "text"}).prepare()
+    if allowed:
+        session.rebuild_method(request, answer)
+        assert request.method == "PATCH"
+    else:
+        with pytest.raises(UnexpectedResponseError, match="redirected"):
+            session.rebuild_method(request, answer)
 
 
 def test_a_title_cannot_break_out_of_its_log_line():

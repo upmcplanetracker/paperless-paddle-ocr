@@ -35,6 +35,33 @@ def test_transparency_is_flattened_onto_white():
     assert arr[0, 0].tolist() == [255, 255, 255]
 
 
+@pytest.mark.parametrize(
+    ("mode", "clear", "ink"), [("L", 0, 1), ("RGB", (0, 0, 0), (0, 0, 1)), ("1", 0, 1), ("P", 0, 1)]
+)
+def test_a_transparent_color_is_flattened_onto_white(mode, clear, ink):
+    """PNG optimizers store black text on a transparent page as two near-black colors, one of them clear."""
+    image = Image.new(mode, (4, 1), clear)
+    image.putpixel((1, 0), ink)
+    if mode == "P":
+        image.putpalette([0, 0, 0, 0, 0, 1])
+    data = io.BytesIO()
+    image.save(data, "PNG", transparency=clear)
+    with imaging.open_image(data.getvalue(), "image/png") as opened:
+        (_page, frame), *_ = imaging.iter_image_frames(opened, "image/png")
+        arr = imaging.to_bgr_array(frame)
+    assert arr[0, 0].tolist() == [255, 255, 255]
+    if mode != "1":  # its ink is white
+        assert arr[0, 1].max() <= 1
+
+
+@pytest.mark.parametrize("peak", [1.0, 0.4, 200.0, 65535.0])
+def test_float_images_are_scaled_whatever_their_range(peak):
+    """A TIFF with values from 0 to 1 came out black, and the document counted as blank."""
+    values = np.array([[0.0, peak, np.nan, np.inf]], dtype=np.float32)
+    arr = imaging.to_bgr_array(Image.fromarray(values))
+    assert [int(v) for v in arr[0, :, 0]] == [0, 255, 0, 0]
+
+
 def test_16_bit_grayscale_is_scaled_not_clipped():
     image = Image.fromarray(np.array([[0, 65535]], dtype=np.uint16))
     arr = imaging.to_bgr_array(image)

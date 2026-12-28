@@ -390,7 +390,7 @@ run stops and every document stays queued.
 ### Image files
 
 Images are converted to the 3-channel colour format PaddleOCR expects, so
-grayscale and black-and-white scans, CMYK JPEGs, 16-bit TIFFs and
+grayscale and black-and-white scans, CMYK JPEGs, 16-bit and floating-point TIFFs and
 transparent PNGs all work (transparency is flattened onto white). The EXIF
 orientation of phone photos is applied before OCR. Every page of a
 multi-page TIFF is OCR'd; for animated WebP/PNG/GIF/AVIF only the first frame is.

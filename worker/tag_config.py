@@ -5,7 +5,6 @@ from __future__ import annotations
 from worker.configuration import Config
 
 
-# PIL modes holding more than 8 bits per channel; scaled down to 8-bit "L".
 def ai_enabled() -> bool:
     """AI OCR is on when AI_OCR_PROVIDER is set."""
     return bool(Config.AI_OCR_PROVIDER)

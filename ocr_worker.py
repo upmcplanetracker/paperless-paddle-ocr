@@ -193,6 +193,9 @@ OCR_DOC_UNWARPING   Straighten curved/warped pages (e.g. phone photos of
                      books) before OCR with the UVDoc model ("true"/"false",
                      default: true). Adds noticeable time per page and can
                      slightly degrade flat scans and digital PDFs.
+OCR_JOIN_ROWS       Keep text that stands side by side, such as a table row, on one line
+                     ("true"/"false", default: true). "false" puts every piece of
+                     text on its own line
 OCR_PROGRESS_PERCENT
                     Log an INFO progress line (pages done, elapsed, ETA)
                      each time a multi-page PDF crosses this percentage
@@ -536,6 +539,7 @@ def main() -> None:
         Config.PAPERLESS_PARTIAL_TAG,
     )
     logger.info("DOC ORIENT / UNWARP    : %s / %s", Config.OCR_DOC_ORIENTATION, Config.OCR_DOC_UNWARPING)
+    logger.info("OCR_JOIN_ROWS          : %s", Config.OCR_JOIN_ROWS)
     logger.info("OCR_PROGRESS_PERCENT   : %s", Config.OCR_PROGRESS_PERCENT or "(disabled)")
     logger.info("OCR_MAX_PAGE_PIXELS    : %s", Config.OCR_MAX_PAGE_PIXELS or "(no limit)")
     logger.info("DOWNLOAD ORIGINAL      : %s", Config.PAPERLESS_DOWNLOAD_ORIGINAL)

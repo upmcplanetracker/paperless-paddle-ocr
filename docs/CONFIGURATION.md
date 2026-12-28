@@ -357,6 +357,7 @@ configuration docs.
 | `OCR_THREADS` | `4` | CPU threads PaddleOCR uses for inference (ONNX Runtime's thread count with the other engines) |
 | `OCR_DOC_ORIENTATION` | `true` | Classify and correct whole-page rotation (0/90/180/270°) before OCR using the `PP-LCNet_x1_0_doc_ori` model. Turn off if your pages are always upright to save a little time per page |
 | `OCR_DOC_UNWARPING` | `true` | Straighten curved/warped pages (phone photos of books, folded receipts) before OCR using the `UVDoc` model. Adds noticeable time per page and can slightly degrade flat scans and digital PDFs, so consider `false` for scanner/born-digital input |
+| `OCR_JOIN_ROWS` | `true` | Put text that stands side by side, such as a table row, on one line. See [Table rows](#table-rows) |
 | `OCR_PROGRESS_PERCENT` | `25` | Log an INFO progress line each time a multi-page PDF crosses this percentage of its pages (25 → 25/50/75/100%), with pages done, elapsed time and a running-average ETA. `0` disables it. Single-page documents never log progress |
 | `OCR_CACHE_DIR` | `/app/.paddle_cache` | Where model weights are downloaded/cached, where extracted OCR text is cached (under `results/`) before a paperless update, and where per-page checkpoints of a running OCR are kept (`results/*.pages`; `*.partial` for documents with [unreadable pages](#pages-that-cant-be-read)). Also holds the crash-loop ledger (`recoveries.json`), the AI outage-note markers (`ai-outage-noted*`), full texts cut off by `PAPERLESS_MAX_CONTENT_BYTES` (`truncated/`) and compiled OpenVINO models (`openvino/`). Mount this as a volume so models survive restarts/rebuilds, OCR results survive a failed update and an interrupted OCR can resume — see [Troubleshooting](#troubleshooting). Must be writable by uid 1000 in the container; the worker checks at startup |
 | `OCR_RESULTS_CACHE_MAX_AGE_DAYS` | `30` | Cached OCR text and checkpoints under `results/` not used for this many days are deleted after a run, except those of documents still queued. Half-written files from an interrupted write are deleted at startup. Reusing a cached result (a retried update) resets its age. Cached files are readable only by the worker's user (0600). `0` keeps them forever |
@@ -403,6 +404,21 @@ image, such as HEIC, it uses the archived PDF even with
 `PAPERLESS_DOWNLOAD_ORIGINAL=true`; without one the document is skipped as
 unsupported. Images over about 179 megapixels can't be opened
 at all; see [Known limitations](#images-over-about-179-megapixels).
+
+### Table rows
+
+PaddleOCR reports a table row, or "Total" with an amount at the other margin, as
+separate pieces of text. With `OCR_JOIN_ROWS=true` (default) the pieces of one row
+become one line, left to right, or right to left for scripts such as Arabic:
+
+| `true` | `false` |
+|---|---|
+| `Desk lamp, black 2 39.98`<br>`Total 39.98` | `Desk lamp, black`<br>`2`<br>`39.98`<br>`Total`<br>`39.98` |
+
+It works on slightly crooked scans too. Text written downwards stays on lines of its
+own. In a page set in several columns, lines at the same height are joined as well;
+use `false` if you mostly OCR those. Documents already OCR'd keep their text until you
+OCR them again. The LLM decides about its own lines (see `AI_OCR_PROMPT`).
 
 ### Languages and models
 

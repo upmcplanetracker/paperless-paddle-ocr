@@ -85,6 +85,7 @@ Environment=OCR_THREADS=4
 Environment=OCR_DOC_ORIENTATION=true
 # Straighten warped pages (slow); false for flat scans.
 Environment=OCR_DOC_UNWARPING=true
+Environment=OCR_JOIN_ROWS=true
 Environment=OCR_PROGRESS_PERCENT=25
 Environment=OCR_MAX_PAGE_PIXELS=50000000
 Environment=OCR_RESULTS_CACHE_MAX_AGE_DAYS=30

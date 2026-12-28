@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PIL import Image, ImageDraw
 
-from worker import configuration, imaging
+from worker import configuration, imaging, text_rows
 from worker.configuration import Config
 from worker.ocr_process import OCR_PROCESS, OcrEngine, OCRProcessError
 from worker.runtime import HEARTBEAT, logger
@@ -345,10 +345,13 @@ def ocr_image(ocr: OcrEngine, image: Image.Image, timeout: float | None = None) 
     lines: list[str] = []
     scores: list[float] = []
     for result in results:
-        for text in result.get("rec_texts", []):
-            text = text.strip()
-            if text:
-                lines.append(text)
+        texts = [text.strip() for text in result.get("rec_texts", [])]
+        corners = result.get("rec_polys", [])
+        if Config.OCR_JOIN_ROWS and len(corners) == len(texts):
+            found = [(text, points) for text, points in zip(texts, corners, strict=True) if text]
+            lines += text_rows.join_rows([text for text, _ in found], [points for _, points in found])
+        else:
+            lines += filter(None, texts)
         scores.extend(result.get("rec_scores", []) or [])
 
     avg_conf = sum(scores) / len(scores) if scores else None

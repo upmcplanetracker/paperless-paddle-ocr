@@ -43,6 +43,7 @@ only imports from those above it in this table:
 | `imaging` | File type detection, PDF pages, choosing embedded text, image preparation |
 | `pdf_page` | Everything that calls PDFium: opening, rendering and inspecting pages |
 | `ocr_process`, `ocr_child` | The PaddleOCR process: the worker's side and the child's |
+| `text_rows` | Putting the pieces of text PaddleOCR finds back into rows |
 | `paddle_engine` | Model choice, building engines, reading one image |
 | `tag_config`, `accounts` | Which tags queue a document; users and their LLM's health |
 | `paperless_api` | Every call to paperless-ngx, including verified writes |

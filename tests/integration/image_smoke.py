@@ -19,13 +19,18 @@ from worker import configuration, imaging, paddle_engine, recognition  # noqa: E
 from worker.ocr_process import OCR_PROCESS  # noqa: E402
 
 doc = pdfium.PdfDocument.new()
-for text in ("Invoice 12345", "Second page"):
+# Text and its position, by page. The first page ends with a table row: two words far apart.
+for texts in (
+    (("Invoice 12345", 36, 72, 648), ("Subtotal", 18, 72, 500), ("4711", 18, 460, 500)),
+    (("Second page", 36, 72, 648),),
+):
     page = doc.new_page(612, 792)
-    obj = pdfium_c.FPDFPageObj_NewTextObj(doc, b"Helvetica", ctypes.c_float(36))
-    raw = ctypes.create_string_buffer(text.encode("utf-16-le") + b"\0\0")
-    assert pdfium_c.FPDFText_SetText(obj, ctypes.cast(raw, pdfium_c.FPDF_WIDESTRING))
-    pdfium_c.FPDFPageObj_Transform(obj, 1, 0, 0, 1, 72, 648)
-    pdfium_c.FPDFPage_InsertObject(page, obj)
+    for text, size, x, y in texts:
+        obj = pdfium_c.FPDFPageObj_NewTextObj(doc, b"Helvetica", ctypes.c_float(size))
+        raw = ctypes.create_string_buffer(text.encode("utf-16-le") + b"\0\0")
+        assert pdfium_c.FPDFText_SetText(obj, ctypes.cast(raw, pdfium_c.FPDF_WIDESTRING))
+        pdfium_c.FPDFPageObj_Transform(obj, 1, 0, 0, 1, x, y)
+        pdfium_c.FPDFPage_InsertObject(page, obj)
     page.gen_content()
 out = io.BytesIO()
 doc.save(out)
@@ -67,6 +72,7 @@ for name in ("JPEG", "PNG", "TIFF", "BMP", "WEBP", "GIF", "AVIF"):
 found = recognition.extract_text(data, "application/pdf")
 print(repr(found))
 assert "12345" in found and "Second" in found
+assert "Subtotal 4711" in found.splitlines(), "the table row is not on one line"
 
 # The engine must come back by itself after its process dies.
 OCR_PROCESS._proc.kill()

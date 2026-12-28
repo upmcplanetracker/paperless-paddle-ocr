@@ -26,16 +26,30 @@ def _v6_languages() -> list[str] | None:
 
 
 def _plain(results: Any) -> list[dict[str, list]]:
-    """The two fields the worker reads, as plain Python values."""
+    """The fields the worker reads, as plain Python values.
+
+    ``rec_polys`` (four corners for each text) is left out when it isn't as
+    expected; the texts are then used without their positions.
+    """
     return [
         {
             "rec_texts": [str(t) for t in result.get("rec_texts") or []],
             "rec_scores": [
                 float(s) for s in (result.get("rec_scores") if "rec_scores" in result else None) or []
             ],
+            "rec_polys": _corners(result),
         }
         for result in results
     ]
+
+
+def _corners(result: Any) -> list[list[list[float]]]:
+    """Each text's corners, clockwise from the top left; [] if any has another shape."""
+    polygons = result.get("rec_polys") if "rec_polys" in result else None
+    corners = [
+        [[float(x), float(y)] for x, y in polygon] for polygon in (polygons if polygons is not None else [])
+    ]
+    return corners if all(len(polygon) == 4 for polygon in corners) else []
 
 
 def serve(conn: Connection) -> None:

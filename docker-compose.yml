@@ -64,6 +64,7 @@ services:
       OCR_THREADS: "4"
       OCR_DOC_ORIENTATION: "true"  # fix whole-page rotation before OCR
       OCR_DOC_UNWARPING: "true"    # straighten warped pages (slow); "false" for flat scans
+      OCR_JOIN_ROWS: "true"        # table rows on one line; "false" = every cell on its own
       OCR_PROGRESS_PERCENT: "25"   # progress log every N% of a PDF; 0 disables
       OCR_MAX_PAGE_PIXELS: "50000000"       # downscale bigger pages; 0 disables
       OCR_RESULTS_CACHE_MAX_AGE_DAYS: "30"  # delete cached OCR text older than this

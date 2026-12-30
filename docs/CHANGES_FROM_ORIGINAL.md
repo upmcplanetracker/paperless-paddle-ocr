@@ -1,11 +1,11 @@
 # Changes from the original repo
 
-**Last compared: 2026-12-28**
+**Last compared: 2026-12-30**
 
 | | Original | This fork |
 |---|---|---|
 | Repo | [silentprior/paperless-paddle-ocr](https://github.com/silentprior/paperless-paddle-ocr) | [upmcplanetracker/paperless-paddle-ocr](https://github.com/upmcplanetracker/paperless-paddle-ocr) |
-| Version compared | v1.1.0 ([`4f15924`](https://github.com/silentprior/paperless-paddle-ocr/commit/4f15924eac9344c1607636a1d1724368d9cdaed6), 2026-10-01), its latest `main` | v1.11.0 |
+| Version compared | v1.1.0 ([`4f15924`](https://github.com/silentprior/paperless-paddle-ocr/commit/4f15924eac9344c1607636a1d1724368d9cdaed6), 2026-10-01), its latest `main` | v1.11.1 |
 | License | MIT (the name in its copyright line was never filled in) | MIT |
 
 The fork starts at that same v1.1.0 commit, so it contains everything in the original's `main`. This page covers what a user would notice; the full history is in [CHANGELOG.md](../CHANGELOG.md).

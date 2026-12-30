@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.11.1] - 2026-12-30
+
+### Fixed
+- **A comment after a token became part of it.** The settings templates had lines such as `# AI_OCR_API_KEY=   # hosted providers only`. Podman and `docker run --env-file` keep what follows the value, so after removing the first `#` the worker sent the comment along and was refused. In the templates, comments now have lines of their own, and a token with a space in it is reported at startup. Docker Compose drops such comments, so it wasn't affected.
+- Documentation: the heading of "Embedded PDF text" was missing, so links to it led nowhere.
+
 ## [1.11.0] - 2026-12-28
 
 ### Added
@@ -543,7 +549,8 @@ Fork of silentprior/paperless-paddle-ocr v1.1.0, published to
 - Replaced the deprecated `PaddleOCR.ocr()` call with `PaddleOCR.predict()`.
 - Replaced `pdf2image`/poppler-based PDF rendering with PyMuPDF.
 
-[Unreleased]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.11.0...HEAD
+[Unreleased]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.11.1...HEAD
+[1.11.1]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.11.0...v1.11.1
 [1.11.0]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.10.2...v1.11.0
 [1.10.2]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.10.1...v1.10.2
 [1.3.0 to 1.10.1]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.2.0...v1.10.1

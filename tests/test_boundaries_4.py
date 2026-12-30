@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import http.server
 import logging
+import re
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -474,6 +476,19 @@ def test_token_that_no_header_can_carry_is_a_config_error(monkeypatch, name, val
     monkeypatch.setattr(CONFIG, name, value)
     errors = [e for e in startup.validate_runtime_config() if name in e]
     assert len(errors) == 1 and value not in errors[0]
+
+
+def test_comment_after_a_token_is_a_config_error(monkeypatch):
+    # Podman and `docker run --env-file` hand the whole rest of the line to the worker
+    monkeypatch.setattr(CONFIG, "PAPERLESS_WEBHOOK_TOKEN", "s3cret          # required in webhook mode")
+    errors = [e for e in startup.validate_runtime_config() if "PAPERLESS_WEBHOOK_TOKEN" in e]
+    assert len(errors) == 1 and "contains a space" in errors[0] and "s3cret" not in errors[0]
+
+
+@pytest.mark.parametrize("template", [".env.example", "podman/paperless-paddle-ocr.env.example"])
+def test_env_templates_have_no_comment_after_a_value(template):
+    lines = (Path(__file__).parent.parent / template).read_text(encoding="utf-8").splitlines()
+    assert [line for line in lines if re.match(r"#? ?[A-Z][A-Z0-9_]+=.*\s#", line)] == []
 
 
 def test_bad_user_tokens_are_named(monkeypatch):

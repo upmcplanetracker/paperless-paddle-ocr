@@ -94,9 +94,14 @@ def secret_problem(name: str, value: str | None) -> str | None:
 
     A "smart" quote or an ellipsis copied along with a token raised
     UnicodeEncodeError on every request; for an LLM key that error-tagged
-    every AI document.
+    every AI document. A space means that something follows the token: Podman
+    and ``docker run --env-file`` keep a comment on the same line.
     """
-    if not value or (value.isascii() and value.isprintable()):
+    if not value:
+        return None
+    if " " in value or "\t" in value:
+        return f"{name} contains a space. Only the token belongs there, and a comment on a line of its own."
+    if value.isascii() and value.isprintable():
         return None
     return f"{name} contains a character that can't be part of a token (copied with a quote or an ellipsis?)."
 

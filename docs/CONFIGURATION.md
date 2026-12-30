@@ -178,6 +178,7 @@ re-uploads the original or archive file, so:
 - **Reprocess** in paperless rebuilds `content` from the file and discards the
   worker's text.
 
+### Embedded PDF text
 
 Exported and "print to PDF" files already carry exact text, which OCR can only
 match or make worse. With `PAPERLESS_USE_EMBEDDED_TEXT=true` (default) each PDF

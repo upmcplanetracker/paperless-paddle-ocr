@@ -7,6 +7,11 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.12.1] - 2026-12-31
+
+### Fixed
+- The weekly issue "The original has changed" no longer comes back after you closed it, just because a bot committed something to the original.
+
 ## [1.12.0] - 2026-12-30
 
 ### Added
@@ -555,7 +560,8 @@ Fork of silentprior/paperless-paddle-ocr v1.1.0, published to
 - Replaced the deprecated `PaddleOCR.ocr()` call with `PaddleOCR.predict()`.
 - Replaced `pdf2image`/poppler-based PDF rendering with PyMuPDF.
 
-[Unreleased]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.12.0...HEAD
+[Unreleased]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.12.1...HEAD
+[1.12.1]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.12.0...v1.12.1
 [1.12.0]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.11.1...v1.12.0
 [1.11.1]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.11.0...v1.11.1
 [1.11.0]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.10.2...v1.11.0

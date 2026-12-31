@@ -29,6 +29,7 @@ services:
       PAPERLESS_ERROR_TAG: "ocr_failed"
       # PAPERLESS_MAX_CONTENT_BYTES: "2500000"  # cut text over paperless' 2.5 MB limit (full text kept)
       # PAPERLESS_TRUNCATED_TAG: "ocr_truncated"
+      # PAPERLESS_REVIEW_TAG: "ocr_review"     # documents PaddleOCR was unsure about (OCR_REVIEW_CONFIDENCE)
       PAPERLESS_PROCESSING_TAG: "paddle_processing"
       PAPERLESS_PROCESSED_TAG: "paddle_processed"
       PAPERLESS_USE_EMBEDDED_TEXT: "true"      # don't OCR born-digital PDF pages
@@ -78,6 +79,7 @@ services:
       # AI_OCR_MODEL: "qwen2.5vl:7b"
       # AI_OCR_TIMEOUT: "300"        # seconds per page; local CPU models are slow
       # AI_OCR_MAX_PAGES: "100"      # longer documents fail before any page is sent
+      # AI_OCR_MAX_PAGES_PER_DAY: "200"  # then AI documents wait until tomorrow
       # AI_OCR_NOTIFY_AFTER: "120"    # seconds down before one note is posted in paperless; 0 = never
       # AI_OCR_TAG_MODELS: "to_ocr_ai_fast=model-a,to_ocr_ai_hq=model-b"  # extra AI tags, one model each
       # AI_OCR_FALLBACK: "true"  # retry a page the LLM left empty with PaddleOCR

@@ -13,6 +13,7 @@ import vision_llm
 from worker import (
     accounts,
     imaging,
+    ledgers,
     ocr_cache,
     paddle_engine,
     paperless_api,
@@ -31,6 +32,7 @@ from worker.paperless_api import _TAG_ID_CACHE, SESSION, AITagConflictError, Doc
 from worker.runtime import (
     SHUTDOWN,
     AIBackendUnavailableError,
+    AIDailyLimitError,
     AIDocStats,
     AIModelUnavailableError,
     AIPageLimitError,
@@ -79,23 +81,27 @@ def release_claim_for_shutdown(doc_id: int, claimed: bool) -> None:
             ocr_cache._note_released_claim(doc_id)
 
 
-def release_claim_backend_unavailable(doc_id: int, claimed: bool) -> None:
+def release_claim_backend_unavailable(
+    doc_id: int, claimed: bool, reason: str = "AI backend unavailable"
+) -> None:
     """Hand a document back to the queue because the AI backend is unusable.
 
     Like release_claim_for_shutdown: only the processing tag is removed, no
     error tag and no recovery count, since the backend failing says nothing
     about the document. Pages already transcribed stay in the checkpoint.
+    The same goes for a daily limit that is reached (``reason``).
     """
     if not claimed:
         return
     try:
         paperless_api.update_document(doc_id, remove=[Config.PAPERLESS_PROCESSING_TAG])
-        logger.info("[DOC:%s] AI backend unavailable: released the document; it stays queued", doc_id)
+        logger.info("[DOC:%s] %s: released the document; it stays queued", doc_id, reason)
     except (requests.RequestException, DocumentGoneError) as exc:
         logger.warning(
-            "[DOC:%s] AI backend unavailable and the processing tag couldn't be released (%s); "
+            "[DOC:%s] %s and the processing tag couldn't be released (%s); "
             "it will be released on the next run without counting as an interruption",
             doc_id,
+            reason,
             exc,
         )
         if not isinstance(exc, DocumentGoneError):
@@ -654,6 +660,18 @@ def process_document(doc: dict) -> None:
             if claimed:
                 remove_processing_tag(doc_id, "OCR engine failure")
             raise
+        except AIDailyLimitError as exc:
+            # Pages already read are checkpointed; tomorrow goes on from there.
+            logger.info(
+                "[DOC:%s] %s; %d page(s) of it were sent in this run and the rest waits until tomorrow",
+                doc_id,
+                exc,
+                ai_stats.pages,
+            )
+            runtime.RUN_STATS.hold(doc_id)
+            runtime.RUN_STATS.add_ai(ai_stats)
+            release_claim_backend_unavailable(doc_id, claimed, "Daily AI page limit reached")
+            return
         except vision_llm.LLMUnavailableError as exc:
             # Not this document's fault, and the next AI document would fail
             # the same way: leave it queued; run_once holds the rest.
@@ -687,6 +705,8 @@ def process_document(doc: dict) -> None:
             )
             runtime.RUN_STATS.docs_failed += 1
             runtime.RUN_STATS.add_ai(ai_stats)
+            if not use_ai:  # after a failed AI pass, PaddleOCR's poor text is still there
+                ledgers.forget(doc_id)
             # A known, explained failure doesn't need a traceback.
             logger.error(
                 "[DOC:%s] OCR failed: %s",
@@ -720,6 +740,7 @@ def process_document(doc: dict) -> None:
             if ai_model and ai_model != Config.AI_OCR_MODEL:
                 accounts.ai_model_health(ai_model).mark_up()
             runtime.RUN_STATS.docs_ai += 1
+            ledgers.forget(doc_id)
             ai_stats.scan_seconds = time.monotonic() - ocr_started
             runtime.RUN_STATS.add_ai(ai_stats)
             logger.info("[DOC:%s] AI OCR: %s", doc_id, ai_stats.describe())
@@ -753,6 +774,16 @@ def process_document(doc: dict) -> None:
             "again to retry them",
             doc_id,
             ", ".join(map(str, unreadable)),
+        )
+
+    poor = ledgers.poor_page(doc_id)
+    if poor:
+        runtime.RUN_STATS.docs_poor += 1
+        logger.info(
+            "[DOC:%s] PaddleOCR was unsure about this document (page %d: confidence %.2f)%s",
+            doc_id,
+            *poor,
+            f"; add '{tag_config.ai_tag_name()}' to have the LLM read it" if tag_config.ai_enabled() else "",
         )
 
     # An empty result (blank page, unreadable photo) must not overwrite the
@@ -796,6 +827,7 @@ def process_document(doc: dict) -> None:
     # A later OCR whose text fits clears the mark from an earlier truncation.
     (add_tags if truncated else remove_tags).append(Config.PAPERLESS_TRUNCATED_TAG)
     (add_tags if unreadable else remove_tags).append(Config.PAPERLESS_PARTIAL_TAG)
+    (add_tags if poor else remove_tags).append(Config.PAPERLESS_REVIEW_TAG)
 
     if Config.PAPERLESS_DRY_RUN:
         logger.info(
@@ -904,6 +936,7 @@ def run_once() -> None:
     the remaining documents untouched, and ShutdownRequested propagates to main().
     """
     _TAG_ID_CACHE.clear()
+    ledgers.drop_old_entries()
     recover_stale_claims()
     docs = [d for d in paperless_api.fetch_candidate_documents() if d.get("id") not in _UNSUPPORTED]
     logger.info("Found %d document(s) to process", len(docs))
@@ -929,6 +962,14 @@ def run_once() -> None:
     for doc in docs:
         if SHUTDOWN.is_set():
             raise ShutdownRequested
+        if is_ai_doc(doc) and ledgers.ai_limit_reached():
+            logger.info(
+                "[DOC:%s] Held until tomorrow: AI_OCR_MAX_PAGES_PER_DAY=%d page(s) reached",
+                doc.get("id"),
+                Config.AI_OCR_MAX_PAGES_PER_DAY,
+            )
+            runtime.RUN_STATS.hold(doc["id"])
+            continue
         if hold_ai and is_ai_doc(doc):
             logger.info("[DOC:%s] Held: AI OCR backend is unreachable", doc.get("id"))
             runtime.RUN_STATS.hold(doc["id"])

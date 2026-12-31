@@ -1,0 +1,81 @@
+name: Upstream
+
+# Once a week: has the original changed since this fork was last compared with it? If so, an issue
+# says what is new. Commits by bots and merge commits don't count.
+#
+# After comparing, set COMPARED to the original's newest commit (the issue names it) together with
+# the date in docs/CHANGES_FROM_ORIGINAL.md.
+on:
+  schedule:
+    - cron: "59 6 * * 1" # Mondays
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  original:
+    name: Changes in the original
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: silentprior/paperless-paddle-ocr
+      COMPARED: 4f15924eac9344c1607636a1d1724368d9cdaed6
+      TITLE: The original has changed
+    steps:
+      - name: Compare
+        run: |
+          set -euo pipefail
+          web="https://github.com/$UPSTREAM"
+
+          # At most 250 commits, the oldest first: enough for a weekly look.
+          gh api "repos/$UPSTREAM/compare/$COMPARED...HEAD?per_page=250" > compare.json
+          jq '[ .commits[]
+                | select((.parents | length) < 2 and (.author.type // "") != "Bot"
+                         and ((.commit.author.name // "") | endswith("[bot]") | not)) ] | reverse' \
+            compare.json > commits.json
+          count=$(jq length commits.json)
+          if [ "$count" -eq 0 ]; then
+            echo "Nothing new in $UPSTREAM since ${COMPARED:0:7}."
+            exit 0
+          fi
+          newest=$(gh api "repos/$UPSTREAM/commits/HEAD" --jq .sha)
+          marker="<!-- newest: $newest -->"
+
+          # The latest issue of this workflow, open or closed. Closing one means "seen", so the same
+          # commits never open another.
+          gh api "repos/$GITHUB_REPOSITORY/issues?state=all&creator=github-actions%5Bbot%5D&per_page=100" > issues.json
+          last=$(jq -c --arg t "$TITLE" '[ .[] | select(.title == $t and .pull_request == null) ][0] // empty' issues.json)
+          if [ -n "$last" ] && [[ $(jq -r '.body // ""' <<<"$last") == *"$marker"* ]]; then
+            echo "$count new commits, already reported in issue #$(jq -r .number <<<"$last")."
+            exit 0
+          fi
+
+          release=$(gh api "repos/$UPSTREAM/releases/latest" --jq '"[\(.tag_name)](\(.html_url)) of \(.published_at[:10])"' 2>/dev/null) || release=none
+          {
+            echo "**$count new commit(s)** in [$UPSTREAM]($web) since the last comparison:"
+            echo "[what changed]($web/compare/${COMPARED:0:12}...${newest:0:12}). Newest release: $release."
+            echo
+            # In code marks, so that an @name or #number in a subject means nothing here.
+            jq -r --arg web "$web" '.[:40][] | (.commit.message | split("\n")[0] | gsub("`"; "") | .[:120]) as $subject
+              | "- [\(.sha[:7])](\($web)/commit/\(.sha)) \(.commit.author.date[:10]) `\($subject)`"' commits.json
+            [ "$count" -le 40 ] || echo "- … and $((count - 40)) more"
+            echo
+            echo "Look for fixes and features worth having here. Then set \`COMPARED\` in \`.github/workflows/upstream.yml\` to \`$newest\`, update the comparison in \`docs/CHANGES_FROM_ORIGINAL.md\`, and close this issue."
+            echo
+            echo "$marker"
+          } > body.md
+          cat body.md >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -n "$last" ] && [ "$(jq -r .state <<<"$last")" = open ]; then
+            number=$(jq -r .number <<<"$last")
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$number" -F body=@body.md --silent
+            gh api "repos/$GITHUB_REPOSITORY/issues/$number/comments" -f body="More has changed; the list above is up to date." --silent
+            echo "Updated issue #$number."
+          else
+            # Assigned to the owner, because GitHub mails that.
+            gh api "repos/$GITHUB_REPOSITORY/issues" -f title="$TITLE" -F body=@body.md \
+              -f "assignees[]=$GITHUB_REPOSITORY_OWNER" --jq '"Opened " + .html_url'
+          fi

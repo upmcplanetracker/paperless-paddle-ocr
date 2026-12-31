@@ -5,10 +5,12 @@
 | | Original | This fork |
 |---|---|---|
 | Repo | [silentprior/paperless-paddle-ocr](https://github.com/silentprior/paperless-paddle-ocr) | [upmcplanetracker/paperless-paddle-ocr](https://github.com/upmcplanetracker/paperless-paddle-ocr) |
-| Version compared | v1.1.0 ([`4f15924`](https://github.com/silentprior/paperless-paddle-ocr/commit/4f15924eac9344c1607636a1d1724368d9cdaed6), 2026-10-01), its latest `main` | v1.11.1 |
+| Version compared | v1.1.0 ([`4f15924`](https://github.com/silentprior/paperless-paddle-ocr/commit/4f15924eac9344c1607636a1d1724368d9cdaed6), 2026-10-01), its latest `main` | v1.12.0 |
 | License | MIT (the name in its copyright line was never filled in) | MIT |
 
 The fork starts at that same v1.1.0 commit, so it contains everything in the original's `main`. This page covers what a user would notice; the full history is in [CHANGELOG.md](../CHANGELOG.md).
+
+Every Monday, [a workflow](../.github/workflows/upstream.yml) opens an issue here if the original has changed since. After comparing, update this page and `COMPARED` in that file.
 
 ## At a glance
 
@@ -29,7 +31,8 @@ The fork starts at that same v1.1.0 commit, so it contains everything in the ori
 
 ## Added
 
-- **AI OCR** through Ollama, LiteLLM, OpenAI, OpenRouter, Anthropic, Gemini and others, for handwriting and poor scans. Off by default. When on, page images go to the server you configure. [Details](CONFIGURATION.md#ai-ocr-vision-llm)
+- **AI OCR** through Ollama, LiteLLM, OpenAI, OpenRouter, Anthropic, Gemini and others, for handwriting and poor scans. Off by default. When on, page images go to the server you configure. A daily page limit keeps paid providers in check. [Details](CONFIGURATION.md#ai-ocr-vision-llm)
+- **Poorly read documents** are listed and can be tagged, so you know which ones to check. [Details](CONFIGURATION.md#poorly-read-documents)
 - **Table rows on one line.** The original puts every cell on a line of its own. [Details](CONFIGURATION.md#table-rows)
 - **Models per document**: `OCR_TAG_MODELS` for PaddleOCR, `AI_OCR_TAG_MODELS` for the LLM. [Details](CONFIGURATION.md#choosing-a-model-per-document)
 - **Webhook trigger**, so tagging a document can start OCR at once. [Details](CONFIGURATION.md#webhook-trigger)

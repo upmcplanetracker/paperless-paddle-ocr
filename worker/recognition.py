@@ -11,13 +11,14 @@ import numpy as np
 from PIL import Image
 
 import vision_llm
-from worker import accounts, imaging, paddle_engine, runtime, tag_config, vision, worker_status
+from worker import accounts, imaging, ledgers, paddle_engine, runtime, tag_config, vision, worker_status
 from worker.configuration import Config
 from worker.ocr_cache import PageCheckpoint
 from worker.ocr_process import OcrEngine
 from worker.paddle_engine import ModelKwargs
 from worker.runtime import (
     SHUTDOWN,
+    AIDailyLimitError,
     AIDocStats,
     AIPageLimitError,
     ImageTooLargeError,
@@ -55,6 +56,7 @@ class AIPageRecognizer:
 
     def __call__(self, image: Image.Image) -> tuple[str, float | None]:
         self.page += 1
+        ledgers.spend_ai_page()
         # to_bgr_array flattens transparency, 16-bit and CMYK images; flip it back to RGB.
         rgb = Image.fromarray(np.ascontiguousarray(imaging.to_bgr_array(image)[:, :, ::-1]))
         started = time.monotonic()
@@ -124,6 +126,17 @@ class LowConfidenceRecognizer:
         text, conf = paddle_engine.ocr_image(self.engine, image)
         if conf is None or conf >= self.threshold or self._llm_off:
             return text, conf
+        if ledgers.ai_limit_reached():
+            self._llm_off = True
+            logger.info(
+                "[DOC:%s] Page %d: confidence %.2f, but AI_OCR_MAX_PAGES_PER_DAY=%d is reached; keeping "
+                "PaddleOCR's text",
+                self.doc_id,
+                self.page,
+                conf,
+                Config.AI_OCR_MAX_PAGES_PER_DAY,
+            )
+            return text, conf
         logger.info(
             "[DOC:%s] Page %d: PaddleOCR confidence %.2f is below AI_OCR_LOW_CONFIDENCE=%g; asking the LLM",
             self.doc_id,
@@ -133,6 +146,7 @@ class LowConfidenceRecognizer:
         )
         rgb = Image.fromarray(np.ascontiguousarray(imaging.to_bgr_array(image)[:, :, ::-1]))
         client = vision.get_ai_client()
+        ledgers.spend_ai_page()
         started = time.monotonic()
         try:
             llm_text, usage = vision._call_until_shutdown(lambda: client.transcribe_with_usage(rgb))
@@ -210,6 +224,7 @@ def _ocr_pages(
     on_page=None,
     recognize=None,
     check_backend: Callable[[Exception], None] | None = None,
+    on_confidence: Callable[[int, str, float | None], None] | None = None,
 ) -> list[str]:
     """OCR an iterable of (page_number, PIL.Image), closing each image after use.
 
@@ -223,6 +238,8 @@ def _ocr_pages(
 
     ``recognize(image) -> (text, avg_confidence)`` replaces PaddleOCR (``ocr``
     may then be None); the AI route passes the vision-LLM recognizer.
+    ``on_confidence(page, text, avg_confidence)`` is told how sure PaddleOCR
+    was of the text that is kept.
 
     A page that fails is tried once more, after ``check_backend(exc)`` had the
     chance to raise because the engine or the LLM, not the page, is broken.
@@ -244,7 +261,7 @@ def _ocr_pages(
     def read_twice(page_num: int, image: Image.Image) -> tuple[str, float | None]:
         try:
             return read(page_num, image)
-        except vision_llm.LLMUnavailableError:
+        except (vision_llm.LLMUnavailableError, AIDailyLimitError):
             raise
         except Exception as exc:  # noqa: BLE001 - any failure is worth one more try
             if check_backend is not None:
@@ -277,7 +294,7 @@ def _ocr_pages(
                 if isinstance(image, Exception):  # couldn't be rendered; a second try wouldn't differ
                     raise image
                 text, avg_conf = read_twice(page_num, image)
-            except (vision_llm.LLMUnavailableError, OCREngineUnavailableError):
+            except (vision_llm.LLMUnavailableError, OCREngineUnavailableError, AIDailyLimitError):
                 raise
             except Exception as exc:  # noqa: BLE001 - one bad page shouldn't fail the document
                 failed += 1
@@ -303,6 +320,8 @@ def _ocr_pages(
             parts[page_num - 1] = text
         else:
             parts.append(text)
+        if on_confidence is not None:
+            on_confidence(page_num, text, avg_conf)
         if on_page is not None:
             on_page(page_num, text)
         runtime.HEARTBEAT.beat()
@@ -405,10 +424,18 @@ def extract_text(
                 f"too: {engine_error}"
             ) from exc
 
+    def on_confidence(page: int, text: str, confidence: float | None) -> None:
+        if doc_id is not None and not ai:
+            ledgers.note_page(doc_id, page, text, confidence)
+
     def ocr_pages(pages, total_pages: int, done: list[str], on_page) -> list[str]:
+        if doc_id is not None and not ai and not done:
+            ledgers.forget(doc_id)  # read from the start, so judged afresh
         try:
-            return _ocr_pages(ocr, pages, total_pages, doc_id, done, on_page, recognize, check_backend)
-        except (vision_llm.LLMUnavailableError, OCREngineUnavailableError):
+            return _ocr_pages(
+                ocr, pages, total_pages, doc_id, done, on_page, recognize, check_backend, on_confidence
+            )
+        except (vision_llm.LLMUnavailableError, OCREngineUnavailableError, AIDailyLimitError):
             raise
         except Exception:
             # The document fails. Keep its good pages up to the first bad one,

@@ -67,13 +67,16 @@ def _no_ocr_process(monkeypatch):
 def _clear_ocr_results_cache():
     """Wipe the on-disk OCR results cache so tests don't leak cached text
     between each other (e.g. two tests using the same doc id/checksum)."""
-    from worker import configuration
+    from worker import configuration, ledgers
 
     def wipe():
         shutil.rmtree(configuration.OCR_RESULTS_CACHE_DIR, ignore_errors=True)
         # AI outage-note markers live next to results/ and outlast a process.
         for marker in configuration.Config.OCR_CACHE_DIR.glob("ai-outage-noted*"):
             marker.unlink(missing_ok=True)
+        for record in (ledgers._AI_PAGES, ledgers._POOR):
+            record.path.unlink(missing_ok=True)
+            record._loaded = None
 
     wipe()
     configuration.OCR_RESULTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)

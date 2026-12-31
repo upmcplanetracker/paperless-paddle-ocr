@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-30
+
+### Added
+- **A daily limit for AI pages.** `AI_OCR_MAX_PAGES_PER_DAY=200` sends at most 200 pages a day to the LLM. AI documents then wait, and go on at the next page the day after. Off by default. [Details](docs/CONFIGURATION.md#a-daily-page-limit)
+- **A list of poorly read documents.** If PaddleOCR was unsure about a page (confidence below `OCR_REVIEW_CONFIDENCE`, default `0.8`), `/status` lists the document and the log names it. With `PAPERLESS_REVIEW_TAG=ocr_review` it also gets a tag, so you can find it in paperless and add `to_ocr_ai`. The text and the other tags are as before. [Details](docs/CONFIGURATION.md#poorly-read-documents)
+
 ## [1.11.1] - 2026-12-30
 
 ### Fixed
@@ -549,7 +555,8 @@ Fork of silentprior/paperless-paddle-ocr v1.1.0, published to
 - Replaced the deprecated `PaddleOCR.ocr()` call with `PaddleOCR.predict()`.
 - Replaced `pdf2image`/poppler-based PDF rendering with PyMuPDF.
 
-[Unreleased]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.11.1...HEAD
+[Unreleased]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.12.0...HEAD
+[1.12.0]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.11.1...v1.12.0
 [1.11.1]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.11.0...v1.11.1
 [1.11.0]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.10.2...v1.11.0
 [1.10.2]: https://github.com/upmcplanetracker/paperless-paddle-ocr/compare/v1.10.1...v1.10.2

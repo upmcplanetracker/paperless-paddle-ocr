@@ -7,7 +7,7 @@ import threading
 import time
 from datetime import datetime
 
-from worker import accounts, runtime, tag_config
+from worker import accounts, ledgers, runtime, tag_config
 from worker.configuration import Config
 from worker.runtime import SHUTDOWN, RunStats, logger
 
@@ -64,6 +64,7 @@ class WorkerStatus:
                 "held": stats.docs_held,
                 "retry": stats.docs_retry,
                 "partial": stats.docs_partial,
+                "low_confidence": stats.docs_poor,
                 "already_done": len(stats.already_done),
                 "already_done_ids": sorted(stats.already_done)[:MAX_IDS],
                 "view_only": len(view_only),
@@ -148,7 +149,11 @@ class WorkerStatus:
             "models_down": sorted(
                 {model for (_user, model), h in list(accounts._MODEL_HEALTH.items()) if h.down}
             ),
+            "pages_today": ledgers.ai_pages_today(),
+            "max_pages_per_day": Config.AI_OCR_MAX_PAGES_PER_DAY or None,
+            "limit_reached": ledgers.ai_limit_reached(),
         }
+        data["low_confidence"] = ledgers.poor_documents()
         return data
 
 
@@ -169,7 +174,13 @@ def log_run_summary(stats: RunStats | None = None) -> None:
             (stats.docs_skipped, "skipped (embedded text)"),
             (stats.docs_failed, "failed"),
             (stats.docs_partial, "with unreadable pages"),
-            (stats.docs_held, "held (AI unreachable)"),
+            (stats.docs_poor, "read with low confidence"),
+            (
+                stats.docs_held,
+                "held (daily AI page limit reached)"
+                if ledgers.ai_limit_reached()
+                else "held (AI unreachable)",
+            ),
             (stats.docs_retry, "left queued after an error (see above)"),
         )
         if n

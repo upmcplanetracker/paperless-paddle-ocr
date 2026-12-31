@@ -42,7 +42,8 @@ jobs:
             exit 0
           fi
           newest=$(gh api "repos/$UPSTREAM/commits/HEAD" --jq .sha)
-          marker="<!-- newest: $newest -->"
+          # The newest commit that counts, not $newest: that can be a bot's, and is no reason to report again.
+          marker="<!-- newest: $(jq -r '.[0].sha' commits.json) -->"
 
           # The latest issue of this workflow, open or closed. Closing one means "seen", so the same
           # commits never open another.

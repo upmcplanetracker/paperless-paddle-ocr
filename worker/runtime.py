@@ -193,6 +193,10 @@ class AIPageLimitError(ValueError):
     """A document has more pages than AI_OCR_MAX_PAGES (each page is a paid or slow LLM call)."""
 
 
+class AIDailyLimitError(RuntimeError):
+    """AI_OCR_MAX_PAGES_PER_DAY pages went to the LLM today; the rest waits until tomorrow."""
+
+
 class ShutdownRequested(BaseException):
     """SIGTERM/SIGINT arrived; unwind to main() and exit cleanly.
 
@@ -378,7 +382,8 @@ class RunStats:
     docs_skipped: int = 0  # every page had embedded text, so no OCR
     docs_failed: int = 0
     docs_partial: int = 0  # finished with unreadable pages marked in the text
-    docs_held: int = 0  # AI documents left queued because the LLM was unreachable
+    docs_held: int = 0  # AI documents left queued: LLM unreachable, or the daily limit reached
+    docs_poor: int = 0  # finished, but PaddleOCR was unsure about a page (OCR_REVIEW_CONFIDENCE)
     docs_retry: int = 0  # left queued by an error (download, claim, update...); a later run retries them
     queued_ids: set[int] = field(default_factory=set)  # every held or to-be-retried document
     already_done: set[int] = field(default_factory=set)  # input tag on a finished document, so ignored
@@ -395,7 +400,7 @@ class RunStats:
     low_conf_pages: int = 0  # PaddleOCR pages replaced by the LLM (AI_OCR_LOW_CONFIDENCE)
 
     def hold(self, doc_id: int) -> None:
-        """Count a document that waits for the LLM."""
+        """Count a document that waits for the LLM, or for tomorrow's pages."""
         self.docs_held += 1
         self.queued_ids.add(doc_id)
 

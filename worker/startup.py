@@ -192,6 +192,12 @@ def validate_runtime_config() -> list[str]:
             f"PAPERLESS_MAX_CONTENT_BYTES must be 0 (no limit) or at least {MIN_CONTENT_BYTES:,} "
             f"(got {Config.PAPERLESS_MAX_CONTENT_BYTES:,}); paperless' default limit is 2,621,440."
         )
+    if not 0 <= Config.OCR_REVIEW_CONFIDENCE < 1:
+        errors.append(
+            f"OCR_REVIEW_CONFIDENCE must be from 0 (off) to below 1 (got {Config.OCR_REVIEW_CONFIDENCE})."
+        )
+    elif Config.PAPERLESS_REVIEW_TAG and not Config.OCR_REVIEW_CONFIDENCE:
+        errors.append("PAPERLESS_REVIEW_TAG is set, but OCR_REVIEW_CONFIDENCE=0 turns it off.")
     if not 1 <= Config.PAPERLESS_HEALTH_PORT <= 65535:
         errors.append(f"PAPERLESS_HEALTH_PORT must be 1-65535 (got {Config.PAPERLESS_HEALTH_PORT}).")
 
@@ -201,6 +207,7 @@ def validate_runtime_config() -> list[str]:
         "PAPERLESS_ERROR_TAG": Config.PAPERLESS_ERROR_TAG,
         "PAPERLESS_TRUNCATED_TAG": Config.PAPERLESS_TRUNCATED_TAG,
         "PAPERLESS_PARTIAL_TAG": Config.PAPERLESS_PARTIAL_TAG,
+        "PAPERLESS_REVIEW_TAG": Config.PAPERLESS_REVIEW_TAG,
         "PAPERLESS_PROCESSING_TAG": Config.PAPERLESS_PROCESSING_TAG,
         "PAPERLESS_PROCESSED_TAG": Config.PAPERLESS_PROCESSED_TAG,
         "PAPERLESS_SKIPPED_TAG": Config.PAPERLESS_SKIPPED_TAG,
@@ -260,6 +267,7 @@ def validate_ai_config() -> list[str]:
                 "AI_OCR_API_KEY",
                 "AI_OCR_TAG_MODELS",
                 "AI_OCR_LOW_CONFIDENCE",
+                "AI_OCR_MAX_PAGES_PER_DAY",
             )
             if getattr(Config, name)
         ]
@@ -295,6 +303,7 @@ def validate_ai_config() -> list[str]:
                 ("PAPERLESS_ERROR_TAG", Config.PAPERLESS_ERROR_TAG),
                 ("PAPERLESS_TRUNCATED_TAG", Config.PAPERLESS_TRUNCATED_TAG),
                 ("PAPERLESS_PARTIAL_TAG", Config.PAPERLESS_PARTIAL_TAG),
+                ("PAPERLESS_REVIEW_TAG", Config.PAPERLESS_REVIEW_TAG),
                 ("PAPERLESS_PROCESSING_TAG", Config.PAPERLESS_PROCESSING_TAG),
                 ("PAPERLESS_PROCESSED_TAG", Config.PAPERLESS_PROCESSED_TAG),
                 ("PAPERLESS_SKIPPED_TAG", Config.PAPERLESS_SKIPPED_TAG),
@@ -321,6 +330,7 @@ def validate_ai_config() -> list[str]:
         ("AI_OCR_RETRIES", Config.AI_OCR_RETRIES),
         ("AI_OCR_MAX_DIMENSION", Config.AI_OCR_MAX_DIMENSION),
         ("AI_OCR_MAX_PAGES", Config.AI_OCR_MAX_PAGES),
+        ("AI_OCR_MAX_PAGES_PER_DAY", Config.AI_OCR_MAX_PAGES_PER_DAY),
         ("AI_OCR_NUM_CTX", Config.AI_OCR_NUM_CTX),
     ):
         if value < 0:
@@ -388,6 +398,7 @@ def required_tag_names() -> list[str]:
         Config.PAPERLESS_ERROR_TAG,
         Config.PAPERLESS_TRUNCATED_TAG,
         Config.PAPERLESS_PARTIAL_TAG,
+        Config.PAPERLESS_REVIEW_TAG,
         *paddle_engine.get_tag_models(),
     ]
     return sorted({n for n in names if n})

@@ -70,6 +70,9 @@ PAPERLESS_TRUNCATED_TAG   Tag added to a document whose text was cut off
 PAPERLESS_PARTIAL_TAG     Tag added to a document finished with pages that
                            couldn't be read, each marked in the text (default:
                            ocr_partial); removed when a later OCR reads them all
+PAPERLESS_REVIEW_TAG      Tag added to a document PaddleOCR was unsure about,
+                           see OCR_REVIEW_CONFIDENCE (optional); removed when
+                           a later OCR is surer or the LLM has read it
 PAPERLESS_PROCESSING_TAG  Temporary tag used while a document is being OCR'd
                            (default: paddle_processing)
 PAPERLESS_PROCESSED_TAG   Tag used to mark docs as "already processed"
@@ -196,6 +199,10 @@ OCR_DOC_UNWARPING   Straighten curved/warped pages (e.g. phone photos of
 OCR_JOIN_ROWS       Keep text that stands side by side, such as a table row, on one line
                      ("true"/"false", default: true). "false" puts every piece of
                      text on its own line
+OCR_REVIEW_CONFIDENCE
+                    0-1 (default: 0.8; 0 = off). A document with a page whose
+                     average confidence is below this is listed by /status and
+                     gets PAPERLESS_REVIEW_TAG
 OCR_PROGRESS_PERCENT
                     Log an INFO progress line (pages done, elapsed, ETA)
                      each time a multi-page PDF crosses this percentage
@@ -259,6 +266,10 @@ AI_OCR_MAX_DIMENSION
                      (default: 2000)
 AI_OCR_MAX_PAGES    Documents with more pages fail before any page is sent;
                      0 = no limit (default: 100)
+AI_OCR_MAX_PAGES_PER_DAY
+                    Pages sent to the LLM per calendar day (TZ), all users
+                     together; AI documents beyond it wait until tomorrow
+                     (default: 0 = no limit)
 AI_OCR_VERIFY_SSL   Verify the LLM server's TLS cert (default: true)
 AI_OCR_NOTIFY_AFTER Seconds the LLM must stay unreachable before ONE note is posted on a
                     held AI document in Paperless (default: 120; 0 = never)
@@ -296,6 +307,7 @@ from worker import (
     accounts,
     configuration,
     http_api,
+    ledgers,
     ocr_cache,
     paddle_engine,
     pipeline,
@@ -495,10 +507,13 @@ def main() -> None:
         logger.info("AI_OCR BASE_URL        : %s", ai.base_url)
         logger.info("AI_OCR API_KEY         : %s", "set" if ai.api_key else "(none)")
         logger.info(
-            "AI_OCR DPI / MAX_DIM   : %s / %s px, max pages %s",
+            "AI_OCR DPI / MAX_DIM   : %s / %s px, max pages %s per document, %s per day",
             Config.AI_OCR_DPI,
             ai.max_dimension,
             Config.AI_OCR_MAX_PAGES or "(no limit)",
+            f"{Config.AI_OCR_MAX_PAGES_PER_DAY} ({ledgers.ai_pages_today()} used today)"
+            if Config.AI_OCR_MAX_PAGES_PER_DAY
+            else "(no limit)",
         )
         logger.info(
             "AI_OCR TIMEOUT/RETRIES : %ss / %s, max tokens %s, temperature %s",
@@ -540,6 +555,12 @@ def main() -> None:
     )
     logger.info("DOC ORIENT / UNWARP    : %s / %s", Config.OCR_DOC_ORIENTATION, Config.OCR_DOC_UNWARPING)
     logger.info("OCR_JOIN_ROWS          : %s", Config.OCR_JOIN_ROWS)
+    logger.info(
+        "OCR_REVIEW_CONFIDENCE  : %s",
+        f"below {Config.OCR_REVIEW_CONFIDENCE:g}: listed by /status, tag {Config.PAPERLESS_REVIEW_TAG or '(none)'}"
+        if Config.OCR_REVIEW_CONFIDENCE
+        else "off",
+    )
     logger.info("OCR_PROGRESS_PERCENT   : %s", Config.OCR_PROGRESS_PERCENT or "(disabled)")
     logger.info("OCR_MAX_PAGE_PIXELS    : %s", Config.OCR_MAX_PAGE_PIXELS or "(no limit)")
     logger.info("DOWNLOAD ORIGINAL      : %s", Config.PAPERLESS_DOWNLOAD_ORIGINAL)

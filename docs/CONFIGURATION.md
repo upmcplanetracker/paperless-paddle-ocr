@@ -104,6 +104,7 @@ Don't start one worker per user.
 | `PAPERLESS_MAX_CONTENT_BYTES` | `0` (no limit) | Largest content update to send, in bytes of the JSON request. Longer text is cut at a line break, ends with a line saying it was cut, and the full text is kept in `OCR_CACHE_DIR/truncated/<document id>.txt`. `2500000` fits paperless' default 2.5 MB limit. See [Update fails with an oversized document](#update-fails-with-an-oversized-document-bad-request--400) |
 | `PAPERLESS_PARTIAL_TAG` | `ocr_partial` | Tag added to a document finished with [unreadable pages](#pages-that-cant-be-read); removed again when a later OCR reads them all |
 | `PAPERLESS_TRUNCATED_TAG` | *(none)* | Tag added to a document whose text was cut off by `PAPERLESS_MAX_CONTENT_BYTES`; removed again when a later OCR fits |
+| `PAPERLESS_REVIEW_TAG` | *(none)* | Tag added to a document PaddleOCR was unsure about, e.g. `ocr_review`; removed again when a later OCR is surer or the LLM has read it. See [Poorly read documents](#poorly-read-documents) |
 | `PAPERLESS_USE_EMBEDDED_TEXT` | `true` | Reuse the embedded text of born-digital PDF pages instead of OCR'ing them. See [Embedded PDF text](#embedded-pdf-text) |
 | `PAPERLESS_SKIPPED_TAG` | `ocr_skipped` | Tag added when every page had usable embedded text and no OCR ran |
 | `PAPERLESS_PROCESSING_TAG` | `paddle_processing` | Temporary internal tag applied while a document is being OCR'd |
@@ -136,6 +137,7 @@ workflows that remove the input tag afterwards.
 | Killed (OOM kill, crash, stop timeout exceeded) | kept, retried | released on the next poll | after `PAPERLESS_MAX_RECOVERIES` interruptions *without progress*: error tag added, input tag removed. OCR resumes at the next page ([details](#documents-stuck-with-the-processing-tag)) |
 | Conflicting model tags | removed | never applied | error tag added |
 | AI OCR: server unusable (can't connect, bad key, unknown `AI_OCR_MODEL`) | kept, retried | removed | none; AI documents are held, other documents carry on, and every run retries ([AI OCR](#ai-ocr-vision-llm)) |
+| AI OCR: [daily page limit](#a-daily-page-limit) reached | kept, retried | removed | none; AI documents wait until the next day and go on at the next page, other documents carry on |
 | AI OCR: one [routed model](#a-model-per-ai-tag) unknown to the server or text-only | kept, retried | removed | none; only that tag's documents are held, every run retries one ([Failures](#failures)) |
 | Unsupported file type (not a PDF or an [image the worker reads](#image-files), with no archived PDF to use instead) | removed | never applied | none |
 | Download isn't the document (e.g. a proxy or login page) | kept, retried | never applied | none; logged as an error |
@@ -164,6 +166,7 @@ Tags at a glance:
 | `ocr_done` / processed tag | worker | finished, whichever engine did it |
 | error tag | worker | failed; re-apply a queue tag to retry |
 | `ocr_partial` (`PAPERLESS_PARTIAL_TAG`) | worker | finished, but some pages couldn't be read; add `to_ocr` again to retry |
+| `ocr_review` (`PAPERLESS_REVIEW_TAG`, if set) | worker | finished, but PaddleOCR was unsure; [check it or add `to_ocr_ai`](#poorly-read-documents) |
 | `ocr_skipped` (`PAPERLESS_SKIPPED_TAG`) | worker | embedded text was good enough; add `to_ocr` again to force OCR |
 
 ### Where the text is stored
@@ -359,6 +362,7 @@ configuration docs.
 | `OCR_DOC_ORIENTATION` | `true` | Classify and correct whole-page rotation (0/90/180/270°) before OCR using the `PP-LCNet_x1_0_doc_ori` model. Turn off if your pages are always upright to save a little time per page |
 | `OCR_DOC_UNWARPING` | `true` | Straighten curved/warped pages (phone photos of books, folded receipts) before OCR using the `UVDoc` model. Adds noticeable time per page and can slightly degrade flat scans and digital PDFs, so consider `false` for scanner/born-digital input |
 | `OCR_JOIN_ROWS` | `true` | Put text that stands side by side, such as a table row, on one line. See [Table rows](#table-rows) |
+| `OCR_REVIEW_CONFIDENCE` | `0.8` | `0`-`1`, `0` = off. A document with a page PaddleOCR was less sure of is listed by `/status` and gets `PAPERLESS_REVIEW_TAG`. See [Poorly read documents](#poorly-read-documents) |
 | `OCR_PROGRESS_PERCENT` | `25` | Log an INFO progress line each time a multi-page PDF crosses this percentage of its pages (25 → 25/50/75/100%), with pages done, elapsed time and a running-average ETA. `0` disables it. Single-page documents never log progress |
 | `OCR_CACHE_DIR` | `/app/.paddle_cache` | Where model weights are downloaded/cached, where extracted OCR text is cached (under `results/`) before a paperless update, and where per-page checkpoints of a running OCR are kept (`results/*.pages`; `*.partial` for documents with [unreadable pages](#pages-that-cant-be-read)). Also holds the crash-loop ledger (`recoveries.json`), the AI outage-note markers (`ai-outage-noted*`), full texts cut off by `PAPERLESS_MAX_CONTENT_BYTES` (`truncated/`) and compiled OpenVINO models (`openvino/`). Mount this as a volume so models survive restarts/rebuilds, OCR results survive a failed update and an interrupted OCR can resume — see [Troubleshooting](#troubleshooting). Must be writable by uid 1000 in the container; the worker checks at startup |
 | `OCR_RESULTS_CACHE_MAX_AGE_DAYS` | `30` | Cached OCR text and checkpoints under `results/` not used for this many days are deleted after a run, except those of documents still queued. Half-written files from an interrupted write are deleted at startup. Reusing a cached result (a retried update) resets its age. Cached files are readable only by the worker's user (0600). `0` keeps them forever |
@@ -420,6 +424,35 @@ It works on slightly crooked scans too. Text written downwards stays on lines of
 own. In a page set in several columns, lines at the same height are joined as well;
 use `false` if you mostly OCR those. Documents already OCR'd keep their text until you
 OCR them again. The LLM decides about its own lines (see `AI_OCR_PROMPT`).
+
+### Poorly read documents
+
+PaddleOCR says how sure it is of every line. Typed pages score about 0.95;
+handwriting, faint print and bad scans much less, and their text is often
+wrong. A document with a page below `OCR_REVIEW_CONFIDENCE` (default `0.8`,
+`0` = off) finishes as usual, but
+
+- the log names it and its worst page,
+- [`/status`](#status-endpoint) lists it under `low_confidence`, the worst
+  first, and
+- it gets `PAPERLESS_REVIEW_TAG`, if you set one (e.g. `ocr_review`).
+
+With the tag you can filter for these documents in paperless, look at them,
+and add `to_ocr_ai` to those worth an [AI pass](#ai-ocr-vision-llm), several
+at once with a bulk edit. Without AI OCR, a better scan or another
+[model](#choosing-a-model-per-document) may help.
+
+- Reading the document again, by either engine, takes it off the list and
+  removes the tag, unless PaddleOCR is still unsure. Entries also go after 30
+  days, whether or not you did anything.
+- Pages with fewer than 20 characters don't count: specks on a blank page
+  score low too. Neither do pages with [embedded text](#embedded-pdf-text) or
+  text from the LLM.
+- Only documents OCR'd from v1.12.0 on are listed.
+- A high score isn't a guarantee: PaddleOCR can be sure and wrong.
+
+To have such pages read by the LLM without asking you first, see
+[Low-confidence pages](#low-confidence-paddleocr-pages).
 
 ### Languages and models
 
@@ -554,6 +587,7 @@ nothing and the worker behaves as before.
 | `AI_OCR_DPI` | `150` | PDF render resolution for the LLM. Pages are also scaled so the long edge is at most `AI_OCR_MAX_DIMENSION` |
 | `AI_OCR_MAX_DIMENSION` | `2000` | Pixels on the long edge of the JPEG sent; `0` sends the full render. Models downscale big images themselves, so more only costs upload time and tokens |
 | `AI_OCR_MAX_PAGES` | `100` | A document with more pages fails with the error tag before any page is sent (one LLM call per page); `0` = no limit |
+| `AI_OCR_MAX_PAGES_PER_DAY` | `0` (no limit) | Pages sent to the LLM per day, for all documents and users together. Documents beyond it wait until the next day. See [A daily page limit](#a-daily-page-limit) |
 | `AI_OCR_NUM_CTX` | `8192` | `ollama` only: context window requested per page (an image takes thousands of tokens of it). `0` leaves it to the server |
 | `AI_OCR_AZURE_API_VERSION` | `2024-10-21` | `azure` only: the `api-version` query parameter |
 | `AI_OCR_VERIFY_SSL` | `true` | `false` for a self-signed certificate on your own server |
@@ -672,6 +706,27 @@ PaddleOCR found.
 - The reverse (PaddleOCR page to the LLM when it is unsure) is opt-in:
   see [Low-confidence pages](#low-confidence-paddleocr-pages). Without it,
   pages are only ever sent to an AI server for documents you tagged for it.
+
+### A daily page limit
+
+With a paid provider, a mistake such as tagging a whole folder can get
+expensive. `AI_OCR_MAX_PAGES_PER_DAY=200` stops at 200 pages a day:
+
+- AI documents then stay queued with their tags, and the first run after
+  midnight goes on. A document that was cut off continues at its next page, so
+  nothing is paid for twice, and one with more pages than the limit takes
+  several days.
+- Documents tagged `to_ocr` aren't held. Their
+  [low-confidence pages](#low-confidence-paddleocr-pages) count too, and keep
+  PaddleOCR's text once the limit is reached.
+- The day starts at midnight in the container's time zone (`TZ`). The count is
+  kept in `OCR_CACHE_DIR`, so a restart doesn't start it over.
+- It counts pages, not money or tokens. A page that fails and is tried again
+  counts twice. The blank test page at startup and after an outage doesn't
+  count, nor do retries after a dropped connection (`AI_OCR_RETRIES`).
+- `/status` shows `pages_today` and `limit_reached`, also without a limit.
+
+A spending limit at the provider is the safer second line.
 
 ### Low-confidence PaddleOCR pages
 
@@ -1064,10 +1119,13 @@ interrupt a long OCR run that was still progressing.
   "next_run": null,
   "current": {"document": 868, "user": "default", "engine": "paddle", "pages_done": 731, "pages_total": 1600, "started": "2026-12-14T06:02:11-05:00"},
   "last_run": {"started": "...", "finished": "2026-12-14T05:01:40-05:00", "seconds": 98.2, "ok": true,
-               "found": 4, "ocrd": 3, "paddle": 2, "ai": 1, "from_cache": 0, "failed": 1, "held": 0, "retry": 0, "partial": 0,
+               "found": 4, "ocrd": 3, "paddle": 2, "ai": 1, "from_cache": 0, "failed": 1, "held": 0, "retry": 0, "partial": 0, "low_confidence": 1,
                "already_done": 1, "already_done_ids": [412], "view_only": 0, "view_only_ids": [],
                "ai_pages": 3, "ai_tokens_in": 4210, "ai_tokens_out": 980, "llm_errors": 0},
-  "ai": {"enabled": true, "backend_down": false, "models_down": []},
+  "ai": {"enabled": true, "backend_down": false, "models_down": [],
+         "pages_today": 37, "max_pages_per_day": 200, "limit_reached": false},
+  "low_confidence": {"below": 0.8, "count": 1,
+                     "documents": [{"document": 861, "confidence": 0.58, "page": 2, "at": "2026-12-14T05:01:02-05:00"}]},
   "runs": 12, "started": "2026-12-14T00:00:05-05:00", "health_detail": "busy, last progress 4s ago"
 }
 ```
@@ -1079,7 +1137,9 @@ update); `ocrd` can include them, since the OCR itself succeeded.
 `already_done` counts finished documents that still have the input tag and
 are skipped because of the processed tag; `view_only` those that no
 configured user's token may change. Neither gets done until you act, so they
-are worth a widget. Their `_ids` list the first 20. The endpoint holds counts and document IDs only (no titles, text or keys) and
+are worth a widget. Their `_ids` list the first 20. The `low_confidence`
+section lists the 20 worst [poorly read documents](#poorly-read-documents)
+with their worst page; its count is complete. The endpoint holds counts and document IDs only (no titles, text or keys) and
 needs no token. Like `/health`, it doesn't need a host port: reach it over the
 container network.
 
@@ -1103,6 +1163,10 @@ A [Homepage](https://gethomepage.dev) `customapi` widget:
           label: Failed
         - field: {last_run: already_done}
           label: Ignored (already done)
+        - field: {low_confidence: count}
+          label: Poorly read
+        - field: {ai: pages_today}
+          label: AI pages today
 ```
 
 ## Notifications

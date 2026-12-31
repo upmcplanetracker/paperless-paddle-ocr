@@ -47,6 +47,7 @@ only imports from those above it in this table:
 | `paddle_engine` | Model choice, building engines, reading one image |
 | `tag_config`, `accounts` | Which tags queue a document; users and their LLM's health |
 | `paperless_api` | Every call to paperless-ngx, including verified writes |
+| `ledgers` | LLM pages sent today, and the list of poorly read documents |
 | `worker_status`, `vision` | `/status` and summaries; the LLM client, probes and outage notes |
 | `ocr_cache` | Cached text, page checkpoints, recovery ledger |
 | `recognition` | A file into text, page by page |

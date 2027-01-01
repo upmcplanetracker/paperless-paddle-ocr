@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.12.2] - 2027-01-01
+
+### Changed
+- The base image is pinned to a digest, so a new build can't pick up a changed one unnoticed. Dependabot proposes the updates.
+- Dependabot waits a week before it proposes a new version, because hijacked releases are usually found within days. Security updates do not wait.
+
 ## [1.12.1] - 2026-12-31
 
 ### Fixed

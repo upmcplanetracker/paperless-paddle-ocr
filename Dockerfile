@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 # Python 3.13 is the newest CPython that paddlepaddle publishes wheels for.
-FROM python:3.13-slim-trixie
+# Pinned to a digest, so a build only uses a base image that was in a pull request. Dependabot keeps it current.
+FROM python:3.13-slim-trixie@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
 
 # VARIANT=cpu (default image) or openvino (the :latest-openvino image: adds
 # ONNX Runtime with Intel's OpenVINO provider and Intel's GPU compute runtime,
